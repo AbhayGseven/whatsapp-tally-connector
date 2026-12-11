@@ -1,0 +1,1118 @@
+// Feature 3 - Voucher with AI: WhatsApp messages from configured senders become Tally
+// vouchers (Sales / Purchase / Sales Order / Purchase Order), read by AI.
+//
+// Settings, per company:
+//   company   on/off, default prompt, create as Optional / Regular, sales / purchase ledger
+//   senders   one row per number or group: received on which connected number, on/off,
+//             voucher type, own prompt (empty = company default), chat history (default 4),
+//             confirm first (the sender replies OK before the voucher is created)
+// The AI model and API key come from Settings (companySettingsService).
+//
+// Flow for one chat (every step is an action-queue job, so nothing is lost while the
+// app, WhatsApp, Tally or OpenAI is not available):
+//   vai.incoming  the message is saved (once, by its WhatsApp ID)
+//   vai.process   after a quiet time (details often come in parts) the new messages,
+//                 the last N earlier ones, the current draft and Tally's party / item
+//                 names go to the AI. Its answer is checked against Tally: unknown party /
+//                 item, missing quantity or rate -> the sender is asked (the draft is
+//                 kept, the next reply continues it). Complete -> summary + "Reply OK"
+//                 (confirm on) or straight to Tally.
+//   vai.post      the voucher is created in Tally (never twice, also not after a restart)
+//   vai.pdf       Tally's own print of the created voucher (PDF) goes back to the sender
+//                 with the "created" text (text only if Tally cannot print it)
+//   vai.reply     every WhatsApp answer to the sender
+//
+// Nothing here changes the other features: Voucher Approval replies (quoting an approval
+// message, with an APR code, or a bare YES / NO when no AI voucher is waiting) are left to
+// Voucher Approval. An Optional voucher is picked up by Voucher Approval like any other.
+import fs from 'node:fs';
+import path from 'node:path';
+import { getAccount, getCompany, listAccounts, listCompanies } from '../database.js';
+import { createTallyPdf } from '../voucherApproval/tallyPdf.js';
+import { appState } from '../appState.js';
+import { normalizePhone } from '../voucherApproval/rules.js';
+import { parseReply } from '../voucherApproval/replyParser.js';
+import { approvalForMessage } from '../voucherApproval/store.js';
+import { InlineQueue, PermanentError, WaitError, isConnectionProblem } from '../queue/index.js';
+import * as qstore from '../queue/store.js';
+import * as store from './store.js';
+import { companyNumberId } from '../voucherApproval/companyNumber.js';
+import { BASES, KINDS, baseOf, canBeOptional, createVoucherAiSource, entriesTotal, familyOf, isSalesSide, lineAmount, rateOn, showDate, voucherTotal } from './tallyVoucher.js';
+import { PHOTO_TEXT, buildMessages, defaultPromptFor, findName, parseAnswer, similarNames } from './ai.js';
+
+// Photos (order list / bill) sent by a sender are read by the AI too. Bigger ones are not
+// downloaded; at most this many photos go to the AI in one reading.
+const PHOTO_MAX_BYTES = 16 * 1024 * 1024;
+const PHOTOS_PER_READ = 4;
+const PHOTO_NOT_READ = 'Sorry, this photo could not be read. Please send it again, or type the details.';
+
+export class VaiError extends Error {}
+
+export const LIMITS = Object.freeze({
+  historyMin: 0,
+  historyMax: 20,
+  promptMax: 20_000,
+  nameMax: 80,
+});
+export const DEFAULT_HISTORY = 4;
+export const QUIET_MS = 45_000; // wait this long after the last message before reading the chat
+const MASTERS_TTL_MS = 2 * 60_000;
+// A voucher still waiting for details is cancelled when the sender has not replied for
+// this long (checked every 5 minutes). Vouchers waiting for OK are not touched.
+const IDLE_CANCEL_MS = 2 * 60 * 60_000;
+const IDLE_CHECK_MS = 5 * 60_000;
+// Asked when the same details would be asked again: OK now cancels the voucher.
+const CANCEL_OFFER_END = 'Reply OK to cancel this voucher, or send the details to create it.';
+const cancelOffer = (question, example = '') => `The details are still missing:\n${question}\n\n${example ? `${example}\n\n` : ''}${CANCEL_OFFER_END}`;
+// The same question asked again (with or without the cancel offer around it).
+const sameQuestion = (asked, question) =>
+  asked === question || (isCancelOffer(asked) && String(asked).startsWith(`The details are still missing:\n${question}\n\n`));
+function isCancelOffer(question) {
+  return String(question ?? '').endsWith(CANCEL_OFFER_END);
+}
+// The WhatsApp number a sender's messages arrive on and replies go from. One WhatsApp
+// number per company: when the number saved for the sender was logged out (or belongs to
+// another company), the company's current number is used.
+function accountOf(sender) {
+  const saved = sender?.accountId ? getAccount(sender.accountId) : null;
+  if (saved && saved.companyId === sender.companyId) return sender.accountId;
+  return companyNumberId(sender?.companyId);
+}
+
+const FEATURE = 'voucher-ai';
+const GROUP_JID = /^[\d-]+@g\.us$/;
+
+const YES = new Set(['ok', 'okay', 'k', 'yes', 'y', 'haan', 'han', 'ha', 'haa', 'ji', 'confirm', 'confirmed', 'done', 'theek', 'thik', 'sahi', 'banao', 'create']);
+const CANCEL = new Set(['cancel', 'cancelled', 'no', 'nahi', 'nahin', 'nhi', 'mat', 'rehne', 'rehnedo', 'stop', 'band']);
+const words = (text) =>
+  String(text ?? '')
+    .toLowerCase()
+    .replace(/[*_~.,!?:;'"()]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+// "OK", "ok ji", "👍" -> true. "ok but 5 bags" -> false (a change: goes to the AI).
+export function isConfirm(text) {
+  const raw = String(text ?? '').trim();
+  if (/^(👍|✅|✔️|✔)+$/u.test(raw.replace(/[\u{1F3FB}-\u{1F3FF}️]/gu, ''))) return true;
+  const w = words(raw);
+  return w.length >= 1 && w.length <= 2 && YES.has(w[0]) && (w.length === 1 || YES.has(w[1]) || w[1] === 'hai');
+}
+export function isCancel(text) {
+  const raw = String(text ?? '').trim();
+  if (/^(❌|👎|✖️|✖)+$/u.test(raw.replace(/[\u{1F3FB}-\u{1F3FF}️]/gu, ''))) return true;
+  const w = words(raw);
+  return w.length >= 1 && w.length <= 3 && CANCEL.has(w[0]);
+}
+
+const money = (v) => `₹${Number(v || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const ymd = (d) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+const isoDay = (d) => `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`;
+
+function requireCompany(companyId) {
+  const company = typeof companyId === 'string' ? getCompany(companyId) : null;
+  if (!company) throw new VaiError('Choose a connected company.');
+  return company;
+}
+
+// In a group every member has an own voucher: the member's number, else the WhatsApp
+// privacy ID of the member. '' in a private chat (one person).
+export function memberOf(msg) {
+  if (!msg?.isGroup) return '';
+  if (msg.senderNumber) return normalizePhone(msg.senderNumber);
+  const jid = typeof msg.senderJid === 'string' ? msg.senderJid : '';
+  return jid ? jid.split('@')[0].split(':')[0] : '';
+}
+
+const accountLabel = (a) => (a?.phoneNumber ? `+${String(a.phoneNumber).replace(/^\+/, '')}` : a?.label || 'WhatsApp number');
+
+export class VoucherAiService {
+  #tally = null; // { client, getConfig, source }
+  #whatsapp = null;
+  #ai = null; // companySettingsService: get(companyId), chatJson(companyId, messages)
+  #queue = null;
+  #now = () => Date.now();
+  #quietMs = QUIET_MS;
+  #masters = new Map(); // companyId -> { at, data }
+  #tallyPdf = null; // createTallyPdf (Tally's own print -> PDF), null = text only
+  #pdfDir = null;
+  #photoDir = null;
+  // processImage(buffer) -> smaller JPEG Buffer, or null when it is not a picture.
+  // The app passes Electron's image tool (longest side 1600 px); tests keep it as it is.
+  #processImage = (buffer) => buffer;
+  #version = 0;
+  #idleCancelMs = IDLE_CANCEL_MS;
+  #idleTimer = null;
+
+  // router: the shared messageRouter (register this BEFORE Voucher Approval: messages that
+  // are not for this feature are passed on). queue: the shared ActionQueue.
+  // renderPdf(html, file, opts) + dataDir: the created voucher's Tally print is sent as PDF.
+  init({ tallyClient, getTallyConfig, whatsapp, router, ai, queue, renderPdf, dataDir, now, quietMs, processImage, idleCancelMs, start = true }) {
+    this.#tally = { client: tallyClient, getConfig: getTallyConfig, source: createVoucherAiSource(tallyClient) };
+    this.#tallyPdf = renderPdf ? createTallyPdf(tallyClient, renderPdf) : null;
+    this.#pdfDir = dataDir ? path.join(dataDir, 'voucher-ai') : null;
+    this.#photoDir = dataDir ? path.join(dataDir, 'voucher-ai', 'images') : null;
+    if (processImage) this.#processImage = processImage;
+    if (idleCancelMs) this.#idleCancelMs = idleCancelMs;
+    this.#whatsapp = whatsapp;
+    this.#ai = ai;
+    this.#queue = queue ?? new InlineQueue();
+    if (now) this.#now = now;
+    this.#quietMs = quietMs ?? (this.#queue.inline ? 0 : QUIET_MS);
+    this.#registerJobs(this.#queue);
+    router?.register(FEATURE, (msg) => this.#accept(msg));
+    // Messages saved before a restart and not read yet.
+    if (start) {
+      for (const c of store.chatsWithNewMessages()) this.#queueProcess(c.sender_id, c.chat_id, c.member).catch(() => {});
+      clearInterval(this.#idleTimer);
+      this.#idleTimer = setInterval(() => this.cancelIdle().catch(() => {}), IDLE_CHECK_MS);
+      this.#idleTimer.unref?.();
+    }
+    this.#publish();
+  }
+
+  stop() {
+    clearInterval(this.#idleTimer);
+    this.#idleTimer = null;
+  }
+
+  // Vouchers still waiting for details with no reply from the sender for 2 hours: cancelled,
+  // and the sender is told why. Returns the number cancelled.
+  async cancelIdle() {
+    const hours = Math.round((this.#idleCancelMs / 3_600_000) * 10) / 10;
+    let count = 0;
+    for (const entry of store.idleEntries(this.#now() - this.#idleCancelMs)) {
+      const sender = store.getSender(entry.senderId);
+      this.#cancel(entry, sender, `Cancelled by AI: no reply for ${hours} hours and the voucher details were not complete.${entry.question ? ` Asked: ${entry.question.split('\n')[0]}` : ''}`, {
+        text: `❌ ${entry.code} cancelled by AI: no reply for ${hours} hours and the voucher details were not complete. Nothing was created in Tally.\nSend the full details again to make a new voucher.`,
+      });
+      count += 1;
+    }
+    return count;
+  }
+
+  #publish() {
+    this.#version += 1;
+    try {
+      appState.update('voucherAi', { version: this.#version });
+    } catch {
+      // before start-up / in tests
+    }
+  }
+
+  // ---------------------------------------------------------------- incoming
+
+  // The sender row for this message, or null (not for this feature).
+  async #match(msg) {
+    if (!msg.companyId || !msg.accountId) return null;
+    if (!store.getSettings(msg.companyId).enabled) return null;
+    let sender = msg.isGroup
+      ? store.findSender(msg.companyId, 'group', msg.chatId)
+      : msg.senderNumber
+        ? store.findSender(msg.companyId, 'number', normalizePhone(msg.senderNumber))
+        : await this.#senderByLid(msg);
+    if (sender && sender.enabled && accountOf(sender) !== msg.accountId) {
+      // Easy to miss on the screen: the sender writes to another connected number.
+      console.warn(`[voucher-ai] message from ${sender.name || sender.target} arrived on another WhatsApp account than "Received on"; ignored.`);
+      sender = null;
+    }
+    if (!sender || !sender.enabled) return null;
+    return sender;
+  }
+
+  // A private chat that shows only WhatsApp's privacy ID (…@lid) and whose number the
+  // router could not resolve (common right after linking a WhatsApp account): ask this
+  // account's session for the privacy ID of each number sender and compare.
+  async #senderByLid(msg) {
+    if (msg.isGroup || !String(msg.chatId ?? '').endsWith('@lid')) return null;
+    const lidUser = (jid) => (typeof jid === 'string' ? jid.split('@')[0].split(':')[0] : null);
+    const want = lidUser(msg.chatId);
+    let socket = null;
+    try {
+      socket = this.#whatsapp?.getSocket?.(msg.accountId) ?? null;
+    } catch {
+      socket = null;
+    }
+    const mapping = socket?.signalRepository?.lidMapping;
+    if (!mapping?.getLIDForPN) return null;
+    for (const s of store.listSenders(msg.companyId)) {
+      if (s.kind !== 'number' || !s.enabled || accountOf(s) !== msg.accountId) continue;
+      try {
+        if (lidUser(await mapping.getLIDForPN(`${s.target}@s.whatsapp.net`)) === want) {
+          msg.senderNumber = s.target;
+          return s;
+        }
+      } catch {
+        // not known to this session
+      }
+    }
+    return null;
+  }
+
+  // Router handler: true when the message is taken by this feature.
+  async #accept(msg) {
+    const text = String(msg.text ?? '').trim();
+    const photo = Boolean(msg.image && msg.downloadImage);
+    if (!text && !photo) return false;
+    const sender = await this.#match(msg);
+    if (!sender) return false;
+    // Voucher Approval replies stay with Voucher Approval.
+    if (msg.quotedId && approvalForMessage(msg.quotedId)) return false;
+    if (/\bAPR[\s-]?\d/i.test(text)) return false;
+    const member = memberOf(msg);
+    if (text && parseReply(text)?.decision && !store.openEntry(sender.id, msg.chatId, member)) return false;
+    // A photo is downloaded now (WhatsApp's link to it expires), made smaller and saved.
+    let imageFile = null;
+    let photoFailed = false;
+    if (photo) {
+      try {
+        imageFile = await this.#savePhoto(msg);
+      } catch (error) {
+        photoFailed = true;
+        console.warn('[voucher-ai] photo not saved:', error?.message ?? error);
+      }
+    }
+    const { reply, quoted, image, downloadImage, ...fields } = msg;
+    this.#queue
+      .submit({
+        kind: 'vai.incoming',
+        companyId: msg.companyId,
+        feature: FEATURE,
+        title: `Voucher with AI: message from ${sender.name || (msg.senderNumber ? `+${msg.senderNumber}` : msg.chatId)}${msg.offline ? ' (received while offline)' : ''}: ${photo ? `(photo) ` : ''}${text.slice(0, 60)}`,
+        payload: { ...fields, text, member, senderId: sender.id, ...(imageFile ? { imageFile } : {}), ...(photoFailed ? { photoFailed: true } : {}) },
+        dedupeKey: msg.messageId ? `vai.in:${msg.accountId}:${msg.messageId}` : null,
+      })
+      .catch((error) => console.error('[voucher-ai] could not queue a message:', error?.message ?? error));
+    return true;
+  }
+
+  // The photo of a message -> file path of the smaller JPEG saved for it.
+  async #savePhoto(msg) {
+    if (!this.#photoDir) throw new Error('no folder for photos');
+    if (msg.image.size && msg.image.size > PHOTO_MAX_BYTES) throw new Error(`photo too big (${msg.image.size} bytes)`);
+    const buffer = await msg.downloadImage();
+    if (!buffer?.length || buffer.length > PHOTO_MAX_BYTES) throw new Error('photo empty or too big');
+    const jpeg = await this.#processImage(buffer);
+    if (!jpeg?.length) throw new Error('not a picture');
+    fs.mkdirSync(this.#photoDir, { recursive: true });
+    const name = String(msg.messageId || `${this.#now()}`).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) || `${this.#now()}`;
+    const file = path.join(this.#photoDir, `${name}.jpg`);
+    fs.writeFileSync(file, jpeg);
+    return file;
+  }
+
+  #queueProcess(senderId, chatId, member = '') {
+    const sender = store.getSender(senderId);
+    const who = member ? ` (${store.memberName(senderId, chatId, member) || member})` : '';
+    return this.#queue.submit({
+      kind: 'vai.process',
+      companyId: sender?.companyId ?? null,
+      feature: FEATURE,
+      title: `Voucher with AI: read the chat of ${sender?.name || chatId}${who}`,
+      payload: { senderId, chatId, ...(member ? { member } : {}) },
+      dedupeKey: `vai.process:${senderId}:${chatId}${member ? `:${member}` : ''}`,
+    });
+  }
+
+  #queuePost(entry) {
+    return this.#queue.submit({
+      kind: 'vai.post',
+      companyId: entry.companyId,
+      feature: FEATURE,
+      title: `Voucher with AI: create ${entry.code} (${entry.voucherType}) in Tally`,
+      payload: { entryId: entry.id },
+      dedupeKey: `vai.post:${entry.id}`,
+    });
+  }
+
+  // A WhatsApp answer to the sender's chat (saved in the chat history too).
+  // pdf: { file, fileName } -> sent as a document with the text as its caption.
+  // member: the group member it is for (default: the voucher's member); in a group the
+  // answer starts with the member's name, so everyone sees whose voucher it is.
+  #reply(sender, chatId, text, entryId = null, pdf = null, member = null) {
+    const who = member ?? (entryId ? store.getEntry(entryId)?.member : '') ?? '';
+    store.addMessage({
+      companyId: sender.companyId,
+      senderId: sender.id,
+      accountId: accountOf(sender),
+      chatId,
+      direction: 'out',
+      text,
+      entryId,
+      member: who,
+      createdAt: this.#now(),
+    });
+    if (who && sender.kind === 'group') {
+      const name = store.memberName(sender.id, chatId, who) || (/^\d+$/.test(who) ? `+${who}` : 'Member');
+      text = `👤 ${name}\n${text}`;
+    }
+    return this.#queue.submit({
+      kind: 'vai.reply',
+      companyId: sender.companyId,
+      feature: FEATURE,
+      title: `Voucher with AI: ${pdf ? 'send PDF to' : 'answer'} ${sender.name || chatId}: ${text.split('\n')[0].slice(0, 60)}`,
+      payload: { accountId: accountOf(sender), chatId, text, ...(pdf ? { pdfFile: pdf.file, fileName: pdf.fileName } : {}) },
+    });
+  }
+
+  #cancel(entry, sender, why, { notify = true, text = null } = {}) {
+    store.updateEntry(entry.id, { status: 'cancelled', error: null, question: null }, this.#now());
+    store.addLog(entry.id, 'CANCELLED', why, this.#now());
+    if (notify && sender) this.#reply(sender, entry.chatId, text ?? `❌ ${entry.code} cancelled. Nothing was created in Tally.`, entry.id);
+    this.#publish();
+  }
+
+  // ---------------------------------------------------------------- queue jobs
+
+  #registerJobs(queue) {
+    queue.register('vai.incoming', {
+      lane: 'incoming',
+      run: (fields) => this.#incoming(fields),
+    });
+    queue.register('vai.process', {
+      lane: 'incoming',
+      timeoutMs: 5 * 60_000,
+      resources: ({ senderId }) => ({ tally: store.getSender(senderId)?.companyId ?? null }),
+      run: (payload) => this.#process(payload),
+    });
+    queue.register('vai.post', {
+      lane: 'tally',
+      timeoutMs: 3 * 60_000,
+      resources: ({ entryId }) => ({ tally: store.getEntry(entryId)?.companyId ?? true }),
+      run: (payload, job) => this.#post(payload, job),
+    });
+    queue.register('vai.reply', {
+      lane: 'whatsapp',
+      resources: ({ accountId }) => ({ whatsapp: accountId }),
+      run: async ({ accountId, chatId, text, pdfFile, fileName }) => {
+        if (!accountId) throw new PermanentError('No WhatsApp number to send from.');
+        if (!getAccount(accountId)) throw new PermanentError('The WhatsApp number no longer exists in the app.');
+        let socket = null;
+        try {
+          socket = this.#whatsapp.getSocket(accountId);
+        } catch {
+          socket = null;
+        }
+        if (!socket) throw new WaitError('Waiting for WhatsApp: the number is not connected.');
+        if (pdfFile && fs.existsSync(pdfFile)) {
+          await socket.sendMessage(chatId, { document: fs.readFileSync(pdfFile), mimetype: 'application/pdf', fileName: fileName || 'voucher.pdf', caption: text });
+          return 'PDF sent.';
+        }
+        await socket.sendMessage(chatId, { text });
+        return 'Sent.';
+      },
+    });
+    // The created voucher's Tally print back to the sender.
+    queue.register('vai.pdf', {
+      lane: 'tally',
+      timeoutMs: 3 * 60_000,
+      resources: ({ entryId }) => ({ tally: store.getEntry(entryId)?.companyId ?? true }),
+      run: (payload) => this.#sendPdf(payload),
+    });
+  }
+
+  // Tally's own print as PDF (like Voucher Approval). Tally not available -> waits. Tally
+  // cannot print this voucher -> the text is sent without the PDF (never lost).
+  async #sendPdf({ entryId, text }) {
+    const entry = store.getEntry(entryId);
+    if (!entry) return 'Skipped: the entry no longer exists.';
+    const sender = store.getSender(entry.senderId);
+    if (!sender) return 'Skipped: the sender was removed.';
+    const company = getCompany(entry.companyId);
+    const config = this.#tally.getConfig();
+    if (!config) throw new WaitError('Waiting for Tally: Tally is not configured.');
+    const safe = `${entry.code} ${entry.voucherType}${entry.voucherNumber ? ` ${entry.voucherNumber}` : ''}`.replace(/[\\/:*?"<>|]/g, '-');
+    const file = path.join(this.#pdfDir, `${entry.code}.pdf`);
+    try {
+      fs.mkdirSync(this.#pdfDir, { recursive: true });
+      await this.#tallyPdf.export(config, company?.name ?? '', { masterId: entry.tallyMasterId }, file);
+    } catch (error) {
+      if (isConnectionProblem(error)) throw error;
+      store.addLog(entry.id, 'PDF', `Tally could not print it (${error.message}); the text was sent without the PDF.`, this.#now());
+      await this.#reply(sender, entry.chatId, text, entry.id);
+      return `No PDF (${error.message}): text sent.`;
+    }
+    store.addLog(entry.id, 'PDF', 'Tally print sent to the sender.', this.#now());
+    await this.#reply(sender, entry.chatId, text, entry.id, { file, fileName: `${safe}.pdf` });
+    this.#publish();
+    return 'PDF made and queued to the sender.';
+  }
+
+  async #incoming(fields) {
+    const sender = store.getSender(fields.senderId);
+    if (!sender) return 'Skipped: the sender was removed from Voucher with AI.';
+    const photo = fields.imageFile && fs.existsSync(fields.imageFile) ? fields.imageFile : null;
+    const saved = store.addMessage({
+      companyId: sender.companyId,
+      senderId: sender.id,
+      accountId: fields.accountId,
+      chatId: fields.chatId,
+      waMessageId: fields.messageId ?? null,
+      direction: 'in',
+      senderNumber: fields.senderNumber ?? null,
+      senderName: fields.senderName ?? null,
+      text: fields.text || PHOTO_TEXT,
+      mediaPath: photo,
+      member: fields.member ?? '',
+      // A photo that could not be saved, without any text: nothing to read.
+      ...(!fields.text && !photo ? { status: 'skipped' } : {}),
+      createdAt: fields.sentAt ?? this.#now(),
+    });
+    if (!saved) return 'Already received.';
+    this.#publish();
+    if ((fields.photoFailed || fields.imageFile) && !photo) {
+      await this.#reply(sender, fields.chatId, PHOTO_NOT_READ, null, null, fields.member ?? '');
+      if (!fields.text) return 'Photo could not be read: the sender was asked to send it again or type it.';
+    }
+    const entry = store.openEntry(sender.id, fields.chatId, fields.member ?? '');
+    // An OK for a summary of an older voucher type (the type was changed on the screen
+    // since): not created; the AI reads it again with the current type and asks again.
+    const typeChanged = entry && (entry.voucherType !== sender.voucherType || entry.voucherBase !== sender.voucherBase);
+    if (entry?.status === 'confirming' && isConfirm(fields.text) && !typeChanged) {
+      store.markMessages([saved.id], 'used', entry.id);
+      const queued = store.updateEntry(entry.id, { status: 'queued', question: null }, this.#now());
+      store.addLog(entry.id, 'CONFIRMED', `By ${fields.senderName || fields.senderNumber || 'the sender'}: ${fields.text}`, this.#now());
+      await this.#queuePost(queued);
+      this.#publish();
+      return `${entry.code} confirmed: creating it in Tally.`;
+    }
+    // "Details still missing - reply OK to cancel": OK cancels; details go to the AI.
+    if (entry?.status === 'collecting' && isCancelOffer(entry.question) && isConfirm(fields.text)) {
+      store.markMessages([saved.id], 'used', entry.id);
+      this.#cancel(entry, sender, `The sender agreed to cancel (details were not sent): ${fields.text}`);
+      return `${entry.code} cancelled by the sender.`;
+    }
+    if (entry && isCancel(fields.text)) {
+      store.markMessages([saved.id], 'used', entry.id);
+      this.#cancel(entry, sender, `By the sender: ${fields.text}`);
+      return `${entry.code} cancelled by the sender.`;
+    }
+    await this.#queueProcess(sender.id, fields.chatId, fields.member ?? '');
+    return 'Saved. The chat is read by the AI shortly.';
+  }
+
+  async #mastersOf(company, { fresh = false } = {}) {
+    const cached = this.#masters.get(company.id);
+    if (!fresh && cached && this.#now() - cached.at < MASTERS_TTL_MS) return cached;
+    const config = this.#tally.getConfig();
+    if (!config) throw new WaitError('Waiting for Tally: Tally is not configured.');
+    const data = await this.#tally.source.masters(config, company.name);
+    const entry = { at: this.#now(), data };
+    this.#masters.set(company.id, entry);
+    return entry;
+  }
+
+  async #process({ senderId, chatId, member = '' }) {
+    const sender = store.getSender(senderId);
+    if (!sender) return 'Skipped: the sender was removed from Voucher with AI.';
+    const company = getCompany(sender.companyId);
+    const fresh = store.newMessages(sender.id, chatId, member);
+    if (!fresh.length) return 'Nothing new to read.';
+    if (!company || !store.getSettings(sender.companyId).enabled || !sender.enabled) {
+      store.markMessages(fresh.map((m) => m.id), 'skipped');
+      return 'Skipped: Voucher with AI is off for this company or sender.';
+    }
+    // Details often come in parts: wait until the sender has stopped typing for a while.
+    const last = Math.max(...fresh.map((m) => m.createdAt));
+    if (this.#now() - last < this.#quietMs) throw new WaitError('Waiting for more messages from this chat (details often come in parts).');
+    const keyInfo = await this.#ai.get(sender.companyId);
+    if (!keyInfo?.apiKey?.saved) throw new WaitError(`Waiting for an OpenAI API key: add it for ${company.name} in Settings.`);
+
+    let masters = await this.#mastersOf(company);
+    const settings = store.getSettings(sender.companyId);
+    let entry = store.openEntry(sender.id, chatId, member);
+    // Always the sender's CURRENT rule: if the voucher type was changed on the screen while
+    // this voucher was still open, it continues as the new type (draft kept when the kind of
+    // voucher - items / ledger lines - is the same, else started again).
+    if (entry && (entry.voucherType !== sender.voucherType || entry.voucherBase !== sender.voucherBase)) {
+      const sameKind = familyOf(entry.voucherBase) === familyOf(sender.voucherBase);
+      store.addLog(entry.id, 'TYPE CHANGED', `${entry.voucherType} -> ${sender.voucherType} (sender setting changed)`, this.#now());
+      entry = store.updateEntry(
+        entry.id,
+        { voucherType: sender.voucherType, voucherBase: sender.voucherBase, status: 'collecting', ...(sameKind ? {} : { data: null, total: null }) },
+        this.#now(),
+      );
+    }
+    const history = store.historyBefore(sender.id, chatId, fresh[0].id, sender.history, member);
+    const today = ymd(new Date(this.#now()));
+    // Photos of the NEW messages only (old ones were read already: what they said is in the draft).
+    const photoMsgs = fresh.filter((m) => m.mediaPath).slice(-PHOTOS_PER_READ);
+    const images = [];
+    for (const m of photoMsgs) {
+      try {
+        images.push(`data:image/jpeg;base64,${fs.readFileSync(m.mediaPath).toString('base64')}`);
+      } catch {
+        // file gone: the text of the message is still read
+      }
+    }
+    const messages = buildMessages({
+      voucherType: sender.voucherType,
+      base: sender.voucherBase,
+      prompt: sender.prompt || defaultPromptFor(sender.voucherBase),
+      masters: masters.data,
+      draft: entry?.data ? this.#draftForAi(entry.data) : null,
+      history,
+      newMessages: fresh,
+      today: isoDay(today),
+      images,
+    });
+    let answer;
+    try {
+      answer = parseAnswer((await this.#ai.chatJson(sender.companyId, messages)).text);
+    } catch (error) {
+      if (/cannot reach openai/i.test(error?.message ?? '')) throw new WaitError(`Waiting for OpenAI: ${error.message}`);
+      // The AI model chosen in Settings cannot read photos (or refused this one): the sender
+      // is asked to type it; the text messages are read again without the photos.
+      if (images.length && /image|vision|multimodal|content type/i.test(error?.message ?? '')) {
+        const photoIds = photoMsgs.map((m) => m.id);
+        store.markMessages(photoIds, 'skipped');
+        await this.#reply(sender, chatId, PHOTO_NOT_READ, entry?.id ?? null, null, member);
+        if (fresh.length > photoIds.length) throw new WaitError('The photo could not be read: reading the text messages again.');
+        return `Photo not read by the AI (${error.message}): the sender was asked to type it.`;
+      }
+      throw error;
+    }
+    const ids = fresh.map((m) => m.id);
+
+    if (answer.action === 'ignore' && !entry) {
+      store.markMessages(ids, 'skipped');
+      return `Not about a voucher: ${answer.summary || 'nothing to do'}.`;
+    }
+    if (answer.action === 'cancel') {
+      if (!entry) {
+        store.markMessages(ids, 'skipped');
+        return 'Nothing to cancel.';
+      }
+      store.markMessages(ids, 'used', entry.id);
+      this.#cancel(entry, sender, `The AI read a cancel: ${answer.summary}`);
+      return `${entry.code} cancelled.`;
+    }
+    if (!entry) {
+      entry = store.addEntry(
+        { companyId: sender.companyId, senderId: sender.id, accountId: accountOf(sender), chatId, member, voucherType: sender.voucherType, voucherBase: sender.voucherBase },
+        this.#now(),
+      );
+      const by = member ? ` - ${store.memberName(sender.id, chatId, member) || member}` : '';
+      store.addLog(entry.id, 'STARTED', `From ${sender.name || chatId}${by}`, this.#now());
+    }
+    store.markMessages(ids, 'used', entry.id);
+    store.addLog(entry.id, 'AI', `${answer.action}: ${answer.summary || '-'}`, this.#now());
+    if (answer.action === 'ignore') {
+      // e.g. "thanks" while a voucher is open: nothing changes.
+      this.#publish();
+      return `${entry.code}: nothing new in these messages.`;
+    }
+
+    let checked = this.#check(entry, answer, masters.data, settings, today);
+    // A name that is not in Tally may have been created just now: read the lists again once.
+    if (checked.unknownName && this.#now() - masters.at > 20_000) {
+      masters = await this.#mastersOf(company, { fresh: true });
+      checked = this.#check(entry, answer, masters.data, settings, today);
+    }
+    const { draft, problems } = checked;
+    // Orders / notes cannot be Optional in Tally: always Regular.
+    draft.createAs = canBeOptional(entry.voucherBase) ? sender.createAs : 'regular';
+    const question = problems.length ? problems.join('\n') : answer.action === 'ask' && answer.question ? answer.question : null;
+
+    if (question) {
+      // The same details asked again: the sender is asked whether to cancel instead.
+      const repeated = entry.status === 'collecting' && entry.question && sameQuestion(entry.question, question);
+      // Asked again: with an example of a complete message, made from this voucher / Tally's names.
+      const ask = repeated ? cancelOffer(question, this.#example(entry, draft, masters.data)) : question;
+      store.updateEntry(entry.id, { status: 'collecting', data: draft, question: ask, error: null, total: null }, this.#now());
+      store.addLog(entry.id, repeated ? 'ASKED TO CANCEL' : 'ASKED', ask, this.#now());
+      await this.#reply(sender, chatId, `${ask}\n\n(${entry.code})`, entry.id);
+    } else if (checked.setupError) {
+      store.updateEntry(entry.id, { status: 'failed', data: draft, error: checked.setupError, question: null }, this.#now());
+      store.addLog(entry.id, 'FAILED', checked.setupError, this.#now());
+      await this.#reply(sender, chatId, `Sorry, ${entry.code} could not be created right now. The office has been told.`, entry.id);
+    } else {
+      const total = this.#total(entry, draft);
+      if (sender.confirm) {
+        store.updateEntry(entry.id, { status: 'confirming', data: draft, question: null, error: null, total }, this.#now());
+        store.addLog(entry.id, 'CONFIRM ASKED', `Total ${money(total)}`, this.#now());
+        await this.#reply(sender, chatId, this.#summary(entry, draft, total), entry.id);
+      } else {
+        const queued = store.updateEntry(entry.id, { status: 'queued', data: draft, question: null, error: null, total }, this.#now());
+        store.addLog(entry.id, 'READY', `Total ${money(total)} - creating in Tally.`, this.#now());
+        await this.#queuePost(queued);
+      }
+    }
+    this.#publish();
+    // Messages that arrived while the AI was reading: read again (with the new draft).
+    if (store.newMessages(sender.id, chatId, member).length) throw new WaitError('More messages arrived while reading: reading the chat again.');
+    const now = store.getEntry(entry.id);
+    return `${entry.code}: ${now.status}${now.question ? ` - asked: ${now.question.split('\n')[0]}` : ''}.`;
+  }
+
+  // "Send it like this: ..." - one complete message for this voucher type, with real names.
+  #example(entry, draft, masters) {
+    if (familyOf(entry.voucherBase) === 'accounts') {
+      const party = draft.party || masters.parties?.[0]?.name || 'ABC Traders';
+      return `Send it like this: ${party} 5000 by Cash`;
+    }
+    const party = (draft.partyKnown && draft.party) || masters.parties?.[0]?.name || 'ABC Traders';
+    const known = (draft.items ?? []).find((i) => i.known);
+    const item = known ?? masters.items?.[0] ?? { name: 'Item', unit: '' };
+    const qty = known?.qty > 0 ? known.qty : 4;
+    const rate = known?.rate > 0 ? known.rate : 100;
+    return `Send it like this: ${party}, ${item.name} ${qty}${item.unit ? ` ${item.unit}` : ' qty'}, rate ${rate}`;
+  }
+
+  // The rate of the item in the last created voucher of the same side (sales / purchase):
+  // the same party first, else any party. null when it was never used.
+  #lastRate(entry, itemName, party) {
+    const sales = isSalesSide(entry.voucherBase);
+    const key = String(itemName).toLowerCase();
+    let any = null;
+    for (const e of store.createdEntries(entry.companyId)) {
+      if (e.id === entry.id || familyOf(e.voucherBase) === 'accounts' || isSalesSide(e.voucherBase) !== sales) continue;
+      const line = (e.data?.items ?? []).find((i) => String(i.name).toLowerCase() === key && i.rate > 0);
+      if (!line) continue;
+      if (party && e.data?.party === party) return line.rate;
+      any ??= line.rate;
+    }
+    return any;
+  }
+
+  #total(entry, draft) {
+    return familyOf(entry.voucherBase) === 'accounts' ? entriesTotal(draft.entries ?? []) : voucherTotal(draft.items ?? []);
+  }
+
+  // What the AI sees as the current draft (names and numbers only).
+  #draftForAi(data) {
+    const date = data.date ? isoDay(data.date) : '';
+    if (data.entries) return { date, entries: data.entries.map((e) => ({ ledger: e.ledger, type: e.type, amount: e.amount })), narration: data.narration ?? '' };
+    return {
+      party: data.party ?? '',
+      ledger: data.ledger ?? '',
+      date,
+      items: (data.items ?? []).map((i) => ({ name: i.name, qty: i.qty, rate: i.rateFrom === 'message' ? i.rate : null })),
+      narration: data.narration ?? '',
+    };
+  }
+
+  // The AI's answer checked against Tally again -> { draft, problems[], unknownName, setupError }.
+  #check(entry, answer, masters, settings, today) {
+    return familyOf(entry.voucherBase) === 'accounts'
+      ? this.#checkAccounts(answer, masters, today)
+      : this.#checkItems(entry, answer, masters, settings, today);
+  }
+
+  #checkAccounts(answer, masters, today) {
+    const problems = [];
+    let unknownName = false;
+    const names = (masters.ledgers ?? []).map((l) => l.name);
+    const date = answer.date ? answer.date.replace(/-/g, '') : today;
+    const entries = [];
+    for (const e of answer.entries) {
+      const name = findName(names, e.ledger);
+      if (!name) {
+        unknownName = true;
+        const like = similarNames(names, e.ledger);
+        problems.push(`Ledger "${e.ledger}" was not found in Tally.${like.length ? ` Did you mean: ${like.join(', ')}?` : ''} Please send the exact name.`);
+      }
+      if (!(e.amount > 0)) problems.push(`Please send the amount for ${name ?? e.ledger}.`);
+      if (!e.type) problems.push(`Is ${name ?? e.ledger} debit or credit?`);
+      entries.push({ ledger: name ?? e.ledger, known: Boolean(name), type: e.type, amount: e.amount });
+    }
+    if (entries.length < 2 && !problems.length) problems.push('Please send both sides of the entry (for example the party and Cash / which Bank).');
+    if (!problems.length && entriesTotal(entries, 'Dr') !== entriesTotal(entries, 'Cr')) {
+      problems.push(`Debit total ${money(entriesTotal(entries, 'Dr'))} and credit total ${money(entriesTotal(entries, 'Cr'))} do not match. Please send the correct amounts.`);
+    }
+    const partyNames = new Set(masters.parties.map((p) => p.name));
+    const party = entries.find((e) => partyNames.has(e.ledger))?.ledger ?? entries[0]?.ledger ?? '';
+    return { draft: { party, date, entries, narration: answer.narration, summary: answer.summary }, problems, unknownName, setupError: null };
+  }
+
+  #checkItems(entry, answer, masters, settings, today) {
+    const sales = isSalesSide(entry.voucherBase);
+    const problems = [];
+    let unknownName = false;
+    const partyNames = masters.parties.map((p) => p.name);
+    const itemNames = masters.items.map((i) => i.name);
+    const partyWord = sales ? 'customer' : 'supplier';
+
+    let party = null;
+    if (!answer.party) problems.push(`Please send the ${partyWord} (party) name.`);
+    else {
+      party = findName(partyNames, answer.party);
+      if (!party) {
+        unknownName = true;
+        const like = similarNames(partyNames, answer.party);
+        problems.push(`Party "${answer.party}" was not found in Tally.${like.length ? ` Did you mean: ${like.join(', ')}?` : ''} Please send the exact name.`);
+      }
+    }
+
+    const date = answer.date ? answer.date.replace(/-/g, '') : today;
+    const items = [];
+    if (!answer.items.length) problems.push('Please send the items with quantity.');
+    for (const i of answer.items) {
+      const name = findName(itemNames, i.name);
+      if (!name) {
+        unknownName = true;
+        const like = similarNames(itemNames, i.name);
+        problems.push(`Item "${i.name}" was not found in Tally.${like.length ? ` Did you mean: ${like.join(', ')}?` : ''}`);
+        items.push({ name: i.name, known: false, qty: i.qty, rate: i.rate, unit: '', rateFrom: i.rate ? 'message' : null });
+        continue;
+      }
+      const item = masters.items.find((x) => x.name === name);
+      let rate = i.rate != null && i.rate > 0 ? i.rate : null;
+      let rateFrom = rate ? 'message' : null;
+      if (rate == null) {
+        rate = rateOn(sales ? item.prices : item.costs, date);
+        if (rate != null) rateFrom = 'tally';
+      }
+      // Not in Tally either: the rate of the last voucher with this item (no need to ask again;
+      // the sender sees it in the summary and can send another rate).
+      if (rate == null) {
+        rate = this.#lastRate(entry, name, party);
+        if (rate != null) rateFrom = 'last';
+      }
+      if (!(i.qty > 0)) problems.push(`Please send the quantity of ${name}.`);
+      if (rate == null) problems.push(`Please send the rate of ${name}.`);
+      items.push({ name, known: true, qty: i.qty, rate, unit: item.unit, rateFrom });
+    }
+
+    // Sales / purchase ledger: the AI chooses from Tally's list (checked here); only one -> that one.
+    const what = sales ? 'sales' : 'purchase';
+    const ledgers = sales ? masters.salesLedgers : masters.purchaseLedgers;
+    const chosen = sales ? settings.salesLedger : settings.purchaseLedger;
+    let ledger = chosen || findName(ledgers, answer.ledger) || (ledgers.length === 1 ? ledgers[0] : null);
+    let setupError = null;
+    if (!ledgers.length && !chosen) setupError = `Tally has no ${sales ? 'Sales' : 'Purchase'} Accounts ledger. Create one in Tally.`;
+    else if (!ledger) {
+      problems.push(`Which ${what} ledger should be used: ${ledgers.slice(0, 8).join(', ')}${ledgers.length > 8 ? ' ...' : ''}?`);
+      ledger = null;
+    }
+    return {
+      draft: { party: party ?? answer.party, partyKnown: Boolean(party), date, items, narration: answer.narration, ledger, summary: answer.summary },
+      problems,
+      unknownName,
+      setupError,
+    };
+  }
+
+  #summary(entry, draft, total) {
+    if (draft.entries) {
+      return [
+        `Please check ${entry.code}:`,
+        `${entry.voucherType}`,
+        `Date: ${showDate(draft.date)}`,
+        ...draft.entries.map((e) => `${e.type} ${e.ledger}: ${money(e.amount)}`),
+        `Total: ${money(total)}`,
+        '',
+        'Reply OK to create it, send the changes, or CANCEL.',
+      ].join('\n');
+    }
+    const lines = draft.items.map((l, n) => `${n + 1}. ${l.name} ${l.qty}${l.unit ? ` ${l.unit}` : ''} × ${money(l.rate)} = ${money(lineAmount(l))}${l.rateFrom === 'last' ? ' (last rate)' : ''}`);
+    const lastRate = draft.items.some((l) => l.rateFrom === 'last');
+    return [
+      `Please check ${entry.code}:`,
+      `${entry.voucherType} – ${draft.party}`,
+      `Date: ${showDate(draft.date)}`,
+      ...lines,
+      `Total: ${money(total)}`,
+      '',
+      `Reply OK to create it, send the changes${lastRate ? ' (for example another rate)' : ''}, or CANCEL.`,
+    ].join('\n');
+  }
+
+  async #post({ entryId }, job) {
+    const entry = store.getEntry(entryId);
+    if (!entry) return 'Skipped: the entry no longer exists.';
+    const postable = (d) => Boolean(d && (d.entries?.length >= 2 || (d.items?.length && d.ledger)));
+    if (entry.status !== 'queued' && !(entry.status === 'failed' && postable(entry.data))) {
+      return `Skipped: ${entry.code} is ${entry.status}.`;
+    }
+    const company = getCompany(entry.companyId);
+    if (!company) throw new PermanentError('The company was removed from the app.');
+    const config = this.#tally.getConfig();
+    if (!config) throw new WaitError('Waiting for Tally: Tally is not configured.');
+    const sender = store.getSender(entry.senderId);
+    const settings = store.getSettings(entry.companyId);
+    const d = entry.data;
+    const items = familyOf(entry.voucherBase) !== 'accounts';
+    const ledger = items ? (isSalesSide(entry.voucherBase) ? settings.salesLedger : settings.purchaseLedger) || d.ledger : null;
+    // The sender's CURRENT "Create as" setting (changed after the draft was made? the new one counts).
+    const createAs = canBeOptional(entry.voucherBase) ? sender?.createAs ?? d.createAs ?? 'optional' : 'regular';
+
+    // An earlier try may have created it just before the app closed: never create it twice.
+    if (entry.postStartedAt) {
+      const existing = await this.#tally.source.byReference(config, company.name, entry.code, d.date);
+      if (existing) return this.#created(entry, sender, existing.masterId, existing.voucherNumber, 'Found in Tally (created by the earlier try).', existing.isOptional);
+    }
+    store.updateEntry(entry.id, { postStartedAt: this.#now() }, this.#now());
+    const voucher = {
+      voucherType: entry.voucherType,
+      base: entry.voucherBase,
+      date: d.date,
+      party: d.party,
+      ledger,
+      lines: items ? d.items.map((i) => ({ name: i.name, qty: i.qty, unit: i.unit, rate: i.rate })) : [],
+      entries: items ? [] : d.entries.map((e) => ({ ledger: e.ledger, type: e.type, amount: e.amount })),
+      optional: createAs !== 'regular',
+      narration: [d.narration, `From WhatsApp (${entry.code})`].filter(Boolean).join(' - '),
+      code: entry.code,
+    };
+    try {
+      const result = await this.#tally.source.create(config, company.name, voucher);
+      const { masterId, number, optional } = await this.#readBack(entry, company.name, config, result.lastMasterId, voucher);
+      return this.#created(entry, sender, masterId, number, null, optional);
+    } catch (error) {
+      if (isConnectionProblem(error)) throw error;
+      const attempt = (job?.attempts ?? 0) + 1;
+      const last = error instanceof PermanentError || job?.inline || attempt >= qstore.getSettings().maxAttempts;
+      store.updateEntry(entry.id, { error: error.message, ...(last ? { status: 'failed' } : {}) }, this.#now());
+      store.addLog(entry.id, last ? 'FAILED' : 'ERROR', error.message, this.#now());
+      if (last && sender) await this.#reply(sender, entry.chatId, `Sorry, ${entry.code} could not be created in Tally. The office will check it.`, entry.id);
+      this.#publish();
+      throw error;
+    }
+  }
+
+  // After the voucher is created: its number, and whether it really is Optional. When
+  // Optional was asked for but Tally saved it as Regular, the same voucher is altered to
+  // Optional (only the optional tags, like Ctrl+L). Problems here never undo the creation.
+  async #readBack(entry, companyName, config, lastMasterId, voucher) {
+    const src = this.#tally.source;
+    const read = async () => {
+      let v = null;
+      try {
+        if (lastMasterId) v = await src.byMasterId(config, companyName, lastMasterId, voucher.date);
+        if (!v) v = await src.byReference(config, companyName, entry.code, voucher.date);
+      } catch {
+        v = null;
+      }
+      return v;
+    };
+    let found = await read();
+    const masterId = found?.masterId ?? lastMasterId ?? null;
+    let optional = voucher.optional;
+    if (voucher.optional && found && !found.isOptional) {
+      try {
+        await src.makeOptional(config, companyName, { masterId, date: voucher.date, voucherType: voucher.voucherType });
+        found = (await read()) ?? found;
+        optional = Boolean(found.isOptional);
+        store.addLog(
+          entry.id,
+          optional ? 'OPTIONAL' : 'WARNING',
+          optional ? 'Tally saved it as Regular; changed to Optional.' : 'Tally kept the voucher Regular (Optional was asked for).',
+          this.#now(),
+        );
+      } catch (error) {
+        optional = false;
+        store.addLog(entry.id, 'WARNING', `Created as Regular: could not make it Optional (${error.message})`, this.#now());
+      }
+    }
+    return { masterId, number: found?.voucherNumber || null, optional };
+  }
+
+  async #created(entry, sender, masterId, voucherNumber, note = null, optional = null) {
+    store.updateEntry(entry.id, { status: 'created', tallyMasterId: masterId ?? null, voucherNumber: voucherNumber || null, error: null }, this.#now());
+    store.addLog(entry.id, 'CREATED', note ?? `${entry.voucherType}${voucherNumber ? ` no. ${voucherNumber}` : ''} created in Tally.`, this.#now());
+    if (sender) {
+      const opt = canBeOptional(entry.voucherBase) && (optional ?? (entry.data.createAs ?? 'optional') !== 'regular');
+      const text = `✅ ${entry.code}: ${entry.voucherType}${voucherNumber ? ` no. ${voucherNumber}` : ''} created in Tally${entry.data.party ? ` for ${entry.data.party}` : ''}, total ${money(entry.total ?? this.#total(entry, entry.data))}.${
+        opt ? '\n(Optional voucher – it becomes final after approval.)' : ''
+      }`;
+      if (this.#tallyPdf && this.#pdfDir && masterId) {
+        await this.#queue.submit({
+          kind: 'vai.pdf',
+          companyId: entry.companyId,
+          feature: FEATURE,
+          title: `Voucher with AI: PDF of ${entry.code} to ${sender.name || entry.chatId}`,
+          payload: { entryId: entry.id, text },
+          dedupeKey: `vai.pdf:${entry.id}`,
+        });
+      } else {
+        await this.#reply(sender, entry.chatId, text, entry.id);
+      }
+    }
+    this.#publish();
+    return `${entry.code} created in Tally${voucherNumber ? ` (no. ${voucherNumber})` : ''}.`;
+  }
+
+  // ---------------------------------------------------------------- screens
+
+  async getConfig(companyId) {
+    const company = requireCompany(companyId);
+    let ai = { model: null, keySaved: false };
+    try {
+      const info = await this.#ai.get(companyId);
+      ai = { model: info.model?.name ?? null, keySaved: Boolean(info.apiKey?.saved) };
+    } catch {
+      // shown as "no key"
+    }
+    return {
+      companyId,
+      companyName: company.name,
+      settings: { enabled: store.getSettings(companyId).enabled },
+      defaultPrompts: Object.fromEntries(BASES.map((b) => [b, defaultPromptFor(b)])),
+      defaultHistory: DEFAULT_HISTORY,
+      bases: BASES.map((b) => ({ name: b, family: KINDS[b].family, canBeOptional: canBeOptional(b) })),
+      // "Received on" is automatic: the company's one WhatsApp number (like Voucher Approval).
+      senders: store.listSenders(companyId).map((s) => ({ ...s, accountId: accountOf(s) })),
+      companyAccountId: companyNumberId(companyId),
+      accounts: listAccounts()
+        .filter((a) => a.companyId === companyId)
+        .map((a) => ({ id: a.id, label: accountLabel(a), phoneNumber: a.phoneNumber ?? null })),
+      ai,
+    };
+  }
+
+  async saveSettings(companyId, input = {}) {
+    requireCompany(companyId);
+    const patch = {};
+    if ('enabled' in input) patch.enabled = input.enabled === true;
+    store.saveSettings(companyId, patch, this.#now());
+    this.#publish();
+    return this.getConfig(companyId);
+  }
+
+  async saveSender(companyId, input = {}) {
+    requireCompany(companyId);
+    const id = input.id ? Number(input.id) : null;
+    if (id && store.getSender(id)?.companyId !== companyId) throw new VaiError('Sender not found.');
+    const kind = input.kind === 'group' ? 'group' : input.kind === 'number' ? 'number' : null;
+    if (!kind) throw new VaiError('Who will send: choose Number or Group.');
+    let target;
+    if (kind === 'number') {
+      target = normalizePhone(input.target);
+      if (!target) throw new VaiError('Enter a valid mobile number, e.g. +91 98765 43210.');
+    } else {
+      target = String(input.target ?? '').trim();
+      if (!GROUP_JID.test(target)) throw new VaiError('Choose a WhatsApp group.');
+    }
+    const name = String(input.name ?? '').trim().slice(0, LIMITS.nameMax);
+    // "Received on" is automatic: the company's one WhatsApp number, whatever is sent.
+    const accountId = companyNumberId(companyId);
+    const account = accountId ? getAccount(accountId) : null;
+    if (!account) throw new VaiError('No WhatsApp number is linked to this company: connect one first (3. Connect WhatsApp).');
+    if (kind === 'number' && normalizePhone(account.phoneNumber) === target) {
+      throw new VaiError('The sender cannot be the receiving WhatsApp number itself.');
+    }
+    const voucherType = String(input.voucherType ?? '').trim();
+    if (!voucherType) throw new VaiError('Choose the voucher type.');
+    if (!BASES.includes(input.voucherBase)) {
+      throw new VaiError(`"${voucherType}" cannot be created by Voucher with AI (stock-only and payroll types are not supported). Choose another voucher type.`);
+    }
+    if (input.createAs !== undefined && !['optional', 'regular'].includes(input.createAs)) throw new VaiError('Create as: choose Optional or Regular.');
+    let prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
+    if (prompt === defaultPromptFor(input.voucherBase).trim()) prompt = ''; // unchanged = the default (follows app updates)
+    if (prompt.length > LIMITS.promptMax) throw new VaiError(`Custom prompt: at most ${LIMITS.promptMax} characters.`);
+    const history = input.history === undefined || input.history === null || input.history === '' ? DEFAULT_HISTORY : Number(input.history);
+    if (!Number.isInteger(history) || history < LIMITS.historyMin || history > LIMITS.historyMax) {
+      throw new VaiError(`Chat history must be a whole number from ${LIMITS.historyMin} to ${LIMITS.historyMax}.`);
+    }
+    const existing = store.findSender(companyId, kind, target);
+    if (existing && existing.id !== id) throw new VaiError(`This ${kind === 'group' ? 'group' : 'number'} is already in the list${existing.name ? ` (${existing.name})` : ''}.`);
+    store.saveSender(
+      companyId,
+      id,
+      {
+        kind,
+        target,
+        name,
+        accountId: account.id,
+        enabled: input.enabled !== false,
+        voucherType,
+        voucherBase: input.voucherBase,
+        prompt: prompt || null,
+        history,
+        confirm: input.confirm !== false,
+        createAs: input.createAs === 'regular' || !canBeOptional(input.voucherBase) ? 'regular' : 'optional',
+      },
+      this.#now(),
+    );
+    this.#publish();
+    return this.getConfig(companyId);
+  }
+
+  async deleteSender(companyId, senderId) {
+    requireCompany(companyId);
+    if (store.getSender(Number(senderId))?.companyId !== companyId) throw new VaiError('Sender not found.');
+    store.deleteSender(Number(senderId));
+    this.#publish();
+    return this.getConfig(companyId);
+  }
+
+  // All voucher types of the company: [{ name, base, supported }] (base null = cannot be created here).
+  async listVoucherTypes(companyId) {
+    const company = requireCompany(companyId);
+    const config = this.#tally.getConfig();
+    if (!config) throw new VaiError('Configure Tally first.');
+    const types = await this.#tally.source.voucherTypes(config, company.name);
+    return types.map((t) => {
+      const base = baseOf(types, t.name);
+      return { name: t.name, base, supported: Boolean(base) };
+    });
+  }
+
+  async listLedgers(companyId) {
+    const company = requireCompany(companyId);
+    if (!this.#tally.getConfig()) throw new VaiError('Configure Tally first.');
+    const { data } = await this.#mastersOf(company, { fresh: true });
+    return { salesLedgers: data.salesLedgers, purchaseLedgers: data.purchaseLedgers, parties: data.parties.length, items: data.items.length };
+  }
+
+  async listGroups(companyId, accountId) {
+    requireCompany(companyId);
+    const account = getAccount(accountId ?? '');
+    if (account?.companyId !== companyId) throw new VaiError('Choose a WhatsApp number of this company first.');
+    let socket = null;
+    try {
+      socket = this.#whatsapp.getSocket(account.id);
+    } catch {
+      socket = null;
+    }
+    if (!socket) throw new VaiError(`${accountLabel(account)} is not connected, so its WhatsApp groups cannot be read.`);
+    const groups = await socket.groupFetchAllParticipating();
+    return Object.values(groups ?? {})
+      .map((g) => ({ id: g.id, name: g.subject || g.id }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  listEntries(companyId, { page = 1, pageSize = 10, status = '' } = {}) {
+    requireCompany(companyId);
+    const size = Math.min(Math.max(Number(pageSize) || 10, 1), 100);
+    const p = Math.max(Number(page) || 1, 1);
+    const { total, rows } = store.listEntries(companyId, { limit: size, offset: (p - 1) * size, status: typeof status === 'string' ? status : '' });
+    const names = new Map(store.listSenders(companyId).map((s) => [s.id, s.name || s.target]));
+    // In a group: "Group name · member name", so each member's voucher is clear.
+    const nameOf = (e) => {
+      const base = names.get(e.senderId) ?? 'Removed sender';
+      return e.member ? `${base} · ${store.memberName(e.senderId, e.chatId, e.member) || e.member}` : base;
+    };
+    return { total, page: p, pageSize: size, rows: rows.map((e) => ({ ...e, senderName: nameOf(e) })) };
+  }
+
+  getEntry(companyId, entryId) {
+    requireCompany(companyId);
+    const entry = store.getEntry(Number(entryId));
+    if (!entry || entry.companyId !== companyId) throw new VaiError('Entry not found.');
+    const sender = store.getSender(entry.senderId);
+    const by = entry.member ? ` · ${store.memberName(entry.senderId, entry.chatId, entry.member) || entry.member}` : '';
+    return { ...entry, senderName: `${sender ? sender.name || sender.target : 'Removed sender'}${by}`, messages: store.entryMessages(entry.id), log: store.listLog(entry.id) };
+  }
+
+  cancelEntry(companyId, entryId) {
+    requireCompany(companyId);
+    const entry = store.getEntry(Number(entryId));
+    if (!entry || entry.companyId !== companyId) throw new VaiError('Entry not found.');
+    if (!['collecting', 'confirming', 'queued'].includes(entry.status)) throw new VaiError(`${entry.code} is ${entry.status} and cannot be cancelled.`);
+    if (entry.status === 'queued' && entry.postStartedAt) throw new VaiError(`${entry.code} is being created in Tally right now.`);
+    this.#cancel(entry, store.getSender(entry.senderId), 'Cancelled from the app.');
+    return this.getEntry(companyId, entry.id);
+  }
+
+  // Removed companies: turned off only. Settings, senders and entries are kept and come
+  // back (off) when the same company is added again.
+  pruneCompanies() {
+    const ids = new Set(listCompanies().map((c) => c.id));
+    for (const companyId of store.enabledCompanyIds()) {
+      if (!ids.has(companyId)) store.saveSettings(companyId, { enabled: false }, this.#now());
+    }
+  }
+}
+
+export const voucherAiService = new VoucherAiService();

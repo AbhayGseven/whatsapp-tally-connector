@@ -1,0 +1,31 @@
+# Installed packages (made again by "npm install")
+node_modules/
+
+# Build output (made again by "npm run build:renderer" / "npm run dist:win")
+dist/
+release/
+
+# Logs, test coverage, temp files
+*.log
+coverage/
+*.tmp
+
+# Secrets
+.env
+.env.*
+
+# Local app data: database, WhatsApp sessions (login), PDFs - never on GitHub
+.dev-data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+sessions/
+creds.json
+
+# Editor / OS files
+.vscode/
+.idea/
+.claude/settings.local.json
+Thumbs.db
+.DS_Store

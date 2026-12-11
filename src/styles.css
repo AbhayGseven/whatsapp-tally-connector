@@ -1,0 +1,162 @@
+:root {
+  --bg: #f5f7f6;
+  --surface: #ffffff;
+  --fg: #1d2724;
+  --muted: #64716d;
+  --line: #e4e9e7;
+  --accent: #128c5e;
+  --accent-strong: #0d6f4a;
+  --sidebar: #15211d;
+  --sidebar-fg: #e8efec;
+
+  --ok: #0f7a4f;
+  --ok-bg: #e2f4ec;
+  --info: #1f5fa8;
+  --info-bg: #e5eefa;
+  --warn: #9a5a00;
+  --warn-bg: #fdf1dc;
+  --bad: #b3261e;
+  --bad-bg: #fbe6e4;
+  --idle-bg: #edf0ef;
+
+  --font: 'Segoe UI', system-ui, -apple-system, Ubuntu, sans-serif;
+  --font-mono: 'Cascadia Mono', Consolas, 'Ubuntu Mono', monospace;
+
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101614;
+    --surface: #18201d;
+    --fg: #e6ece9;
+    --muted: #93a19c;
+    --line: #26302c;
+    --sidebar: #0b100e;
+    --ok: #5fd39c;
+    --ok-bg: #173327;
+    --info: #8db8ee;
+    --info-bg: #182a40;
+    --warn: #f0b860;
+    --warn-bg: #3a2b12;
+    --bad: #f28b82;
+    --bad-bg: #3d1a18;
+    --idle-bg: #222b28;
+    color-scheme: dark;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+h1 {
+  font-size: 22px;
+  margin: 0;
+}
+
+h2 {
+  font-size: 15px;
+  margin: 0 0 12px;
+}
+
+dl {
+  margin: 0;
+}
+
+.muted {
+  color: var(--muted);
+  margin: 0;
+}
+
+.page-header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 20px;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 18px 22px;
+  margin-bottom: 18px;
+}
+
+input {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 9px 11px;
+}
+
+input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.btn {
+  font: inherit;
+  font-weight: 600;
+  padding: 8px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.btn--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.btn--primary:not(:disabled):hover {
+  background: var(--accent-strong);
+}
+
+.alert {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.alert--ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.alert--warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.alert--bad {
+  background: var(--bad-bg);
+  color: var(--bad);
+}
+
+a {
+  color: var(--accent);
+}

@@ -1,0 +1,146 @@
+<script setup>
+import { onMounted } from 'vue';
+import { useStatusStore } from './stores/status.js';
+import StatusBadge from './components/StatusBadge.vue';
+
+const status = useStatusStore();
+onMounted(() => status.init());
+
+const links = [
+  { to: '/tally', label: '1. Configure Tally' },
+  { to: '/companies', label: '2. Connect Company' },
+  { to: '/whatsapp', label: '3. Connect WhatsApp' },
+  { to: '/settings', label: '4. Settings' },
+  { to: '/voucher-approval', label: '5. Voucher Approval' },
+  { to: '/outstanding', label: '6. Outstanding Reminders' },
+  { to: '/voucher-ai', label: '7. Voucher with AI' },
+  { to: '/master-ai', label: '8. Master with AI' },
+  { to: '/customer-requests', label: '9. Customer Requests with AI' },
+  { to: '/queue', label: 'Action Queue' },
+  { to: '/status', label: 'Connection Status' },
+];
+</script>
+
+<template>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand__mark" aria-hidden="true">W</div>
+        <div>
+          <div class="brand__name">WhatsApp Tally</div>
+          <div class="brand__sub">Connector</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <RouterLink v-for="link in links" :key="link.to" :to="link.to" class="nav__link">
+          {{ link.label }}
+        </RouterLink>
+      </nav>
+
+      <div class="sidebar__footer">
+        <div class="mini">
+          <span>WhatsApp</span>
+          <StatusBadge :status="status.whatsapp.status" />
+        </div>
+        <div class="mini">
+          <span>Tally</span>
+          <StatusBadge :status="status.tally.status" />
+        </div>
+        <div v-if="status.appInfo" class="version">
+          v{{ status.appInfo.version }} · {{ status.appInfo.publisher?.name }}
+        </div>
+      </div>
+    </aside>
+
+    <main class="content">
+      <p v-if="status.loadError" class="alert alert--bad">{{ status.loadError }}</p>
+      <RouterView />
+    </main>
+  </div>
+</template>
+
+<style scoped>
+.shell {
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  height: 100vh;
+}
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  background: var(--sidebar);
+  color: var(--sidebar-fg);
+  padding: 20px 14px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 8px 22px;
+}
+.brand__mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 700;
+}
+.brand__name {
+  font-weight: 700;
+  font-size: 15px;
+}
+.brand__sub {
+  font-size: 12px;
+  opacity: 0.7;
+}
+.nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav__link {
+  padding: 9px 12px;
+  border-radius: 8px;
+  color: inherit;
+  text-decoration: none;
+  font-size: 14px;
+  opacity: 0.82;
+}
+.nav__link:hover {
+  background: rgba(255, 255, 255, 0.07);
+  opacity: 1;
+}
+.nav__link.router-link-active {
+  background: rgba(255, 255, 255, 0.12);
+  opacity: 1;
+  font-weight: 600;
+}
+.sidebar__footer {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 8px;
+}
+.mini {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  opacity: 0.9;
+}
+.version {
+  font-size: 11.5px;
+  opacity: 0.5;
+  padding-top: 6px;
+}
+.content {
+  overflow-y: auto;
+  padding: 28px 36px;
+}
+</style>

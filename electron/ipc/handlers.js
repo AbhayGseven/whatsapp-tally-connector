@@ -1,0 +1,388 @@
+// IPC surface between the renderer and the main process.
+//
+// Every handler:
+//  - rejects calls that do not come from the application's own page,
+//  - returns an envelope { ok, data } / { ok: false, error } so error messages
+//    reach the UI cleanly (preload unwraps it),
+//  - never returns secrets.
+import { app, ipcMain, shell } from 'electron';
+import { appState } from '../services/appState.js';
+import { getDeviceUuid } from '../services/database.js';
+import { TallyError, tallyService } from '../services/tallyService.js';
+import { getStartupInfo, setStartupEnabled } from '../services/startupService.js';
+import { installDownloadedUpdate } from '../services/updateService.js';
+import { UserError, whatsappService } from '../services/whatsappService.js';
+import { SettingsError, companySettingsService } from '../services/companySettingsService.js';
+import { VaError, voucherApprovalService } from '../services/voucherApproval/index.js';
+import { OrError, outstandingReminderService } from '../services/outstanding/index.js';
+import { VaiError, voucherAiService } from '../services/voucherAi/index.js';
+import { MaiError, masterAiService } from '../services/masterAi/index.js';
+import { CrError, customerRequestsService } from '../services/customerRequests/index.js';
+import { PUBLISHER } from '../services/publisher.js';
+import { QueueError, actionQueue } from '../services/queue/index.js';
+
+const registeredChannels = [];
+
+export class ValidationError extends Error {}
+
+function handle(channel, isTrustedSender, fn) {
+  ipcMain.handle(channel, async (event, payload) => {
+    if (!isTrustedSender(event.senderFrame)) {
+      return { ok: false, error: 'Untrusted IPC sender.' };
+    }
+    try {
+      return { ok: true, data: await fn(payload) };
+    } catch (error) {
+      // These messages are written for the user (Tally errors describe the address or Tally's reply).
+      if (error instanceof ValidationError ||
+        error instanceof UserError ||
+        error instanceof TallyError ||
+        error instanceof SettingsError ||
+        error instanceof VaError ||
+        error instanceof OrError ||
+        error instanceof VaiError ||
+        error instanceof MaiError ||
+        error instanceof CrError ||
+        error instanceof QueueError) {
+        return { ok: false, error: error.message };
+      }
+      console.error(`[ipc] ${channel} failed:`, error?.message ?? error);
+      return { ok: false, error: 'Internal error. Check the application log for details.' };
+    }
+  });
+  registeredChannels.push(channel);
+}
+
+function requireObject(payload) {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new ValidationError('Invalid request.');
+  }
+  return payload;
+}
+
+export function registerIpcHandlers({ getMainWindow, isTrustedSender }) {
+  handle('app:get-info', isTrustedSender, () => ({
+    name: app.getName(),
+    version: app.getVersion(),
+    platform: process.platform,
+    arch: process.arch,
+    electron: process.versions.electron,
+    deviceUuid: getDeviceUuid(),
+    startup: getStartupInfo(),
+    publisher: PUBLISHER,
+  }));
+
+  handle('app:set-startup', isTrustedSender, (enabled) => {
+    if (typeof enabled !== 'boolean') throw new ValidationError('Invalid startup setting.');
+    try {
+      setStartupEnabled(enabled);
+    } catch (error) {
+      throw new ValidationError(error.message);
+    }
+    return getStartupInfo();
+  });
+
+  handle('app:install-update', isTrustedSender, () => {
+    try {
+      return installDownloadedUpdate();
+    } catch (error) {
+      throw new ValidationError(error.message);
+    }
+  });
+
+  handle('status:get', isTrustedSender, () => appState.snapshot());
+
+  handle('status:clear-errors', isTrustedSender, () => {
+    appState.clearErrors();
+    return appState.snapshot();
+  });
+
+  // ---- WhatsApp (2.3): each number belongs to a connected company.
+  handle('whatsapp:add-account', isTrustedSender, (payload) => {
+    const { companyId, label } = requireObject(payload);
+    return whatsappService.addAccount({ companyId, label });
+  });
+  handle('whatsapp:connect', isTrustedSender, (id) => whatsappService.connect(id));
+  handle('whatsapp:remove-account', isTrustedSender, (id) => whatsappService.removeAccount(id));
+
+  // ---- Tally (2.1 configure, 2.2 companies).
+  handle('tally:get-config', isTrustedSender, () => tallyService.getConfig());
+  handle('tally:test-connection', isTrustedSender, (payload) => tallyService.testConnection(requireObject(payload)));
+  handle('tally:save-config', isTrustedSender, (payload) => tallyService.saveConfig(requireObject(payload)));
+  handle('tally:list-open-companies', isTrustedSender, () => tallyService.listOpenCompanies());
+  handle('tally:get-saved-open-companies', isTrustedSender, () => tallyService.getSavedOpenCompanies());
+  handle('tally:add-company', isTrustedSender, (payload) => {
+    const { guid, name } = requireObject(payload);
+    if ((guid != null && typeof guid !== 'string') || typeof name !== 'string' || !name) {
+      throw new ValidationError('Invalid company.');
+    }
+    return tallyService.addCompany({ guid: guid || null, name });
+  });
+  handle('tally:remove-company', isTrustedSender, (id) => {
+    if (typeof id !== 'string') throw new ValidationError('Invalid company.');
+    return tallyService.removeCompany(id);
+  });
+
+  // ---- 2.4 Settings: one OpenAI API key + AI model per company (keys go in, never come back out).
+  const companyIdOf = (id) => {
+    if (typeof id !== 'string' || !id) throw new ValidationError('Choose a company.');
+    return id;
+  };
+  handle('settings:get', isTrustedSender, (companyId) => companySettingsService.get(companyIdOf(companyId)));
+  handle('settings:set-api-key', isTrustedSender, (payload) => {
+    const { companyId, apiKey } = requireObject(payload);
+    return companySettingsService.setApiKey(companyIdOf(companyId), apiKey);
+  });
+  handle('settings:clear-api-key', isTrustedSender, (companyId) => companySettingsService.clearApiKey(companyIdOf(companyId)));
+  handle('settings:test-api-key', isTrustedSender, (payload) => {
+    const { companyId, apiKey } = requireObject(payload);
+    return companySettingsService.testApiKey(companyIdOf(companyId), typeof apiKey === 'string' && apiKey ? apiKey : null);
+  });
+  handle('settings:set-model', isTrustedSender, (payload) => {
+    const { companyId, model } = requireObject(payload);
+    return companySettingsService.setModel(companyIdOf(companyId), typeof model === 'string' ? model : '');
+  });
+  handle('settings:test-model', isTrustedSender, (payload) => {
+    const { companyId, model, apiKey } = requireObject(payload);
+    return companySettingsService.testModel(
+      companyIdOf(companyId),
+      typeof model === 'string' ? model : '',
+      typeof apiKey === 'string' && apiKey ? apiKey : null,
+    );
+  });
+
+  // ---- Feature 3: Voucher with AI (settings and senders per company, entries).
+  const vaiCompany = (id) => {
+    if (typeof id !== 'string' || !id) throw new ValidationError('Choose a company.');
+    return id;
+  };
+  handle('vai:get-config', isTrustedSender, (companyId) => voucherAiService.getConfig(vaiCompany(companyId)));
+  handle('vai:save-settings', isTrustedSender, (payload) => {
+    const { companyId, settings } = requireObject(payload);
+    return voucherAiService.saveSettings(vaiCompany(companyId), requireObject(settings));
+  });
+  handle('vai:save-sender', isTrustedSender, (payload) => {
+    const { companyId, sender } = requireObject(payload);
+    return voucherAiService.saveSender(vaiCompany(companyId), requireObject(sender));
+  });
+  handle('vai:delete-sender', isTrustedSender, (payload) => {
+    const { companyId, senderId } = requireObject(payload);
+    return voucherAiService.deleteSender(vaiCompany(companyId), senderId);
+  });
+  handle('vai:voucher-types', isTrustedSender, (companyId) => voucherAiService.listVoucherTypes(vaiCompany(companyId)));
+  handle('vai:ledgers', isTrustedSender, (companyId) => voucherAiService.listLedgers(vaiCompany(companyId)));
+  handle('vai:groups', isTrustedSender, (payload) => {
+    const { companyId, accountId } = requireObject(payload);
+    return voucherAiService.listGroups(vaiCompany(companyId), typeof accountId === 'string' ? accountId : null);
+  });
+  handle('vai:list-entries', isTrustedSender, (payload) => {
+    const { companyId, page, pageSize, status } = requireObject(payload);
+    return voucherAiService.listEntries(vaiCompany(companyId), { page, pageSize, status });
+  });
+  handle('vai:get-entry', isTrustedSender, (payload) => {
+    const { companyId, entryId } = requireObject(payload);
+    return voucherAiService.getEntry(vaiCompany(companyId), entryId);
+  });
+  handle('vai:cancel-entry', isTrustedSender, (payload) => {
+    const { companyId, entryId } = requireObject(payload);
+    return voucherAiService.cancelEntry(vaiCompany(companyId), entryId);
+  });
+
+  // ---- Feature 4: Master with AI (settings and senders per company, entries).
+  const maiCompany = (id) => {
+    if (typeof id !== 'string' || !id) throw new ValidationError('Choose a company.');
+    return id;
+  };
+  handle('mai:get-config', isTrustedSender, (companyId) => masterAiService.getConfig(maiCompany(companyId)));
+  handle('mai:save-settings', isTrustedSender, (payload) => {
+    const { companyId, settings } = requireObject(payload);
+    return masterAiService.saveSettings(maiCompany(companyId), requireObject(settings));
+  });
+  handle('mai:save-sender', isTrustedSender, (payload) => {
+    const { companyId, sender } = requireObject(payload);
+    return masterAiService.saveSender(maiCompany(companyId), requireObject(sender));
+  });
+  handle('mai:delete-sender', isTrustedSender, (payload) => {
+    const { companyId, senderId } = requireObject(payload);
+    return masterAiService.deleteSender(maiCompany(companyId), senderId);
+  });
+  handle('mai:groups', isTrustedSender, (payload) => {
+    const { companyId, accountId } = requireObject(payload);
+    return masterAiService.listGroups(maiCompany(companyId), typeof accountId === 'string' ? accountId : null);
+  });
+  handle('mai:list-entries', isTrustedSender, (payload) => {
+    const { companyId, page, pageSize, status } = requireObject(payload);
+    return masterAiService.listEntries(maiCompany(companyId), { page, pageSize, status });
+  });
+  handle('mai:get-entry', isTrustedSender, (payload) => {
+    const { companyId, entryId } = requireObject(payload);
+    return masterAiService.getEntry(maiCompany(companyId), entryId);
+  });
+  handle('mai:cancel-entry', isTrustedSender, (payload) => {
+    const { companyId, entryId } = requireObject(payload);
+    return masterAiService.cancelEntry(maiCompany(companyId), entryId);
+  });
+
+  // ---- Feature 5: Customer Requests (settings, synced numbers, requests per company).
+  const crCompany = (id) => {
+    if (typeof id !== 'string' || !id) throw new ValidationError('Choose a company.');
+    return id;
+  };
+  handle('cr:get-config', isTrustedSender, (companyId) => customerRequestsService.getConfig(crCompany(companyId)));
+  handle('cr:save-settings', isTrustedSender, (payload) => {
+    const { companyId, settings } = requireObject(payload);
+    return customerRequestsService.saveSettings(crCompany(companyId), requireObject(settings));
+  });
+  handle('cr:sync-now', isTrustedSender, (companyId) => customerRequestsService.syncNow(crCompany(companyId)));
+  handle('cr:groups', isTrustedSender, (companyId) => customerRequestsService.listGroups(crCompany(companyId)));
+  handle('cr:link-group', isTrustedSender, (payload) => {
+    const { companyId, link } = requireObject(payload);
+    return customerRequestsService.linkGroup(crCompany(companyId), requireObject(link));
+  });
+  handle('cr:set-group-members', isTrustedSender, (payload) => {
+    const { companyId, groupId, members } = requireObject(payload);
+    return customerRequestsService.setGroupMembers(crCompany(companyId), typeof groupId === 'string' ? groupId : '', members);
+  });
+  handle('cr:unlink-group', isTrustedSender, (payload) => {
+    const { companyId, groupId } = requireObject(payload);
+    return customerRequestsService.unlinkGroup(crCompany(companyId), typeof groupId === 'string' ? groupId : '');
+  });
+  handle('cr:list-requests', isTrustedSender, (payload) => {
+    const { companyId, page, pageSize, status } = requireObject(payload);
+    return customerRequestsService.listRequests(crCompany(companyId), { page, pageSize, status });
+  });
+
+  // ---- Feature 1: Voucher Approval (settings and rules per company).
+  const vaCompany = (id) => {
+    if (typeof id !== 'string' || !id) throw new ValidationError('Choose a company.');
+    return id;
+  };
+  handle('va:get-settings', isTrustedSender, (companyId) => voucherApprovalService.getSettings(vaCompany(companyId)));
+  handle('va:save-settings', isTrustedSender, (payload) => {
+    const { companyId, settings } = requireObject(payload);
+    return voucherApprovalService.saveSettings(vaCompany(companyId), requireObject(settings));
+  });
+  handle('va:list-rules', isTrustedSender, (companyId) => voucherApprovalService.listRules(vaCompany(companyId)));
+  handle('va:save-rule', isTrustedSender, (payload) => {
+    const { companyId, rule } = requireObject(payload);
+    return voucherApprovalService.saveRule(vaCompany(companyId), requireObject(rule));
+  });
+  handle('va:delete-rule', isTrustedSender, (payload) => {
+    const { companyId, ruleId } = requireObject(payload);
+    if (typeof ruleId !== 'string' || !ruleId) throw new ValidationError('Invalid rule.');
+    return voucherApprovalService.deleteRule(vaCompany(companyId), ruleId);
+  });
+  handle('va:list-contacts', isTrustedSender, (companyId) => voucherApprovalService.listContacts(vaCompany(companyId)));
+  handle('va:list-voucher-types', isTrustedSender, (companyId) => voucherApprovalService.listVoucherTypes(vaCompany(companyId)));
+  handle('va:list-groups', isTrustedSender, (payload) => {
+    const { companyId, senderSessionId } = requireObject(payload);
+    const sender = typeof senderSessionId === 'string' && senderSessionId ? senderSessionId : null;
+    return voucherApprovalService.listGroups(vaCompany(companyId), sender);
+  });
+  handle('va:scan-now', isTrustedSender, (companyId) => voucherApprovalService.scanNow(vaCompany(companyId)));
+  handle('va:resume-posting', isTrustedSender, (companyId) => voucherApprovalService.resumePosting(vaCompany(companyId)));
+  handle('va:recheck', isTrustedSender, (companyId) => voucherApprovalService.recheckNoRule(vaCompany(companyId)));
+  handle('va:list-approvals', isTrustedSender, (payload) => {
+    const { companyId, filters } = requireObject(payload);
+    const f = filters && typeof filters === 'object' ? filters : {};
+    const str = (v) => (typeof v === 'string' && v ? v : undefined);
+    const num = (v) => (Number.isFinite(v) && v > 0 ? v : undefined);
+    return voucherApprovalService.listApprovals(vaCompany(companyId), {
+      status: str(f.status),
+      voucherType: str(f.voucherType),
+      search: str(f.search),
+      from: num(f.from),
+      to: num(f.to),
+    });
+  });
+  const vaApproval = (payload) => {
+    const { companyId, approvalId } = requireObject(payload);
+    if (!Number.isInteger(approvalId)) throw new ValidationError('Invalid approval.');
+    return [vaCompany(companyId), approvalId];
+  };
+  handle('va:get-approval', isTrustedSender, (p) => voucherApprovalService.getApproval(...vaApproval(p)));
+  handle('va:resend', isTrustedSender, (p) => voucherApprovalService.resend(...vaApproval(p)));
+  handle('va:retry-post', isTrustedSender, (p) => voucherApprovalService.retryPost(...vaApproval(p)));
+  handle('va:cancel', isTrustedSender, (p) => voucherApprovalService.cancel(...vaApproval(p)));
+  handle('va:send-again', isTrustedSender, (p) => voucherApprovalService.sendAgain(...vaApproval(p)));
+  handle('va:open-pdf', isTrustedSender, async (p) => {
+    const error = await shell.openPath(voucherApprovalService.pdfPath(...vaApproval(p)));
+    if (error) throw new ValidationError(`Could not open the PDF: ${error}`);
+    return true;
+  });
+
+  // ---- Feature 2: Outstanding Reminders (settings per company, preview, log).
+  const orLedger = (v) => {
+    if (typeof v !== 'string' || !v) throw new ValidationError('Choose a customer.');
+    return v;
+  };
+  handle('or:get-settings', isTrustedSender, (companyId) => outstandingReminderService.getSettings(vaCompany(companyId)));
+  handle('or:save-settings', isTrustedSender, (payload) => {
+    const { companyId, settings } = requireObject(payload);
+    return outstandingReminderService.saveSettings(vaCompany(companyId), requireObject(settings));
+  });
+  handle('or:preview', isTrustedSender, (companyId) => outstandingReminderService.preview(vaCompany(companyId)));
+  handle('or:sync-now', isTrustedSender, (companyId) => outstandingReminderService.syncNow(vaCompany(companyId)));
+  handle('or:send-now', isTrustedSender, (payload) => {
+    const { companyId, ledger } = requireObject(payload);
+    return outstandingReminderService.sendNow(vaCompany(companyId), orLedger(ledger));
+  });
+  handle('or:set-skip', isTrustedSender, (payload) => {
+    const { companyId, ledger, skip } = requireObject(payload);
+    return outstandingReminderService.setSkip(vaCompany(companyId), orLedger(ledger), skip === true);
+  });
+  handle('or:list-reminders', isTrustedSender, (payload) => {
+    const { companyId, filters } = requireObject(payload);
+    const f = filters && typeof filters === 'object' ? filters : {};
+    const str = (v) => (typeof v === 'string' && v ? v : undefined);
+    const num = (v) => (Number.isFinite(v) && v > 0 ? v : undefined);
+    return outstandingReminderService.listReminders(vaCompany(companyId), {
+      status: str(f.status),
+      search: str(f.search),
+      from: num(f.from),
+      to: num(f.to),
+    });
+  });
+
+  // ---- Action queue (every WhatsApp message / Tally action of the features).
+  const jobId = (v) => {
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < 1) throw new ValidationError('Invalid job.');
+    return n;
+  };
+  handle('queue:overview', isTrustedSender, () => actionQueue.overview());
+  handle('queue:save-settings', isTrustedSender, (payload) => actionQueue.saveSettings(requireObject(payload)));
+  handle('queue:list', isTrustedSender, (payload) => {
+    const f = payload && typeof payload === 'object' ? payload : {};
+    const str = (v) => (typeof v === 'string' && v ? v : undefined);
+    const STATUSES = ['pending', 'waiting', 'running', 'done', 'failed', 'cancelled'];
+    return actionQueue.page({
+      status: STATUSES.includes(f.status) ? f.status : undefined,
+      feature: str(f.feature),
+      companyId: str(f.companyId),
+      search: str(f.search),
+      page: Number.isInteger(f.page) && f.page > 0 ? f.page : 1,
+      pageSize: Number.isInteger(f.pageSize) && f.pageSize > 0 ? f.pageSize : 10,
+    });
+  });
+  handle('queue:get', isTrustedSender, (id) => actionQueue.get(jobId(id)));
+  handle('queue:retry', isTrustedSender, (id) => actionQueue.retry(jobId(id)));
+  handle('queue:cancel', isTrustedSender, (id) => actionQueue.cancel(jobId(id)));
+  handle('queue:retry-failed', isTrustedSender, () => actionQueue.retryFailed());
+  handle('queue:run-waiting', isTrustedSender, () => actionQueue.runWaitingNow());
+
+  const pushStatus = (snapshot) => {
+    const win = getMainWindow();
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('status:changed', snapshot);
+    }
+  };
+  appState.on('change', pushStatus);
+
+  return () => {
+    appState.off('change', pushStatus);
+    for (const channel of registeredChannels.splice(0)) {
+      ipcMain.removeHandler(channel);
+    }
+  };
+}
