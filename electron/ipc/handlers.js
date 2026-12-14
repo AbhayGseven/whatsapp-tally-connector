@@ -5,9 +5,9 @@
 //  - returns an envelope { ok, data } / { ok: false, error } so error messages
 //    reach the UI cleanly (preload unwraps it),
 //  - never returns secrets.
-import { app, ipcMain, shell } from 'electron';
+import { app, clipboard, ipcMain, shell } from 'electron';
 import { appState } from '../services/appState.js';
-import { getDeviceUuid } from '../services/database.js';
+import { getDeviceUuid, listAccounts } from '../services/database.js';
 import { TallyError, tallyService } from '../services/tallyService.js';
 import { getStartupInfo, setStartupEnabled } from '../services/startupService.js';
 import { installDownloadedUpdate } from '../services/updateService.js';
@@ -20,9 +20,18 @@ import { MaiError, masterAiService } from '../services/masterAi/index.js';
 import { CrError, customerRequestsService } from '../services/customerRequests/index.js';
 import { RaiError, reportsAiService } from '../services/reportsAi/index.js';
 import { PUBLISHER } from '../services/publisher.js';
+import { defaultTallyAddress } from '../services/tallyDefaults.js';
 import { QueueError, actionQueue } from '../services/queue/index.js';
+import { LicenseError, licenseService } from '../services/license/licenseService.js';
+import { ApiPageError, apiService } from '../services/api/index.js';
 
 const registeredChannels = [];
+
+// These work without a license; every other channel needs the feature services,
+// which run only with a usable license.
+const ALWAYS_OPEN = ['app:', 'status:', 'license:'];
+let servicesRunning = () => true;
+const LICENSE_REQUIRED = 'A valid license is required. Open the License page.';
 
 export class ValidationError extends Error {}
 
@@ -30,6 +39,9 @@ function handle(channel, isTrustedSender, fn) {
   ipcMain.handle(channel, async (event, payload) => {
     if (!isTrustedSender(event.senderFrame)) {
       return { ok: false, error: 'Untrusted IPC sender.' };
+    }
+    if (!ALWAYS_OPEN.some((prefix) => channel.startsWith(prefix)) && !servicesRunning()) {
+      return { ok: false, error: LICENSE_REQUIRED };
     }
     try {
       return { ok: true, data: await fn(payload) };
@@ -45,7 +57,10 @@ function handle(channel, isTrustedSender, fn) {
         error instanceof MaiError ||
         error instanceof CrError ||
         error instanceof RaiError ||
-        error instanceof QueueError) {
+        error instanceof QueueError ||
+        error instanceof LicenseError ||
+        error instanceof ApiPageError ||
+        error?.name === 'WebhookError') {
         return { ok: false, error: error.message };
       }
       console.error(`[ipc] ${channel} failed:`, error?.message ?? error);
@@ -62,7 +77,67 @@ function requireObject(payload) {
   return payload;
 }
 
-export function registerIpcHandlers({ getMainWindow, isTrustedSender }) {
+export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRunning: running }) {
+  if (typeof running === 'function') servicesRunning = running;
+
+  // Copies text (an API key or webhook secret shown once) - the page itself may not.
+  handle('app:copy-text', isTrustedSender, (text) => {
+    if (typeof text !== 'string' || text.length > 10_000) throw new ValidationError('Nothing to copy.');
+    clipboard.writeText(text);
+    return true;
+  });
+
+  // ---- WhatsApp API page (server, public access, keys, webhooks, activity).
+  const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  handle('api:overview', isTrustedSender, () => apiService.overview());
+  handle('api:save-settings', isTrustedSender, (payload) => {
+    const p = requireObject(payload);
+    const allowed = ['enabled', 'allowLan', 'port', 'requestsPerMinute', 'publicMode', 'ngrokDomain', 'customUrl', 'cloudflareHostname'];
+    return apiService.saveSettings(Object.fromEntries(Object.entries(p).filter(([k]) => allowed.includes(k))));
+  });
+  handle('api:set-ngrok-token', isTrustedSender, (token) => apiService.setNgrokToken(str(token, 300)));
+  handle('api:set-cloudflare-token', isTrustedSender, (token) => apiService.setCloudflareToken(str(token, 2000)));
+  handle('api:create-key', isTrustedSender, (payload) => {
+    const { label, account } = requireObject(payload);
+    return apiService.createKey({ label: str(label, 140), account: str(account, 140) });
+  });
+  handle('api:delete-key', isTrustedSender, (id) => apiService.deleteKey(str(id, 64)));
+  handle('api:set-default', isTrustedSender, (accountId) => apiService.setDefaultAccount(str(accountId, 64) || null));
+  handle('api:add-webhook', isTrustedSender, (payload) => {
+    const { url, events } = requireObject(payload);
+    const list = Array.isArray(events) ? events.filter((e) => typeof e === 'string').slice(0, 20) : [];
+    return apiService.webhooks.add({ url: str(url, 1000), events: list });
+  });
+  handle('api:remove-webhook', isTrustedSender, (id) => apiService.webhooks.remove(str(id, 64)));
+  handle('api:test-webhook', isTrustedSender, (id) => apiService.webhooks.test(str(id, 64)));
+
+  // ---- License (subscription from the ERPNext license server).
+  handle('license:get', isTrustedSender, () => licenseService.view());
+  handle('license:check-now', isTrustedSender, () => licenseService.checkNow());
+  // Activation by Tally serial alone: a registered serial with an active subscription.
+  handle('license:activate-serial', isTrustedSender, (serial) => {
+    if (typeof serial !== 'string' || serial.length > 40) throw new ValidationError('Enter the Tally serial number.');
+    return licenseService.activateSerial(serial);
+  });
+  // Activation by Tally serial: a code is sent to the serial's registered owner.
+  handle('license:detect-serial', isTrustedSender, (address) => {
+    if (address === null || address === undefined) return licenseService.detectTallySerial(null);
+    const { host, port } = requireObject(address);
+    if (typeof host !== 'string' || host.length > 300) throw new ValidationError('Enter the Tally address.');
+    return licenseService.detectTallySerial({ host, port: typeof port === 'string' ? port.slice(0, 6) : '' });
+  });
+  // The saved Tally address (the License page starts with it).
+  handle('license:tally-address', isTrustedSender, () => tallyService.getConfig());
+  handle('license:request-code', isTrustedSender, (serial) => {
+    if (typeof serial !== 'string' || serial.length > 40) throw new ValidationError('Enter the Tally serial number.');
+    return licenseService.requestCode(serial);
+  });
+  handle('license:verify-code', isTrustedSender, (code) => {
+    if (typeof code !== 'string' || code.length > 20) throw new ValidationError('Enter the 6-digit code.');
+    return licenseService.verifyCode(code);
+  });
+  handle('license:cancel-code', isTrustedSender, () => licenseService.cancelCode());
+
   handle('app:get-info', isTrustedSender, () => ({
     name: app.getName(),
     version: app.getVersion(),
@@ -72,6 +147,7 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender }) {
     deviceUuid: getDeviceUuid(),
     startup: getStartupInfo(),
     publisher: PUBLISHER,
+    defaultTally: defaultTallyAddress({ isPackaged: app.isPackaged }),
   }));
 
   handle('app:set-startup', isTrustedSender, (enabled) => {
@@ -102,6 +178,12 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender }) {
   // ---- WhatsApp (2.3): each number belongs to a connected company.
   handle('whatsapp:add-account', isTrustedSender, (payload) => {
     const { companyId, label } = requireObject(payload);
+    const max = licenseService.maxWhatsappAccounts();
+    if (max > 0 && listAccounts().length >= max) {
+      throw new ValidationError(
+        `Your plan allows ${max} WhatsApp number${max === 1 ? '' : 's'}. Remove one, or contact sales to upgrade.`,
+      );
+    }
     return whatsappService.addAccount({ companyId, label });
   });
   handle('whatsapp:connect', isTrustedSender, (id) => whatsappService.connect(id));

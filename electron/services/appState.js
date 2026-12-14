@@ -7,6 +7,8 @@ const MAX_ERRORS = 20;
 class AppState extends EventEmitter {
   #state = {
     deviceUuid: null,
+    // licenseService.view(): the feature pages open only while `usable`.
+    license: { state: 'checking', usable: false },
     whatsapp: {
       status: 'disconnected',
       accounts: [],

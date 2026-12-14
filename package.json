@@ -25,6 +25,7 @@
     "dist:linux": "node scripts/build-linux.js"
   },
   "dependencies": {
+    "@ngrok/ngrok": "1.8.1",
     "baileys": "7.0.0-rc14",
     "electron-updater": "6.8.11",
     "ngrok": "^5.0.0-beta.2",

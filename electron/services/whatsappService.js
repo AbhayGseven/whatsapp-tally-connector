@@ -272,6 +272,16 @@ class AccountConnection extends EventEmitter {
         if (current()) this.emit('contacts', { accountId: this.id, contacts });
       });
     }
+    // Group changes, for the Cloud API (group list sync and webhooks).
+    socket.ev.on('group-participants.update', (update) => {
+      if (current()) this.emit('groups-changed', { accountId: this.id, kind: 'participants', update });
+    });
+    socket.ev.on('groups.update', (updates) => {
+      if (current()) this.emit('groups-changed', { accountId: this.id, kind: 'updated', updates });
+    });
+    socket.ev.on('group.join-request', (request) => {
+      if (current()) this.emit('groups-changed', { accountId: this.id, kind: 'join_request', request });
+    });
     socket.ev.on('lid-mapping.update', (mapping) => {
       if (current()) this.emit('contacts', { accountId: this.id, mappings: [mapping] });
     });
@@ -551,6 +561,7 @@ export class WhatsAppService extends EventEmitter {
     connection.on('history', (event) => this.emit('history', event));
     connection.on('logged-out', () => this.emit('account-logged-out', account.id));
     connection.on('contacts', (event) => this.emit('contacts', event));
+    connection.on('groups-changed', (event) => this.emit('groups-changed', event));
     this.#connections.set(account.id, connection);
     return connection;
   }

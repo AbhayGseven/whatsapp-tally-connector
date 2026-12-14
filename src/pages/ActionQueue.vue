@@ -29,7 +29,7 @@ const openId = ref(null);
 const detail = ref(null);
 const actionMsg = ref(null);
 
-const FEATURES = { 'voucher-approval': 'Voucher Approval', outstanding: 'Outstanding Reminders' };
+const FEATURES = { 'voucher-approval': 'Voucher Approval', outstanding: 'Outstanding Reminders', whatsapp_api: 'WhatsApp API' };
 const LANES = { whatsapp: 'WhatsApp', tally: 'Tally', incoming: 'Received' };
 const companyName = (id) => status.companies.find((c) => c.id === id)?.name ?? (id ? 'Removed company' : '—');
 const when = (ms) => (ms ? new Date(ms).toLocaleString() : '—');

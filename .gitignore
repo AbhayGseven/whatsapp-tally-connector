@@ -29,3 +29,6 @@ creds.json
 .claude/settings.local.json
 Thumbs.db
 .DS_Store
+
+# Downloaded at build time (cloudflared)
+build/vendor/

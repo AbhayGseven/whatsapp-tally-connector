@@ -1,10 +1,22 @@
 <script setup>
-import { onMounted } from 'vue';
+import { computed, onMounted, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { useStatusStore } from './stores/status.js';
 import StatusBadge from './components/StatusBadge.vue';
 
 const status = useStatusStore();
+const route = useRoute();
+const router = useRouter();
 onMounted(() => status.init());
+
+const license = computed(() => status.license);
+// The license can end while a page is open (expiry, suspension): go to the License page.
+watch(
+  () => license.value.usable,
+  (usable) => {
+    if (!usable && license.value.state !== 'checking' && !route.meta.open) router.replace('/license');
+  },
+);
 
 const links = [
   { to: '/tally', label: '1. Configure Tally' },
@@ -18,6 +30,7 @@ const links = [
   { to: '/customer-requests', label: '9. Customer Requests with AI' },
   { to: '/reports-ai', label: '10. Reports with AI' },
   { to: '/queue', label: 'Action Queue' },
+  { to: '/cloud-api', label: 'WhatsApp API' },
   { to: '/status', label: 'Connection Status' },
 ];
 </script>
@@ -34,9 +47,12 @@ const links = [
       </div>
 
       <nav class="nav">
-        <RouterLink v-for="link in links" :key="link.to" :to="link.to" class="nav__link">
-          {{ link.label }}
-        </RouterLink>
+        <template v-if="license.usable">
+          <RouterLink v-for="link in links" :key="link.to" :to="link.to" class="nav__link">
+            {{ link.label }}
+          </RouterLink>
+        </template>
+        <RouterLink to="/license" class="nav__link">License</RouterLink>
       </nav>
 
       <div class="sidebar__footer">
@@ -56,6 +72,11 @@ const links = [
 
     <main class="content">
       <p v-if="status.loadError" class="alert alert--bad">{{ status.loadError }}</p>
+      <p v-if="license.usable && license.warning && route.name !== 'license'" class="alert alert--warn">
+        Your subscription ends on {{ license.expiryDate }}
+        ({{ license.daysLeft === 0 ? 'today' : `${license.daysLeft} day${license.daysLeft === 1 ? '' : 's'} left` }}).
+        <RouterLink to="/license">Renew with sales</RouterLink>
+      </p>
       <RouterView />
     </main>
   </div>

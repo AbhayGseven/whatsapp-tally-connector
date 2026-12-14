@@ -7,6 +7,7 @@ import { createServer, build } from 'vite';
 import { launchElectron, projectRoot } from './electron-runner.js';
 
 const preview = process.argv.includes('--preview');
+const RESTART_EXIT_CODE = 75; // electron/main.js asks for a fresh start
 
 async function run() {
   let server = null;
@@ -41,8 +42,10 @@ async function run() {
   const start = () => {
     child = launchElectron({ env, extraArgs });
     child.on('exit', (code) => {
-      if (restarting) {
+      // 75: the app asks for a fresh start (e.g. license activated again after a lock).
+      if (restarting || code === RESTART_EXIT_CODE) {
         restarting = false;
+        if (code === RESTART_EXIT_CODE) console.log('[dev] the app asked for a restart');
         start();
       } else {
         shutdown(code);

@@ -30,6 +30,31 @@ contextBridge.exposeInMainWorld(
       getInfo: () => invoke('app:get-info'),
       setStartup: (enabled) => invoke('app:set-startup', enabled === true),
       installUpdate: () => invoke('app:install-update'),
+      copyText: (text) => invoke('app:copy-text', asString(text)),
+    }),
+    api: Object.freeze({
+      overview: () => invoke('api:overview'),
+      saveSettings: (settings) => invoke('api:save-settings', settings && typeof settings === 'object' ? { ...settings } : {}),
+      setNgrokToken: (token) => invoke('api:set-ngrok-token', asString(token)),
+      setCloudflareToken: (token) => invoke('api:set-cloudflare-token', asString(token)),
+      createKey: (label, account) => invoke('api:create-key', { label: asString(label), account: asString(account) }),
+      deleteKey: (id) => invoke('api:delete-key', asString(id)),
+      setDefault: (accountId) => invoke('api:set-default', asString(accountId)),
+      addWebhook: (url, events) =>
+        invoke('api:add-webhook', { url: asString(url), events: Array.isArray(events) ? events.map(asString) : [] }),
+      removeWebhook: (id) => invoke('api:remove-webhook', asString(id)),
+      testWebhook: (id) => invoke('api:test-webhook', asString(id)),
+    }),
+    license: Object.freeze({
+      get: () => invoke('license:get'),
+      activateSerial: (serial) => invoke('license:activate-serial', asString(serial)),
+      checkNow: () => invoke('license:check-now'),
+      detectSerial: (address) =>
+        invoke('license:detect-serial', address ? { host: asString(address.host), port: asString(String(address.port ?? '')) } : null),
+      tallyAddress: () => invoke('license:tally-address'),
+      requestCode: (serial) => invoke('license:request-code', asString(serial)),
+      verifyCode: (code) => invoke('license:verify-code', asString(code)),
+      cancelCode: () => invoke('license:cancel-code'),
     }),
     status: Object.freeze({
       get: () => invoke('status:get'),

@@ -98,9 +98,15 @@ export function hasTray() {
   return Boolean(tray);
 }
 
+// Linux desktops often show no tray icon (GNOME without the AppIndicator extension), and on
+// Wayland a hidden window may not come back when the app icon is clicked again. There the
+// window is minimized instead, so it stays in the dock / task bar.
+export const TRAY_HIDES_WINDOW = process.platform !== 'linux';
+
 /** Called when the user closes the window: hide to the tray instead of quitting. */
 export function hideToTray(win) {
-  win.hide();
+  if (TRAY_HIDES_WINDOW) win.hide();
+  else win.minimize();
   if (getSetting('ui.tray_notice_shown') || !Notification.isSupported()) return;
   setSetting('ui.tray_notice_shown', true);
   new Notification({

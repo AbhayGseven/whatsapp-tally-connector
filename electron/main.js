@@ -1,12 +1,31 @@
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, Menu, nativeImage, powerMonitor, session, shell, safeStorage } from 'electron';
-import { closeDatabase, getAccount, getDeviceUuid, openDatabase } from './services/database.js';
+import {
+  closeDatabase,
+  deleteSetting,
+  getAccount,
+  getDeviceUuid,
+  getSetting,
+  listAccounts,
+  openDatabase,
+  setSetting,
+} from './services/database.js';
 import { appState } from './services/appState.js';
 import { registerIpcHandlers } from './ipc/handlers.js';
 import { applyDefaultStartup, launchedAtLogin, refreshStartupEntry } from './services/startupService.js';
 import { initAutoUpdates, stopAutoUpdates } from './services/updateService.js';
-import { destroyTray, hasTray, hideToTray, initTray, isQuitting, markQuitting, showWindow } from './services/trayService.js';
+import {
+  TRAY_HIDES_WINDOW,
+  destroyTray,
+  hasTray,
+  hideToTray,
+  initTray,
+  isQuitting,
+  markQuitting,
+  showWindow,
+} from './services/trayService.js';
 import { PUBLISHER } from './services/publisher.js';
 import { SessionManager } from './services/sessionManager.js';
 import { whatsappService } from './services/whatsappService.js';
@@ -19,9 +38,16 @@ import { customerRequestsService } from './services/customerRequests/index.js';
 import { reportsAiService } from './services/reportsAi/index.js';
 import { renderPdf as renderVoucherPdf } from './services/voucherApproval/pdf.js';
 import { messageRouter } from './services/messageRouter.js';
-import { createTallyClient } from './services/tallyApi.js';
+import { createTallyClient, normalizeTallyConfig } from './services/tallyApi.js';
 import { companySettingsService } from './services/companySettingsService.js';
 import { actionQueue } from './services/queue/index.js';
+import { licenseService } from './services/license/licenseService.js';
+import { loadLicenseConfig } from './services/license/config.js';
+import { readMachineId } from './services/license/machineId.js';
+import { defaultTallyAddress } from './services/tallyDefaults.js';
+import { apiService } from './services/api/index.js';
+import { cloudflaredPath } from './services/api/cloudflare.js';
+import { DEFAULT_ACCOUNT_KEY } from './services/api/store.js';
 
 // Must equal `appId` in electron-builder.config.js (taskbar grouping, shortcuts).
 const APP_USER_MODEL_ID = 'com.whatsapp-tally-connector.desktop';
@@ -71,6 +97,9 @@ if (
 let mainWindow = null;
 let disposeIpc = null;
 let shuttingDown = false;
+// Feature services run only with a usable license: idle (never started),
+// running, or stopped (license lost while running; a renewal restarts the app).
+let servicesState = 'idle';
 
 function isAppUrl(url) {
   if (typeof url !== 'string') return false;
@@ -115,7 +144,7 @@ function createMainWindow() {
     if (!mainWindow || hiddenToTray) return;
     // Started at login: run quietly in the tray (or minimized if no tray).
     if (launchedAtLogin) {
-      if (!hasTray()) mainWindow.minimize();
+      if (!hasTray() || !TRAY_HIDES_WINDOW) mainWindow.minimize();
     } else {
       mainWindow.show();
     }
@@ -181,20 +210,227 @@ function shutdown() {
   shuttingDown = true;
   try {
     stopAutoUpdates();
-    actionQueue.stop();
-    tallyService.stop();
-    voucherApprovalService.stop();
-    outstandingReminderService.stop();
-    voucherAiService.stop();
-    masterAiService.stop();
-    customerRequestsService.stop();
-    reportsAiService.stop();
-    whatsappService.shutdown();
+    licenseService.stop();
+    stopServices();
     disposeIpc?.();
     destroyTray();
   } finally {
     closeDatabase();
   }
+}
+
+// WhatsApp numbers on this PC with their live connection status (reported to the license server).
+// isDefault: the number the Cloud API sends from when a request names none (Cloud API page).
+function accountsWithStatus() {
+  const live = new Map((appState.snapshot().whatsapp.accounts ?? []).map((a) => [a.id, a]));
+  const defaultId = getSetting(DEFAULT_ACCOUNT_KEY);
+  return listAccounts().map((a) => ({ ...a, status: live.get(a.id)?.status ?? 'disconnected', isDefault: a.id === defaultId }));
+}
+
+// Encrypted by Windows (DPAPI) for this user: device key, OpenAI keys, ngrok token, webhook secrets.
+async function encryptText(text) {
+  if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error('Secure storage is not available.');
+  return (await safeStorage.encryptStringAsync(text)).toString('base64');
+}
+async function decryptText(cipher) {
+  return (await safeStorage.decryptStringAsync(Buffer.from(cipher, 'base64'))).result;
+}
+
+function stopServices() {
+  if (servicesState !== 'running') return;
+  servicesState = 'stopped';
+  apiService.stop().catch(() => {});
+  actionQueue.stop();
+  tallyService.stop();
+  voucherApprovalService.stop();
+  outstandingReminderService.stop();
+  voucherAiService.stop();
+  masterAiService.stop();
+  customerRequestsService.stop();
+  reportsAiService.stop();
+  whatsappService.shutdown();
+}
+
+// Starts or stops the feature services when the license becomes usable or not.
+function applyLicense() {
+  const usable = licenseService.isUsable();
+  if (usable && servicesState === 'idle') {
+    servicesState = 'running';
+    startServices();
+  } else if (!usable && servicesState === 'running') {
+    stopServices();
+  } else if (usable && servicesState === 'stopped') {
+    // Renewed or activated again after a lock: a fresh start brings every service
+    // back cleanly. A moment later, so the request that unlocked it (e.g. Activate)
+    // can finish and the page can show it first.
+    restartSoon();
+  }
+}
+
+// Exit code that asks scripts/dev.js to start Electron again (development only).
+const RESTART_EXIT_CODE = 75;
+let restartTimer = null;
+
+function restartSoon() {
+  if (restartTimer) return;
+  restartTimer = setTimeout(() => {
+    markQuitting();
+    if (app.isPackaged) {
+      app.relaunch();
+      app.quit();
+    } else {
+      // app.relaunch() would leave the dev runner (Vite, file watching) behind.
+      shutdown();
+      app.exit(RESTART_EXIT_CODE);
+    }
+  }, 1_500);
+  restartTimer.unref?.();
+}
+
+function startServices() {
+  // Restores linked WhatsApp sessions from the previous run.
+  whatsappService.init(new SessionManager(app.getPath('userData')));
+  // Tally address + connected companies; checks Tally in the background.
+  tallyService.init({
+    removeCompanyAccounts: (companyId) => whatsappService.removeCompanyAccounts(companyId),
+    dataDir: app.getPath('userData'),
+  });
+  // Action queue: every WhatsApp message and Tally action of the features runs through it
+  // (speed limits, waiting while WhatsApp / Tally is not available, retries, log).
+  actionQueue.init({
+    whatsappReady: (accountId) => {
+      try {
+        if (whatsappService.getSocket(accountId)) return null;
+      } catch {
+        return null; // number removed: the job itself reports it
+      }
+      const phone = getAccount(accountId)?.phoneNumber;
+      return `Waiting for WhatsApp: ${phone ? `+${String(phone).replace(/^\+/, '')}` : 'the number'} is not connected.`;
+    },
+    tallyReady: (companyId) => tallyService.companyReady(companyId),
+  });
+  {
+    let version = 0;
+    let pending = null;
+    actionQueue.on('changed', () => {
+      pending ??= setTimeout(() => {
+        pending = null;
+        version += 1;
+        appState.update('queue', { version });
+      }, 500);
+    });
+  }
+  // WhatsApp API served by this app (keys, webhooks, ngrok tunnel); the license server
+  // only checks that the subscription includes it. Managed on the WhatsApp API page.
+  apiService.init({
+    license: licenseService,
+    queue: actionQueue,
+    whatsapp: whatsappService,
+    router: messageRouter, // incoming messages for webhooks
+    getAccount,
+    getAccounts: accountsWithStatus,
+    encrypt: encryptText,
+    decrypt: decryptText,
+    dataDir: app.getPath('userData'),
+    // the customer's own Cloudflare tunnel runs the cloudflared bundled with the app
+    cloudflaredBinary: () =>
+      cloudflaredPath({ isPackaged: app.isPackaged, resourcesPath: process.resourcesPath, appPath: app.getAppPath() }),
+  });
+  apiService.start().catch((error) => appState.reportError('api', `WhatsApp API did not start: ${error?.message ?? error}`));
+  // 2.4 Settings: each company's OpenAI API key, encrypted by Windows (DPAPI) for this user.
+  companySettingsService.init({
+    encrypt: async (text) => {
+      if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error('Secure storage is not available.');
+      return (await safeStorage.encryptStringAsync(text)).toString('base64');
+    },
+    decrypt: async (cipher) => (await safeStorage.decryptStringAsync(Buffer.from(cipher, 'base64'))).result,
+  });
+  companySettingsService.pruneCompanies();
+  tallyService.on('companies-changed', () => companySettingsService.pruneCompanies());
+  // Shared router for incoming WhatsApp messages (features register handlers).
+  messageRouter.attach(whatsappService);
+  // Feature 3: Voucher with AI - vouchers from WhatsApp messages of configured senders.
+  // Registered on the router BEFORE Voucher Approval: it takes only messages of its own
+  // senders and leaves approval replies to Voucher Approval.
+  voucherAiService.init({
+    tallyClient: createTallyClient({ timeoutMs: 30_000 }),
+    getTallyConfig: () => tallyService.getConfig(),
+    whatsapp: whatsappService,
+    router: messageRouter,
+    ai: companySettingsService,
+    queue: actionQueue,
+    renderPdf: renderVoucherPdf, // the created voucher's Tally print goes back as PDF
+    dataDir: app.getPath('userData'),
+    processImage: smallerPhoto, // a photo sent by the sender: made smaller before the AI reads it
+  });
+  voucherAiService.pruneCompanies();
+  tallyService.on('companies-changed', () => voucherAiService.pruneCompanies());
+  // Feature 4: Master with AI - new Tally masters from WhatsApp messages of its senders.
+  // Registered AFTER Voucher with AI (its senders' messages stay there) and BEFORE Voucher
+  // Approval (approval replies are passed on).
+  masterAiService.init({
+    tallyClient: createTallyClient({ timeoutMs: 30_000 }),
+    getTallyConfig: () => tallyService.getConfig(),
+    whatsapp: whatsappService,
+    router: messageRouter,
+    ai: companySettingsService,
+    queue: actionQueue,
+  });
+  masterAiService.pruneCompanies();
+  tallyService.on('companies-changed', () => masterAiService.pruneCompanies());
+  // Feature 1: Voucher Approval - scans Tally per company, sends PDFs, reads replies.
+  voucherApprovalService.init({
+    tallyClient: createTallyClient({ timeoutMs: 30_000 }),
+    getTallyConfig: () => tallyService.getConfig(),
+    whatsapp: whatsappService,
+    router: messageRouter,
+    renderPdf: renderVoucherPdf,
+    dataDir: app.getPath('userData'),
+    queue: actionQueue,
+  });
+  voucherApprovalService.pruneCompanies();
+  tallyService.on('companies-changed', () => voucherApprovalService.pruneCompanies());
+  // Feature 6: Reports with AI - owners / salespeople listed on its screen ask for a preset
+  // report (P&L, Balance Sheet, Stock level, a bill by number). Registered BEFORE Customer
+  // Requests (a listed number is answered here) and AFTER the other features.
+  reportsAiService.init({
+    tallyClient: createTallyClient({ timeoutMs: 60_000 }),
+    getTallyConfig: () => tallyService.getConfig(),
+    whatsapp: whatsappService,
+    router: messageRouter,
+    renderPdf: renderVoucherPdf,
+    dataDir: app.getPath('userData'),
+    queue: actionQueue,
+    ai: companySettingsService, // reads the message (company's OpenAI key / model)
+  });
+  reportsAiService.pruneCompanies();
+  tallyService.on('companies-changed', () => reportsAiService.pruneCompanies());
+  // Feature 5: Customer Requests - a customer asks for its ledger statement / bill / sales
+  // order; only numbers written in its Tally ledger are answered. Registered AFTER every
+  // other feature on the router: their senders and approval replies stay with them.
+  customerRequestsService.init({
+    tallyClient: createTallyClient({ timeoutMs: 60_000 }),
+    getTallyConfig: () => tallyService.getConfig(),
+    whatsapp: whatsappService,
+    router: messageRouter,
+    renderPdf: renderVoucherPdf,
+    dataDir: app.getPath('userData'),
+    queue: actionQueue,
+    ai: companySettingsService, // reads the customer's message (company's OpenAI key / model)
+  });
+  customerRequestsService.pruneCompanies();
+  tallyService.on('companies-changed', () => customerRequestsService.pruneCompanies());
+  // Feature 2: Outstanding Reminders - syncs customers' pending bills, sends reminders.
+  outstandingReminderService.init({
+    tallyClient: createTallyClient({ timeoutMs: 30_000 }),
+    getTallyConfig: () => tallyService.getConfig(),
+    whatsapp: whatsappService,
+    renderPdf: renderVoucherPdf, // bill-wise reminders: each bill's Tally invoice print
+    dataDir: app.getPath('userData'),
+    queue: actionQueue,
+  });
+  outstandingReminderService.pruneCompanies();
+  tallyService.on('companies-changed', () => outstandingReminderService.pruneCompanies());
 }
 
 // Only one instance may run per Windows user: two processes would fight over
@@ -207,7 +443,7 @@ if (!app.requestSingleInstanceLock()) {
   hardenWebContents();
   if (process.platform === 'win32') app.setAppUserModelId(APP_USER_MODEL_ID);
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
     if (app.isPackaged) Menu.setApplicationMenu(null);
     hardenSession();
 
@@ -217,6 +453,7 @@ if (!app.requestSingleInstanceLock()) {
     disposeIpc = registerIpcHandlers({
       getMainWindow: () => mainWindow,
       isTrustedSender,
+      servicesRunning: () => servicesState === 'running',
     });
 
     try {
@@ -229,138 +466,48 @@ if (!app.requestSingleInstanceLock()) {
     createMainWindow();
     initTray({ getMainWindow: () => mainWindow });
 
-    // Restores linked WhatsApp sessions from the previous run.
-    whatsappService.init(new SessionManager(app.getPath('userData')));
-    // Tally address + connected companies; checks Tally in the background.
-    tallyService.init({
-      removeCompanyAccounts: (companyId) => whatsappService.removeCompanyAccounts(companyId),
-      dataDir: app.getPath('userData'),
-    });
-    // Action queue: every WhatsApp message and Tally action of the features runs through it
-    // (speed limits, waiting while WhatsApp / Tally is not available, retries, log).
-    actionQueue.init({
-      whatsappReady: (accountId) => {
-        try {
-          if (whatsappService.getSocket(accountId)) return null;
-        } catch {
-          return null; // number removed: the job itself reports it
-        }
-        const phone = getAccount(accountId)?.phoneNumber;
-        return `Waiting for WhatsApp: ${phone ? `+${String(phone).replace(/^\+/, '')}` : 'the number'} is not connected.`;
-      },
-      tallyReady: (companyId) => tallyService.companyReady(companyId),
-    });
-    {
-      let version = 0;
-      let pending = null;
-      actionQueue.on('changed', () => {
-        pending ??= setTimeout(() => {
-          pending = null;
-          version += 1;
-          appState.update('queue', { version });
-        }, 500);
-      });
-    }
-    // 2.4 Settings: each company's OpenAI API key, encrypted by Windows (DPAPI) for this user.
-    companySettingsService.init({
+    // Licensing: the feature services start only once the license is usable.
+    appState.set('license', { state: 'checking', usable: false });
+    licenseService.init({
+      config: loadLicenseConfig(app),
+      store: { get: (k) => getSetting(k), set: (k, v) => setSetting(k, v), delete: (k) => deleteSetting(k) },
       encrypt: async (text) => {
         if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error('Secure storage is not available.');
         return (await safeStorage.encryptStringAsync(text)).toString('base64');
       },
       decrypt: async (cipher) => (await safeStorage.decryptStringAsync(Buffer.from(cipher, 'base64'))).result,
+      readMachineId,
+      // The license is bound to a Tally serial: read it from the saved Tally address
+      // (or this PC's default Tally) - also before activation, when nothing else runs.
+      // address (License page): { host, port } typed there; else the saved / default Tally.
+      readTallySerial: async (address = null) => {
+        const config = address
+          ? normalizeTallyConfig(address)
+          : tallyService.getConfig() ?? normalizeTallyConfig(defaultTallyAddress({ isPackaged: app.isPackaged }));
+        const { serial } = await createTallyClient({ timeoutMs: 8_000 }).readLicense(config);
+        if (address && serial) tallyService.adoptConfig(config);
+        return serial;
+      },
+      appInfo: { version: app.getVersion(), pcName: os.hostname(), os: `${os.type()} ${os.release()} ${os.arch()}` },
+      getAccounts: accountsWithStatus,
     });
-    companySettingsService.pruneCompanies();
-    tallyService.on('companies-changed', () => companySettingsService.pruneCompanies());
-    // Shared router for incoming WhatsApp messages (features register handlers).
-    messageRouter.attach(whatsappService);
-    // Feature 3: Voucher with AI - vouchers from WhatsApp messages of configured senders.
-    // Registered on the router BEFORE Voucher Approval: it takes only messages of its own
-    // senders and leaves approval replies to Voucher Approval.
-    voucherAiService.init({
-      tallyClient: createTallyClient({ timeoutMs: 30_000 }),
-      getTallyConfig: () => tallyService.getConfig(),
-      whatsapp: whatsappService,
-      router: messageRouter,
-      ai: companySettingsService,
-      queue: actionQueue,
-      renderPdf: renderVoucherPdf, // the created voucher's Tally print goes back as PDF
-      dataDir: app.getPath('userData'),
-      processImage: smallerPhoto, // a photo sent by the sender: made smaller before the AI reads it
+    licenseService.on('change', (view) => {
+      appState.set('license', view);
+      applyLicense();
     });
-    voucherAiService.pruneCompanies();
-    tallyService.on('companies-changed', () => voucherAiService.pruneCompanies());
-    // Feature 4: Master with AI - new Tally masters from WhatsApp messages of its senders.
-    // Registered AFTER Voucher with AI (its senders' messages stay there) and BEFORE Voucher
-    // Approval (approval replies are passed on).
-    masterAiService.init({
-      tallyClient: createTallyClient({ timeoutMs: 30_000 }),
-      getTallyConfig: () => tallyService.getConfig(),
-      whatsapp: whatsappService,
-      router: messageRouter,
-      ai: companySettingsService,
-      queue: actionQueue,
-    });
-    masterAiService.pruneCompanies();
-    tallyService.on('companies-changed', () => masterAiService.pruneCompanies());
-    // Feature 1: Voucher Approval - scans Tally per company, sends PDFs, reads replies.
-    voucherApprovalService.init({
-      tallyClient: createTallyClient({ timeoutMs: 30_000 }),
-      getTallyConfig: () => tallyService.getConfig(),
-      whatsapp: whatsappService,
-      router: messageRouter,
-      renderPdf: renderVoucherPdf,
-      dataDir: app.getPath('userData'),
-      queue: actionQueue,
-    });
-    voucherApprovalService.pruneCompanies();
-    tallyService.on('companies-changed', () => voucherApprovalService.pruneCompanies());
-    // Feature 6: Reports with AI - owners / salespeople listed on its screen ask for a preset
-    // report (P&L, Balance Sheet, Stock level, a bill by number). Registered BEFORE Customer
-    // Requests (a listed number is answered here) and AFTER the other features.
-    reportsAiService.init({
-      tallyClient: createTallyClient({ timeoutMs: 60_000 }),
-      getTallyConfig: () => tallyService.getConfig(),
-      whatsapp: whatsappService,
-      router: messageRouter,
-      renderPdf: renderVoucherPdf,
-      dataDir: app.getPath('userData'),
-      queue: actionQueue,
-      ai: companySettingsService, // reads the message (company's OpenAI key / model)
-    });
-    reportsAiService.pruneCompanies();
-    tallyService.on('companies-changed', () => reportsAiService.pruneCompanies());
-    // Feature 5: Customer Requests - a customer asks for its ledger statement / bill / sales
-    // order; only numbers written in its Tally ledger are answered. Registered AFTER every
-    // other feature on the router: their senders and approval replies stay with them.
-    customerRequestsService.init({
-      tallyClient: createTallyClient({ timeoutMs: 60_000 }),
-      getTallyConfig: () => tallyService.getConfig(),
-      whatsapp: whatsappService,
-      router: messageRouter,
-      renderPdf: renderVoucherPdf,
-      dataDir: app.getPath('userData'),
-      queue: actionQueue,
-      ai: companySettingsService, // reads the customer's message (company's OpenAI key / model)
-    });
-    customerRequestsService.pruneCompanies();
-    tallyService.on('companies-changed', () => customerRequestsService.pruneCompanies());
-    // Feature 2: Outstanding Reminders - syncs customers' pending bills, sends reminders.
-    outstandingReminderService.init({
-      tallyClient: createTallyClient({ timeoutMs: 30_000 }),
-      getTallyConfig: () => tallyService.getConfig(),
-      whatsapp: whatsappService,
-      renderPdf: renderVoucherPdf, // bill-wise reminders: each bill's Tally invoice print
-      dataDir: app.getPath('userData'),
-      queue: actionQueue,
-    });
-    outstandingReminderService.pruneCompanies();
-    tallyService.on('companies-changed', () => outstandingReminderService.pruneCompanies());
+    await licenseService.start();
+
     // After sleep/hibernate, reconnect immediately instead of waiting for backoff.
+    // The clock may have jumped while asleep: check the license again too.
     powerMonitor.on('resume', () => {
+      licenseService.checkNow().catch(() => {});
+      if (servicesState !== 'running') return;
       whatsappService.retryAll();
       tallyService.check().catch(() => {});
     });
-    powerMonitor.on('unlock-screen', () => whatsappService.retryAll());
+    powerMonitor.on('unlock-screen', () => {
+      if (servicesState === 'running') whatsappService.retryAll();
+    });
 
     initAutoUpdates();
 
