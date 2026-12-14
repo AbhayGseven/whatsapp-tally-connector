@@ -14,6 +14,8 @@ import { VoucherApprovalService } from '../../electron/services/voucherApproval/
 import * as store from '../../electron/services/voucherApproval/store.js';
 import { parseReply } from '../../electron/services/voucherApproval/replyParser.js';
 import { approveXml, parseVouchers } from '../../electron/services/voucherApproval/tallyVouchers.js';
+import { approvalNarration } from '../../electron/services/voucherApproval/flow.js';
+import { decodeXml } from '../../electron/services/tallyApi.js';
 
 const RAMESH = '919000000001';
 const SURESH = '919000000002';
@@ -73,6 +75,8 @@ tallyClient.postXml = async (_config, body) => {
     }
     if (!v) return '<RESPONSE><CREATED>0</CREATED><ALTERED>0</ALTERED><ERRORS>1</ERRORS><LINEERROR>Voucher not found</LINEERROR></RESPONSE>';
     if (/<ISOPTIONAL>No<\/ISOPTIONAL>/.test(body)) v.isOptional = false;
+    const narration = body.match(/<NARRATION>([\s\S]*?)<\/NARRATION>/);
+    if (narration) v.narration = decodeXml(narration[1]);
     v.alterId = ++tally.alterId;
     return '<RESPONSE><CREATED>0</CREATED><ALTERED>1</ALTERED><ERRORS>0</ERRORS></RESPONSE>';
   }
@@ -94,7 +98,7 @@ tallyClient.postXml = async (_config, body) => {
       (v) => `<VOUCHER REMOTEID="${v.guid}" VCHTYPE="${v.voucherType}" ACTION="Create">
   <GUID>${v.guid}</GUID><MASTERID> ${v.masterId}</MASTERID><ALTERID> ${v.alterId}</ALTERID><VOUCHERTYPENAME>${v.voucherType}</VOUCHERTYPENAME>
   <VOUCHERNUMBER>${v.voucherNo}</VOUCHERNUMBER><DATE>20261130</DATE><PARTYLEDGERNAME>${v.party}</PARTYLEDGERNAME>
-  <AMOUNT>-${v.amount.toFixed(2)}</AMOUNT><ISOPTIONAL>${v.isOptional ? 'Yes' : 'No'}</ISOPTIONAL><ISCANCELLED>No</ISCANCELLED>
+  <AMOUNT>-${v.amount.toFixed(2)}</AMOUNT><ISOPTIONAL>${v.isOptional ? 'Yes' : 'No'}</ISOPTIONAL><ISCANCELLED>No</ISCANCELLED>${v.narration ? `<NARRATION>${v.narration.replace(/\r?\n/g, '&#13;&#10;')}</NARRATION>` : ''}
   <ALLLEDGERENTRIES.LIST><LEDGERNAME>${v.party}</LEDGERNAME><AMOUNT>-${v.amount.toFixed(2)}</AMOUNT></ALLLEDGERENTRIES.LIST>
   <ALLLEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>${v.amount.toFixed(2)}</AMOUNT></ALLLEDGERENTRIES.LIST>
 </VOUCHER>`,
@@ -221,6 +225,41 @@ test('1. ₹800 Sales -> ₹1,000 rule -> Checker YES -> Approver YES -> regular
   assert.match(tally.imports.at(-1), new RegExp(`TAGNAME="MasterID" TAGVALUE="${v800.masterId}" ACTION="Alter"`), 'the same voucher, by Master ID');
   assert.doesNotMatch(tally.imports.at(-1), /LEDGERENTRIES/, 'only ISOPTIONAL is sent (like Ctrl+L, Ctrl+A)');
   assert.deepEqual(actions(a), ['SENT', 'YES', 'SENT', 'YES', 'POSTED']);
+  // Narration in Tally: who checked / approved, the date (no time) and the approval ID.
+  assert.match(tally.imports.at(-1), /<NARRATION>Checked: Ramesh - 9000000001 - yes - \d{2}-[A-Z][a-z]{2}-\d{4}&#13;&#10;Approved: Accounts Group - 8888888888 - YES - \d{2}-[A-Z][a-z]{2}-\d{4}<\/NARRATION>/);
+  assert.match(v800.narration, /^Checked: Ramesh - 9000000001 - yes - .+\r\nApproved: Accounts Group - 8888888888 - YES - \d{2}-[A-Z][a-z]{2}-\d{4}$/, 'no approval ID in the narration');
+});
+
+test('narration: old narration kept, approval lines on new lines, remark, date only, never twice', () => {
+  const day = new Date(2026, 11, 12, 15, 40).getTime();
+  const approval = {
+    code: 'APR-000123',
+    checker: { type: 'number', value: '919651292995', name: 'abhishek' },
+    approver: { type: 'number', value: '919625441390', name: 'naman' },
+  };
+  const log = [
+    { level: 'checker', action: 'SENT', createdAt: day },
+    { level: 'checker', action: 'YES', actorNumber: '919651292995', rawText: 'yes rate ok', createdAt: day },
+    { level: 'approver', action: 'YES', actorNumber: '919625441390', rawText: 'YES APR-000123', createdAt: day },
+  ];
+  assert.equal(
+    approvalNarration(approval, 'Delivery by 15th', log),
+    'Delivery by 15th\nChecked: abhishek - 9651292995 - yes rate ok - 12-Dec-2026\nApproved: naman - 9625441390 - YES - 12-Dec-2026',
+  );
+  assert.equal(approvalNarration(approval, '', log), 'Checked: abhishek - 9651292995 - yes rate ok - 12-Dec-2026\nApproved: naman - 9625441390 - YES - 12-Dec-2026');
+  // No Checker on the rule: only the Approver line.
+  assert.equal(approvalNarration({ ...approval, checker: null }, '', log.slice(2)), 'Approved: naman - 9625441390 - YES - 12-Dec-2026');
+  // Already written (an earlier attempt): narration is not sent again.
+  assert.equal(approvalNarration(approval, 'x\r\nChecked: abhishek - 9651292995 - yes rate ok - 12-Dec-2026\r\nApproved: naman - 9625441390 - YES - 12-Dec-2026', log), null);
+  // A group: the group's name and the member's number.
+  assert.equal(approvalNarration({ ...approval, checker: null, approver: { type: 'group', value: 'g@g.us', name: 'Test approval group 01' } }, 'voucher created', [{ ...log[2], actorNumber: '919651292995' }]), 'voucher created\nApproved: Test approval group 01 - 9651292995 - YES - 12-Dec-2026');
+  // An emoji answer is written as YES / NO (Tally cannot show emoji).
+  assert.equal(approvalNarration({ ...approval, checker: null }, '', [{ ...log[2], rawText: '👍' }]), 'Approved: naman - 9625441390 - YES - 12-Dec-2026');
+  assert.equal(approvalNarration({ ...approval, checker: null }, '', [{ ...log[2], action: 'NO', rawText: '❌ galat' }]), 'Rejected: naman - 9625441390 - NO galat - 12-Dec-2026');
+  // XML: CR LF between lines, text escaped; without narration nothing extra is sent.
+  const xml = approveXml('Test', { masterId: 14, date: '20260401', voucherType: 'Sales Order', narration: 'A & B\nApproved: naman' });
+  assert.match(xml, /<ISOPTIONAL>No<\/ISOPTIONAL>\s*<NARRATION>A &amp; B&#13;&#10;Approved: naman<\/NARRATION>\s*<\/VOUCHER>/);
+  assert.doesNotMatch(approveXml('Test', { masterId: 14, date: '20260401', voucherType: 'Payment' }), /NARRATION/);
 });
 
 test('2. ₹50,000 Sales matches the ₹1,00,000 rule, not the ₹1,000 rule', async () => {
@@ -250,6 +289,35 @@ test('4. Checker says NO -> REJECTED, Approver never receives it', async () => {
   assert.equal(lastTo(`${OWNER}@s.whatsapp.net`), undefined, 'Owner never got it');
   assert.ok(textsTo(`${SURESH}@s.whatsapp.net`).includes(`${a.code} rejected.`));
   assert.equal(tally.vouchers.get('v50k').isOptional, true, 'stays Optional');
+  // Only the narration is changed in Tally: the rejection line; ISOPTIONAL is not sent.
+  const req = tally.imports.at(-1);
+  assert.match(req, /<NARRATION>Rejected: Suresh - 9000000002 - No, rate is wrong - \d{2}-[A-Z][a-z]{2}-\d{4}<\/NARRATION>/);
+  assert.doesNotMatch(req, /ISOPTIONAL/);
+  assert.match(tally.vouchers.get('v50k').narration, /^Rejected: Suresh - 9000000002 - No, rate is wrong - \d{2}-[A-Z][a-z]{2}-\d{4}$/);
+  assert.equal(store.getApproval(a.id).alterId, tally.vouchers.get('v50k').alterId, "the app's own change is not an edit");
+  assert.equal(store.listLog(a.id).at(-1).action, 'NARRATION');
+  // The next scan does not start a new approval for it.
+  await svc.scanNow('c1');
+  assert.equal(byGuid('v50k').id, a.id);
+  assert.equal(byGuid('v50k').status, 'REJECTED');
+});
+
+test('narration on reject: Approver says NO after the Checker YES -> both lines; old narration kept', () => {
+  const day = new Date(2026, 11, 12, 15, 40).getTime();
+  const approval = {
+    code: 'APR-000123',
+    checker: { type: 'number', value: '919651292995', name: 'abhishek' },
+    approver: { type: 'number', value: '919625441390', name: 'naman' },
+  };
+  const log = [
+    { level: 'checker', action: 'YES', actorNumber: '919651292995', rawText: 'yes', createdAt: day },
+    { level: 'approver', action: 'NO', actorNumber: '919625441390', rawText: 'no rate galat hai', createdAt: day },
+  ];
+  assert.equal(
+    approvalNarration(approval, 'Delivery by 15th', log),
+    'Delivery by 15th\nChecked: abhishek - 9651292995 - yes - 12-Dec-2026\nRejected: naman - 9625441390 - no rate galat hai - 12-Dec-2026',
+  );
+  assert.equal(approvalNarration(approval, '', [{ ...log[1], level: 'checker' }]), 'Rejected: abhishek - 9651292995 - no rate galat hai - 12-Dec-2026');
 });
 
 test('5. Approver is a group: any member says YES -> approved, member number logged', () => {

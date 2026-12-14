@@ -677,6 +677,55 @@ const MIGRATIONS = [
      sent_at INTEGER NOT NULL,
      PRIMARY KEY (company_id, chat_id, kind)
    )`,
+  // 41: Reports with AI - owners / salespeople (numbers listed in the app) ask on WhatsApp
+  //     for a preset report: 1 Profit & Loss, 2 Balance Sheet, 3 Stock level, 4 Bill by number.
+  //     rai_users.reports: which of them each person may get (comma list: pl,bs,stock,bill).
+  `CREATE TABLE rai_settings (
+     company_id TEXT PRIMARY KEY,
+     enabled    INTEGER NOT NULL DEFAULT 0,
+     use_ai     INTEGER NOT NULL DEFAULT 1,
+     pl_months  INTEGER NOT NULL DEFAULT 12,
+     updated_at INTEGER NOT NULL
+   );
+   CREATE TABLE rai_users (
+     id         INTEGER PRIMARY KEY AUTOINCREMENT,
+     company_id TEXT NOT NULL,
+     name       TEXT NOT NULL,
+     number     TEXT NOT NULL,
+     role       TEXT NOT NULL CHECK (role IN ('owner', 'sales')),
+     reports    TEXT NOT NULL,
+     show_value INTEGER NOT NULL DEFAULT 0,
+     enabled    INTEGER NOT NULL DEFAULT 1,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   );
+   CREATE UNIQUE INDEX rai_users_number ON rai_users (company_id, number);
+   CREATE TABLE rai_requests (
+     id            INTEGER PRIMARY KEY AUTOINCREMENT,
+     code          TEXT,
+     company_id    TEXT NOT NULL,
+     account_id    TEXT,
+     chat_id       TEXT NOT NULL,
+     wa_message_id TEXT,
+     sender_number TEXT,
+     user_name     TEXT,
+     kind          TEXT NOT NULL,
+     detail        TEXT,
+     text          TEXT NOT NULL,
+     status        TEXT NOT NULL CHECK (status IN ('queued', 'sent', 'denied', 'failed')),
+     result        TEXT,
+     created_at    INTEGER NOT NULL,
+     updated_at    INTEGER NOT NULL
+   );
+   CREATE UNIQUE INDEX rai_requests_wa ON rai_requests (account_id, wa_message_id) WHERE wa_message_id IS NOT NULL;
+   CREATE INDEX rai_requests_company ON rai_requests (company_id, id);
+   CREATE INDEX rai_requests_sender ON rai_requests (company_id, sender_number, created_at)`,
+  // 42: Reports with AI - option 4 also lists the sales bills of a period (bill-wise); its
+  //     default period in months (12).
+  `ALTER TABLE rai_settings ADD COLUMN bill_months INTEGER NOT NULL DEFAULT 12`,
+  // 43: Reports with AI - option 3 shows the stock of a period (opening / inward / outward /
+  //     closing, like Tally's Stock Summary); its default period in months (12).
+  `ALTER TABLE rai_settings ADD COLUMN stock_months INTEGER NOT NULL DEFAULT 12`,
 ];
 
 let db = null;

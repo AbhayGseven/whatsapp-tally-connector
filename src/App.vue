@@ -16,6 +16,7 @@ const links = [
   { to: '/voucher-ai', label: '7. Voucher with AI' },
   { to: '/master-ai', label: '8. Master with AI' },
   { to: '/customer-requests', label: '9. Customer Requests with AI' },
+  { to: '/reports-ai', label: '10. Reports with AI' },
   { to: '/queue', label: 'Action Queue' },
   { to: '/status', label: 'Connection Status' },
 ];

@@ -16,6 +16,60 @@ import { companyNumberId } from './companyNumber.js';
 
 const TALLY_PDF_NOTE = "PDF: Tally's original invoice print.";
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+// 12-Dec-2026 (date only, no time).
+const dayText = (ms) => {
+  const d = new Date(ms);
+  return `${String(d.getDate()).padStart(2, '0')}-${MONTHS[d.getMonth()]}-${d.getFullYear()}`;
+};
+
+// The lines written in the voucher's narration in Tally when an approval is posted
+// (or rejected), one per answer (Checker, then Approver), below the old narration:
+//   Checked: abhishek - 9651292995 - yes rate ok - 12-Dec-2026
+//   Approved: Test approval group 01 - 9651292995 - yes - 12-Dec-2026
+//   Rejected: naman - 9625441390 - no rate galat hai - 12-Dec-2026
+// A person: their name and number; a group: the group's name and the number of the
+// member who answered. Then the reply as written (without the approval ID; an emoji
+// answer is written as YES / NO), then the date (no time). Plain "-" only: Tally
+// does not show "–" or emoji correctly.
+// The reply as written, e.g. "yes rate ok" / "No, rate is wrong" (at most 120 characters).
+function replyText(answer) {
+  const words = String(answer.rawText ?? '').replace(/\bAPR[\s-]?\d{1,9}\b/gi, ' ').replace(/[*_~]/g, ' ').trim().split(/\s+/).filter(Boolean);
+  // 👍 / ✅ / ❌ ... as the answer: YES / NO.
+  if (!words.length || /[^\x00-\x7F]/.test(words[0])) words[0] = answer.action === 'NO' ? 'NO' : 'YES';
+  return words.join(' ').slice(0, 120);
+}
+const shortPhone = (n) => (/^91\d{10}$/.test(String(n ?? '')) ? String(n).slice(2) : String(n ?? ''));
+export function approvalLines(approval, log) {
+  const lines = [];
+  for (const level of ['checker', 'approver']) {
+    const answer = log.filter((l) => l.level === level && (l.action === 'YES' || l.action === 'NO')).at(-1);
+    if (!answer) continue;
+    const target = approval[level];
+    const number = shortPhone(target?.type === 'number' ? target.value : answer.actorNumber);
+    const parts = [target?.name, number, replyText(answer), dayText(answer.createdAt)].filter(Boolean);
+    const label = answer.action === 'NO' ? 'Rejected' : level === 'checker' ? 'Checked' : 'Approved';
+    lines.push(`${label}: ${parts.join(' - ')}`);
+  }
+  return lines;
+}
+
+const plainLines = (text) => String(text ?? '').replace(/\r\n?/g, '\n').replace(/\s+$/, '');
+// Does the narration already end with this approval's lines? (Written by an earlier attempt.)
+export function hasApprovalLines(narration, approval, log) {
+  const lines = approvalLines(approval, log);
+  return lines.length > 0 && plainLines(narration).endsWith(lines.join('\n'));
+}
+
+// The new narration: the old one, then this approval's lines on new lines. null (the
+// narration is not sent, left as it is) when there is no answer in the log or the lines
+// are already there.
+export function approvalNarration(approval, oldNarration, log) {
+  const lines = approvalLines(approval, log);
+  if (!lines.length || hasApprovalLines(oldNarration, approval, log)) return null;
+  return [plainLines(oldNarration), ...lines].filter(Boolean).join('\n');
+}
+
 export const ACTIVE_STATUSES = Object.freeze([S.PENDING_CHECKER, S.PENDING_APPROVER, S.APPROVED, S.POST_FAILED]);
 
 // Sent with the voucher PDF. The voucher details are in the PDF itself.
@@ -323,6 +377,18 @@ export class ApprovalFlow {
     });
   }
 
+  // Rejected: write the rejection in the voucher's narration in Tally (queued, waits for Tally).
+  queueRejectNote(approval) {
+    return this.ctx.queue.submit({
+      kind: 'va.note',
+      companyId: approval.companyId,
+      feature: 'voucher-approval',
+      title: `Write ${approval.code} rejection in the Tally narration`,
+      payload: { approvalId: approval.id },
+      dedupeKey: `va.note:${approval.id}`,
+    });
+  }
+
   // send() that never throws: the error is kept on the approval and retried later.
   async trySend(approvalId, options) {
     const approval = store.getApproval(approvalId);
@@ -473,6 +539,12 @@ export class ApprovalFlow {
 
     if (next === S.REJECTED) {
       await msg.reply(`${approval.code} rejected.${waitingNote}`);
+      // The voucher stays Optional in Tally; only the narration gets the rejection line.
+      try {
+        await this.queueRejectNote(store.getApproval(approval.id));
+      } catch {
+        // never blocks the reply; the log shows the narration result
+      }
     } else if (next === S.PENDING_APPROVER) {
       await msg.reply(`${approval.code} approved. Sent to Approver.${waitingNote}`);
       await this.queueSend(approval.id);
@@ -482,6 +554,53 @@ export class ApprovalFlow {
       await this.queuePost(store.getApproval(approval.id));
     }
     return true;
+  }
+
+  // ---------------------------------------------------------------- rejected: narration
+
+  // REJECTED: only the voucher's NARRATION is changed in Tally (it stays Optional).
+  // Tally gives the voucher a new AlterID for this; it is saved on the approval so the
+  // next scan does not take it as an edit and start a new approval.
+  // Throws only when Tally could not be read (the queue tries again later).
+  async writeRejectNote(approval) {
+    const note = (text) => {
+      store.addLog(approval.id, { level: 'system', action: 'NARRATION', rawText: text });
+      this.#changed();
+      return text;
+    };
+    const company = getCompany(approval.companyId);
+    if (!company) return note('Narration not written: company not found.');
+    const config = this.#config();
+    const voucher = await this.ctx.source.full(config, company.name, approval.guid);
+    if (!voucher) return note('Narration not written: the voucher was deleted in Tally.');
+    if (voucher.isCancelled) return note('Narration not written: the voucher was cancelled in Tally.');
+    if (!voucher.isOptional) return note('Narration not written: the voucher is no longer Optional in Tally.');
+    if (voucher.alterId !== approval.alterId) return note('Narration not written: the voucher was edited in Tally after it was sent.');
+    const narration = approvalNarration(approval, voucher.narration, store.listLog(approval.id));
+    if (narration === null) return note('Narration not written: it already has this approval.');
+
+    let result = null;
+    let sendError = null;
+    try {
+      result = await this.ctx.source.narrate(config, company.name, voucher, narration);
+    } catch (error) {
+      if (error.notSent) return note(`Narration not written: ${errorText(error)}`);
+      sendError = error; // no answer: Tally may have changed it - read it back
+    }
+    const after = await this.ctx.source.full(config, company.name, approval.guid).catch(() => null);
+    if (after && hasApprovalLines(after.narration, approval, store.listLog(approval.id))) {
+      store.setAlterId(approval.id, after.alterId);
+      return note(`Rejection written in the Tally narration (the voucher stays Optional).`);
+    }
+    if (result?.created > 0) {
+      const reason =
+        `Tally created a new voucher instead of changing the narration of ${approval.code} (${approval.voucherType} #${approval.voucherNo}). ` +
+        'Delete the extra voucher in the Day Book, then click Resume posting.';
+      store.saveSettings(approval.companyId, { postingPaused: true, postingPausedReason: reason });
+      return note(`Narration not written: ${reason}`);
+    }
+    if (sendError) return note(`Narration not written: no answer from Tally (${errorText(sendError)}). Check the voucher in Tally.`);
+    return note(`Narration not written: Tally did not accept the change${result?.lineError ? `: ${result.lineError}` : ''}.`);
   }
 
   // ---------------------------------------------------------------- posting
@@ -546,7 +665,8 @@ export class ApprovalFlow {
     if (voucher.alterId !== approval.alterId) return cancelled('The voucher was edited in Tally after approval. A new approval will be sent.');
     let result;
     try {
-      result = await this.ctx.source.approve(config, company.name, voucher);
+      const narration = approvalNarration(approval, voucher.narration, store.listLog(approval.id));
+      result = await this.ctx.source.approve(config, company.name, voucher, { narration });
     } catch (error) {
       if (error.notSent) return fail(errorText(error)); // nothing was sent to Tally
       // No answer: Tally may or may not have applied it. Never resend blindly.

@@ -14,8 +14,26 @@ Spelling mistakes, short forms and Hindi words are common: match them to the exa
 If no date is written, use today.
 Read the WHOLE chat and the CURRENT DRAFT first. Never ask again for anything the sender already gave (party, item, quantity, rate, ledger, amount, cash / bank). Ask only for what is still missing, all of it in ONE short question.`;
 
+// "All voucher types": the sender may make any voucher type Voucher with AI supports.
+// The AI first finds out which one (or asks), then the voucher is made exactly like for
+// a sender with that one type (that type's default prompt and checks).
+export const ALL_TYPES = '*';
+
+const ALL_PROMPT = `This chat can make any of the voucher types in VOUCHER TYPES.
+First find out which voucher the sender wants to make:
+- Goods sold to a customer, a bill / invoice to a customer: Sales. Goods bought, a supplier's bill: Purchase.
+- An order from a customer: Sales Order. An order given to a supplier: Purchase Order.
+- Money received from someone: Receipt. Money paid to someone: Payment.
+- Cash deposited in / withdrawn from the bank, bank to bank: Contra.
+- An adjustment between ledgers: Journal.
+- Goods returned by a customer: Credit Note. Goods returned to a supplier: Debit Note.
+If the sender wrote which voucher it is, or it is clear from the message, use that type.
+If there are several types of the same kind (for example "Sales" and "GST Sales") and the sender did not say which one, ask.
+If it is not clear which voucher to make, ask. Never guess.`;
+
 // The default business instructions for one voucher type (shown in the prompt box).
 export function defaultPromptFor(base) {
+  if (base === ALL_TYPES) return ALL_PROMPT;
   const kind = KINDS[base];
   if (!kind) return COMMON;
   if (kind.family === 'accounts') {
@@ -130,6 +148,59 @@ export function buildMessages({ voucherType, base, prompt, masters, draft, histo
       content: images.length ? [{ type: 'text', text }, ...images.map((url) => ({ type: 'image_url', image_url: { url, detail: 'high' } }))] : text,
     },
   ];
+}
+
+// ---------------------------------------------------------------- "All": which voucher type
+
+// -> [{ role, content }]: which voucher type the sender wants. types: [{ name, base }].
+export function typeMessages({ types, prompt, history, newMessages, today }) {
+  const system = `You find out which TallyPrime voucher type a sender wants to make from a WhatsApp chat (the voucher details are read later).
+
+You get VOUCHER TYPES (the exact names in Tally, with their kind) and the CHAT: earlier messages are marked [OLD], the messages to handle now are marked [NEW]. Lines from "Business" are replies we already sent.
+
+Rules:
+1. When you know the voucher type: action "type" with the EXACT name from VOUCHER TYPES in "voucherType".
+2. When it is not clear: action "ask" with ONE short question in the sender's language asking which voucher to make (the app adds the numbered list of types below your question).
+3. If the sender cancels ("cancel", "rehne do", "mat banao", "nahi chahiye"): action "cancel".
+4. Greetings, thanks and messages that are not about a voucher: action "ignore".
+
+Answer ONLY with JSON:
+{"action":"type|ask|cancel|ignore","voucherType":"","question":"","summary":"one line: what you understood"}
+
+BUSINESS INSTRUCTIONS:
+${prompt || ALL_PROMPT}`;
+  const text = [
+    `VOUCHER TYPES:\n${types.map((t) => `- ${t.name}${t.name !== t.base ? ` (${t.base})` : ''}`).join('\n') || '(none)'}`,
+    `TODAY: ${today}`,
+    `CHAT:\n${[...history.map((m) => lineOf(m, 'OLD')), ...newMessages.map((m) => lineOf(m, 'NEW'))].join('\n')}`,
+  ].join('\n\n');
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: text },
+  ];
+}
+
+export function parseTypeAnswer(text) {
+  const raw = String(text ?? '').trim();
+  let data = null;
+  try {
+    data = JSON.parse(raw.replace(/^```(?:json)?\s*|\s*```$/g, ''));
+  } catch {
+    const m = raw.match(/\{[\s\S]*\}/);
+    try {
+      data = m ? JSON.parse(m[0]) : null;
+    } catch {
+      data = null;
+    }
+  }
+  if (!data || typeof data !== 'object') throw new Error('The AI did not answer in the expected format.');
+  const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  return {
+    action: ['type', 'ask', 'cancel', 'ignore'].includes(data.action) ? data.action : 'ask',
+    voucherType: str(data.voucherType, 200),
+    question: str(data.question, 300),
+    summary: str(data.summary, 300),
+  };
 }
 
 // ---------------------------------------------------------------- the answer

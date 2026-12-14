@@ -897,3 +897,86 @@ test('private chat: unchanged (no member, no name line)', async () => {
   assert.equal(lastEntry().member, '');
   assert.match(toRamesh().at(-1), /^Please check VAI-000001/);
 });
+
+// ---------------------------------------------------------------- "All voucher types"
+const isTypeCall = (messages) => /^You find out which TallyPrime voucher type/.test(messages[0].content);
+async function makeAll() {
+  await svc.saveSender('c1', { id: sender.id, kind: 'number', target: '9000000001', name: 'Ramesh', voucherType: '*', voucherBase: '*', history: 4, confirm: true });
+  sender = store.findSender('c1', 'number', RAMESH);
+}
+
+test('All voucher types: the type is clear from the message -> that type, then the usual flow', async () => {
+  await makeAll();
+  assert.equal(sender.voucherType, '*');
+  assert.equal(sender.prompt, null, 'the default "All" prompt');
+  assert.equal(sender.createAs, 'optional');
+  ai.answer = (_n, messages) => (isTypeCall(messages) ? { action: 'type', voucherType: 'Sales', summary: 'a sales bill' } : complete);
+  await send('sales bill Sharma Traders cement 10 bag');
+  await drain();
+  assert.equal(ai.calls.length, 2, 'one call for the type, one for the voucher');
+  const [typeCall, voucherCall] = ai.calls;
+  assert.match(typeCall[0].content, /BUSINESS INSTRUCTIONS:\nThis chat can make any of the voucher types/);
+  assert.match(typeCall[1].content, /VOUCHER TYPES:\n- Sales\n- GST Sales \(Sales\)\n- Purchase\n- Sales Order\n- Receipt\n- Journal$/m);
+  assert.doesNotMatch(typeCall[1].content, /Stock Journal/, 'types Voucher with AI cannot create are not offered');
+  // The voucher itself: exactly like a Sales sender (Sales default prompt and lists).
+  assert.match(voucherCall[0].content, /You prepare ONE TallyPrime voucher of type "Sales" \(Sales\)/);
+  assert.match(voucherCall[0].content, /Party: the customer name must be in PARTIES/);
+  const e = lastEntry();
+  assert.equal(e.voucherType, 'Sales');
+  assert.equal(e.status, 'confirming');
+  assert.match(toRamesh().at(-1), /^Please check VAI-000001:\nSales – Sharma Traders/);
+  await send('OK');
+  await drain();
+  assert.equal(lastEntry().status, 'created');
+  assert.match(tally.imports[0], /VCHTYPE="Sales"/);
+  assert.match(tally.imports[0], /<ISOPTIONAL>Yes<\/ISOPTIONAL>/);
+});
+
+test('All voucher types: not clear -> the sender is asked with a numbered list; "4" -> Sales Order', async () => {
+  await makeAll();
+  ai.answer = (_n, messages) =>
+    isTypeCall(messages)
+      ? { action: 'ask', question: 'Kaun sa voucher banana hai?', summary: 'cement for Sharma' }
+      : { ...complete, summary: 'order' };
+  await send('Sharma Traders cement 10 bag');
+  await drain();
+  let e = lastEntry();
+  assert.equal(e.voucherType, '*');
+  assert.equal(e.status, 'collecting');
+  assert.equal(
+    toRamesh().at(-1),
+    'Kaun sa voucher banana hai?\n1. Sales\n2. GST Sales\n3. Purchase\n4. Sales Order\n5. Receipt\n6. Journal\nReply with the number or the name.\n\n(VAI-000001)',
+  );
+  assert.equal(ai.calls.length, 1, 'only the type was asked');
+
+  await send('4');
+  await drain();
+  assert.equal(ai.calls.length, 2, 'the answer "4" needs no AI call for the type');
+  assert.ok(!isTypeCall(ai.calls[1]));
+  assert.match(ai.calls[1][0].content, /of type "Sales Order" \(Sales Order\)/);
+  assert.match(ai.calls[1][1].content, /\[OLD\].*Sharma Traders cement 10 bag/, 'the details sent before are read with it');
+  e = lastEntry();
+  assert.equal(e.id, 1, 'the same voucher continues');
+  assert.equal(e.voucherType, 'Sales Order');
+  assert.equal(e.status, 'confirming');
+  assert.ok(store.listLog(e.id).some((l) => l.action === 'TYPE CHOSEN' && l.detail === 'Sales Order (the sender chose it)'));
+});
+
+test('All voucher types: a greeting is ignored; the type can also be answered by name', async () => {
+  await makeAll();
+  ai.answer = (_n, messages) => (isTypeCall(messages) ? { action: 'ignore', summary: 'hello' } : complete);
+  await send('hello');
+  await drain();
+  assert.equal(store.listEntries('c1', { limit: 5 }).rows.length, 0, 'no voucher started');
+  assert.equal(toRamesh().length, 0, 'no answer');
+
+  ai.answer = (_n, messages) => (isTypeCall(messages) ? { action: 'ask', question: 'Which voucher?' } : complete);
+  await send('Sharma Traders cement 10 bag');
+  await drain();
+  await send('gst sales');
+  await drain();
+  const e = lastEntry();
+  assert.equal(e.voucherType, 'GST Sales');
+  assert.equal(e.voucherBase, 'Sales');
+  assert.equal(e.status, 'confirming');
+});

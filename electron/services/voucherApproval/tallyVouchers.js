@@ -173,10 +173,35 @@ export function parseVouchers(xml) {
 
 // The same as Ctrl+L -> Ctrl+A on the voucher inside TallyPrime: the voucher is
 // named by its Master ID (unique in the company; voucher numbers are not) and
-// ONLY ISOPTIONAL is sent, so nothing else on the voucher changes.
+// ONLY ISOPTIONAL is sent (and, when given, NARRATION: the old narration with the
+// approval lines added below it), so nothing else on the voucher changes.
 // Checked on TallyPrime: CREATED 0 / ALTERED 1, the same voucher became Regular,
 // amount and ledger lines unchanged, no new voucher.
-export function approveXml(company, { masterId, date, voucherType }) {
+export function approveXml(company, { masterId, date, voucherType, narration = null }) {
+  const id = Math.floor(Number(masterId));
+  if (!Number.isFinite(id) || id <= 0) throw new TallyError('The voucher has no Master ID in Tally.');
+  if (!/^\d{8}$/.test(String(date ?? ''))) throw new TallyError('The voucher date could not be read from Tally.');
+  // Line breaks in Tally's narration are CR LF.
+  const narrationTag =
+    narration === null || narration === undefined
+      ? ''
+      : `\n        <NARRATION>${escapeXml(narration).replace(/\r?\n/g, '&#13;&#10;')}</NARRATION>`;
+  return `<ENVELOPE>
+  <HEADER><VERSION>1</VERSION><TALLYREQUEST>Import</TALLYREQUEST><TYPE>Data</TYPE><ID>Vouchers</ID></HEADER>
+  <BODY>
+    <DESC><STATICVARIABLES><SVCURRENTCOMPANY>${escapeXml(company)}</SVCURRENTCOMPANY></STATICVARIABLES></DESC>
+    <DATA><TALLYMESSAGE>
+      <VOUCHER DATE="${date}" TAGNAME="MasterID" TAGVALUE="${id}" ACTION="Alter" VCHTYPE="${escapeXml(voucherType)}">
+        <ISOPTIONAL>No</ISOPTIONAL>${narrationTag}
+      </VOUCHER>
+    </TALLYMESSAGE></DATA>
+  </BODY>
+</ENVELOPE>`;
+}
+
+// Rejected: ONLY the NARRATION of the voucher (by Master ID) is changed; ISOPTIONAL is
+// not sent, so the voucher stays Optional and nothing else changes.
+export function narrationXml(company, { masterId, date, voucherType, narration }) {
   const id = Math.floor(Number(masterId));
   if (!Number.isFinite(id) || id <= 0) throw new TallyError('The voucher has no Master ID in Tally.');
   if (!/^\d{8}$/.test(String(date ?? ''))) throw new TallyError('The voucher date could not be read from Tally.');
@@ -186,7 +211,7 @@ export function approveXml(company, { masterId, date, voucherType }) {
     <DESC><STATICVARIABLES><SVCURRENTCOMPANY>${escapeXml(company)}</SVCURRENTCOMPANY></STATICVARIABLES></DESC>
     <DATA><TALLYMESSAGE>
       <VOUCHER DATE="${date}" TAGNAME="MasterID" TAGVALUE="${id}" ACTION="Alter" VCHTYPE="${escapeXml(voucherType)}">
-        <ISOPTIONAL>No</ISOPTIONAL>
+        <NARRATION>${escapeXml(narration).replace(/\r?\n/g, '&#13;&#10;')}</NARRATION>
       </VOUCHER>
     </TALLYMESSAGE></DATA>
   </BODY>
@@ -241,10 +266,21 @@ export function createVoucherSource(client) {
     },
     // Optional -> Regular for one voucher (see approveXml). A problem found
     // before anything is sent is marked notSent (safe to report, nothing changed).
-    async approve(config, company, voucher) {
+    async approve(config, company, voucher, { narration = null } = {}) {
       let xml;
       try {
-        xml = approveXml(company, { masterId: voucher.masterId, date: voucher.dateRaw, voucherType: voucher.voucherType });
+        xml = approveXml(company, { masterId: voucher.masterId, date: voucher.dateRaw, voucherType: voucher.voucherType, narration });
+      } catch (error) {
+        error.notSent = true;
+        throw error;
+      }
+      return parseImportResult(await client.postXml(config, xml));
+    },
+    // Rejected: only the narration (see narrationXml); the voucher stays Optional.
+    async narrate(config, company, voucher, narration) {
+      let xml;
+      try {
+        xml = narrationXml(company, { masterId: voucher.masterId, date: voucher.dateRaw, voucherType: voucher.voucherType, narration });
       } catch (error) {
         error.notSent = true;
         throw error;

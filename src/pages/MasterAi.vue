@@ -160,16 +160,29 @@ const typeLabel = (key) => config.value?.types.find((t) => t.key === key)?.label
 
 const entries = ref({ total: 0, rows: [] });
 const page = ref(1);
-const PAGE_SIZE = 10;
+const PAGE_SIZES = [10, 20, 50, 100];
+const pageSize = ref(10);
 const statusFilter = ref('');
 const openEntry = ref(null);
 const entryMsg = ref(null);
-const pages = computed(() => Math.max(1, Math.ceil(entries.value.total / PAGE_SIZE)));
+const pages = computed(() => Math.max(1, Math.ceil(entries.value.total / pageSize.value)));
+const shownFrom = computed(() => (entries.value.total ? (page.value - 1) * pageSize.value + 1 : 0));
+const shownTo = computed(() => Math.min(page.value * pageSize.value, entries.value.total));
+// Page buttons: the first, the last and two either side of this page ("…" for the gaps).
+const pageButtons = computed(() => {
+  const out = [];
+  for (let p = 1; p <= pages.value; p += 1) {
+    if (p === 1 || p === pages.value || Math.abs(p - page.value) <= 2) out.push(p);
+    else if (out.at(-1) !== '…') out.push('…');
+  }
+  return out;
+});
 
 async function loadEntries() {
   if (!companyId.value) return;
   try {
-    entries.value = await api().listEntries(companyId.value, { page: page.value, pageSize: PAGE_SIZE, status: statusFilter.value });
+    entries.value = await api().listEntries(companyId.value, { page: page.value, pageSize: pageSize.value, status: statusFilter.value });
+    if (page.value > pages.value) page.value = pages.value;
     if (openEntry.value) openEntry.value = await api().getEntry(companyId.value, openEntry.value.id);
   } catch (error) {
     entryMsg.value = { tone: 'bad', text: error.message };
@@ -200,6 +213,10 @@ async function cancelEntry(e) {
 }
 
 watch([statusFilter], () => {
+  page.value = 1;
+  loadEntries();
+});
+watch(pageSize, () => {
   page.value = 1;
   loadEntries();
 });
@@ -555,10 +572,24 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { day: 'numeri
         </div>
         <p v-else class="empty-row muted">Nothing yet. Masters appear here as soon as a sender writes.</p>
 
-        <div v-if="entries.total > PAGE_SIZE" class="pager">
-          <button type="button" class="btn btn--sm" :disabled="page <= 1" @click="page -= 1">‹ Prev</button>
-          <span class="muted small">Page {{ page }} of {{ pages }} · {{ entries.total }} masters</span>
-          <button type="button" class="btn btn--sm" :disabled="page >= pages" @click="page += 1">Next ›</button>
+        <div v-if="entries.total > PAGE_SIZES[0]" class="pager">
+          <span class="muted small">Showing {{ shownFrom }}–{{ shownTo }} of {{ entries.total }} masters</span>
+          <div class="pager__pages">
+            <button type="button" class="btn btn--sm" :disabled="page <= 1" title="First page" @click="page = 1">«</button>
+            <button type="button" class="btn btn--sm" :disabled="page <= 1" @click="page -= 1">‹ Prev</button>
+            <template v-for="(p, i) in pageButtons" :key="`${p}-${i}`">
+              <span v-if="p === '…'" class="muted small">…</span>
+              <button v-else type="button" class="btn btn--sm" :class="{ 'btn--primary': p === page }" :aria-current="p === page ? 'page' : null" @click="page = p">{{ p }}</button>
+            </template>
+            <button type="button" class="btn btn--sm" :disabled="page >= pages" @click="page += 1">Next ›</button>
+            <button type="button" class="btn btn--sm" :disabled="page >= pages" title="Last page" @click="page = pages">»</button>
+          </div>
+          <label class="muted small pager__size">
+            Rows per page
+            <select v-model.number="pageSize">
+              <option v-for="n in PAGE_SIZES" :key="n" :value="n">{{ n }}</option>
+            </select>
+          </label>
         </div>
       </section>
     </template>
@@ -1019,12 +1050,13 @@ select {
   font-size: 13px;
 }
 .pager {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  padding: 12px;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px;
+  padding: 12px 20px; border-top: 1px solid var(--line);
 }
+.pager__pages { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.pager__pages .btn { min-width: 32px; }
+.pager__size { display: inline-flex; align-items: center; gap: 6px; }
+.pager__size select { padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
 
 /* entry detail */
 .detail td {

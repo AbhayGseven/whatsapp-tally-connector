@@ -174,6 +174,18 @@ export class VoucherApprovalService {
       },
     });
 
+    // Rejected: the rejection line in the voucher's narration (it stays Optional).
+    queue.register('va.note', {
+      lane: 'tally',
+      resources: ({ approvalId }) => ({ tally: store.getApproval(approvalId)?.companyId ?? true }),
+      run: async ({ approvalId }) => {
+        const approval = store.getApproval(approvalId);
+        if (!approval) return 'Skipped: the approval no longer exists.';
+        if (approval.status !== S.REJECTED) return `Skipped: ${approval.code} is ${approval.status} now.`;
+        return flow.writeRejectNote(approval);
+      },
+    });
+
     // The scan: new / changed vouchers from Tally, then sends and reminders (queued).
     queue.register('va.scan', {
       lane: 'tally',

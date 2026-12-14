@@ -38,7 +38,7 @@ import * as qstore from '../queue/store.js';
 import * as store from './store.js';
 import { companyNumberId } from '../voucherApproval/companyNumber.js';
 import { BASES, KINDS, baseOf, canBeOptional, createVoucherAiSource, entriesTotal, familyOf, isSalesSide, lineAmount, rateOn, showDate, voucherTotal } from './tallyVoucher.js';
-import { PHOTO_TEXT, buildMessages, defaultPromptFor, findName, parseAnswer, similarNames } from './ai.js';
+import { ALL_TYPES, PHOTO_TEXT, buildMessages, defaultPromptFor, findName, parseAnswer, parseTypeAnswer, similarNames, typeMessages } from './ai.js';
 
 // Photos (order list / bill) sent by a sender are read by the AI too. Bigger ones are not
 // downloaded; at most this many photos go to the AI in one reading.
@@ -47,6 +47,10 @@ const PHOTOS_PER_READ = 4;
 const PHOTO_NOT_READ = 'Sorry, this photo could not be read. Please send it again, or type the details.';
 
 export class VaiError extends Error {}
+
+// A sender with "All voucher types": each voucher gets its own type (asked when not clear).
+const isAll = (sender) => sender?.voucherBase === ALL_TYPES;
+const TYPES_TTL_MS = 10 * 60_000;
 
 export const LIMITS = Object.freeze({
   historyMin: 0,
@@ -133,6 +137,7 @@ export class VoucherAiService {
   #now = () => Date.now();
   #quietMs = QUIET_MS;
   #masters = new Map(); // companyId -> { at, data }
+  #types = new Map(); // companyId -> { at, list } ("All voucher types")
   #tallyPdf = null; // createTallyPdf (Tally's own print -> PDF), null = text only
   #pdfDir = null;
   #photoDir = null;
@@ -466,7 +471,8 @@ export class VoucherAiService {
     const entry = store.openEntry(sender.id, fields.chatId, fields.member ?? '');
     // An OK for a summary of an older voucher type (the type was changed on the screen
     // since): not created; the AI reads it again with the current type and asks again.
-    const typeChanged = entry && (entry.voucherType !== sender.voucherType || entry.voucherBase !== sender.voucherBase);
+    // ("All voucher types": each voucher has its own type, nothing to compare.)
+    const typeChanged = !isAll(sender) && entry && (entry.voucherType !== sender.voucherType || entry.voucherBase !== sender.voucherBase);
     if (entry?.status === 'confirming' && isConfirm(fields.text) && !typeChanged) {
       store.markMessages([saved.id], 'used', entry.id);
       const queued = store.updateEntry(entry.id, { status: 'queued', question: null }, this.#now());
@@ -523,7 +529,7 @@ export class VoucherAiService {
     // Always the sender's CURRENT rule: if the voucher type was changed on the screen while
     // this voucher was still open, it continues as the new type (draft kept when the kind of
     // voucher - items / ledger lines - is the same, else started again).
-    if (entry && (entry.voucherType !== sender.voucherType || entry.voucherBase !== sender.voucherBase)) {
+    if (entry && !isAll(sender) && (entry.voucherType !== sender.voucherType || entry.voucherBase !== sender.voucherBase)) {
       const sameKind = familyOf(entry.voucherBase) === familyOf(sender.voucherBase);
       store.addLog(entry.id, 'TYPE CHANGED', `${entry.voucherType} -> ${sender.voucherType} (sender setting changed)`, this.#now());
       entry = store.updateEntry(
@@ -532,6 +538,20 @@ export class VoucherAiService {
         this.#now(),
       );
     }
+    // "All voucher types": first which voucher (from the message, else the sender is asked);
+    // then everything below works exactly as for a sender with that one type.
+    if (isAll(sender) && (!entry || entry.voucherBase === ALL_TYPES)) {
+      const chosen = await this.#chooseType(sender, company, chatId, member, entry, fresh);
+      if (chosen.done) {
+        this.#publish();
+        return chosen.message;
+      }
+      entry = chosen.entry;
+    }
+    const voucherType = entry?.voucherType ?? sender.voucherType;
+    const voucherBase = entry?.voucherBase ?? sender.voucherBase;
+    // An "All" sender's own prompt is about choosing the type; the voucher itself uses that type's default prompt.
+    const prompt = isAll(sender) ? defaultPromptFor(voucherBase) : sender.prompt || defaultPromptFor(voucherBase);
     const history = store.historyBefore(sender.id, chatId, fresh[0].id, sender.history, member);
     const today = ymd(new Date(this.#now()));
     // Photos of the NEW messages only (old ones were read already: what they said is in the draft).
@@ -545,9 +565,9 @@ export class VoucherAiService {
       }
     }
     const messages = buildMessages({
-      voucherType: sender.voucherType,
-      base: sender.voucherBase,
-      prompt: sender.prompt || defaultPromptFor(sender.voucherBase),
+      voucherType,
+      base: voucherBase,
+      prompt,
       masters: masters.data,
       draft: entry?.data ? this.#draftForAi(entry.data) : null,
       history,
@@ -588,7 +608,7 @@ export class VoucherAiService {
     }
     if (!entry) {
       entry = store.addEntry(
-        { companyId: sender.companyId, senderId: sender.id, accountId: accountOf(sender), chatId, member, voucherType: sender.voucherType, voucherBase: sender.voucherBase },
+        { companyId: sender.companyId, senderId: sender.id, accountId: accountOf(sender), chatId, member, voucherType, voucherBase },
         this.#now(),
       );
       const by = member ? ` - ${store.memberName(sender.id, chatId, member) || member}` : '';
@@ -642,6 +662,98 @@ export class VoucherAiService {
     if (store.newMessages(sender.id, chatId, member).length) throw new WaitError('More messages arrived while reading: reading the chat again.');
     const now = store.getEntry(entry.id);
     return `${entry.code}: ${now.status}${now.question ? ` - asked: ${now.question.split('\n')[0]}` : ''}.`;
+  }
+
+  // The company's voucher types Voucher with AI can create: [{ name, base }] in the order of
+  // BASES (Sales first), read from Tally once every 10 minutes.
+  async #typesOf(company) {
+    const cached = this.#types.get(company.id);
+    if (cached && this.#now() - cached.at < TYPES_TTL_MS) return cached.list;
+    const config = this.#tally.getConfig();
+    if (!config) throw new WaitError('Waiting for Tally: Tally is not configured.');
+    const all = await this.#tally.source.voucherTypes(config, company.name);
+    const list = all
+      .map((t) => ({ name: t.name, base: baseOf(all, t.name) }))
+      .filter((t) => t.base)
+      .sort((a, b) => BASES.indexOf(a.base) - BASES.indexOf(b.base) || (a.name === a.base ? -1 : b.name === b.base ? 1 : a.name.localeCompare(b.name)));
+    this.#types.set(company.id, { at: this.#now(), list });
+    return list;
+  }
+
+  // "All voucher types": which voucher this chat wants. A reply to our question ("1", "sales")
+  // is read directly; otherwise the AI reads the chat. Known -> { entry } with that type (the
+  // voucher is then read as usual); not known -> the sender is asked, { done, message }.
+  async #chooseType(sender, company, chatId, member, entry, fresh) {
+    const types = await this.#typesOf(company);
+    const ids = fresh.map((m) => m.id);
+    if (!types.length) {
+      store.markMessages(ids, 'skipped');
+      return { done: true, message: 'No voucher type in Tally that Voucher with AI can create.' };
+    }
+    const names = types.map((t) => t.name);
+    let chosen = null;
+    let how = 'from the message';
+    if (entry?.question) {
+      const text = fresh.map((m) => m.text).join(' ').trim();
+      const number = text.match(/^\s*(\d{1,2})\s*\.?\s*$/);
+      chosen = number ? names[Number(number[1]) - 1] ?? null : findName(names, text);
+      if (chosen) how = 'the sender chose it';
+    }
+    if (!chosen) {
+      const history = store.historyBefore(sender.id, chatId, fresh[0].id, sender.history, member);
+      let answer;
+      try {
+        const messages = typeMessages({ types, prompt: sender.prompt, history, newMessages: fresh, today: isoDay(ymd(new Date(this.#now()))) });
+        answer = parseTypeAnswer((await this.#ai.chatJson(sender.companyId, messages)).text);
+      } catch (error) {
+        if (/cannot reach openai/i.test(error?.message ?? '')) throw new WaitError(`Waiting for OpenAI: ${error.message}`);
+        throw error;
+      }
+      if (answer.action === 'cancel' || answer.action === 'ignore') {
+        if (!entry) {
+          store.markMessages(ids, 'skipped');
+          return { done: true, message: answer.action === 'cancel' ? 'Nothing to cancel.' : `Not about a voucher: ${answer.summary || 'nothing to do'}.` };
+        }
+        store.markMessages(ids, 'used', entry.id);
+        if (answer.action === 'cancel') {
+          this.#cancel(entry, sender, `The AI read a cancel: ${answer.summary}`);
+          return { done: true, message: `${entry.code} cancelled.` };
+        }
+        return { done: true, message: `${entry.code}: nothing new in these messages.` };
+      }
+      if (answer.action === 'type') chosen = findName(names, answer.voucherType);
+      if (!chosen) {
+        // Not clear: ask, with the numbered list of the types.
+        if (!entry) {
+          entry = store.addEntry(
+            { companyId: sender.companyId, senderId: sender.id, accountId: accountOf(sender), chatId, member, voucherType: ALL_TYPES, voucherBase: ALL_TYPES },
+            this.#now(),
+          );
+          const by = member ? ` - ${store.memberName(sender.id, chatId, member) || member}` : '';
+          store.addLog(entry.id, 'STARTED', `From ${sender.name || chatId}${by}`, this.#now());
+        }
+        store.markMessages(ids, 'used', entry.id);
+        store.addLog(entry.id, 'AI', `which voucher type: ${answer.summary || '-'}`, this.#now());
+        const question = `${answer.question || 'Which voucher should be made?'}\n${names.map((n, i) => `${i + 1}. ${n}`).join('\n')}\nReply with the number or the name.`;
+        store.updateEntry(entry.id, { status: 'collecting', question, error: null }, this.#now());
+        store.addLog(entry.id, 'ASKED TYPE', question, this.#now());
+        await this.#reply(sender, chatId, `${question}\n\n(${entry.code})`, entry.id);
+        return { done: true, message: `${entry.code}: asked which voucher type.` };
+      }
+    }
+    const base = types.find((t) => t.name === chosen).base;
+    if (!entry) {
+      entry = store.addEntry(
+        { companyId: sender.companyId, senderId: sender.id, accountId: accountOf(sender), chatId, member, voucherType: chosen, voucherBase: base },
+        this.#now(),
+      );
+      const by = member ? ` - ${store.memberName(sender.id, chatId, member) || member}` : '';
+      store.addLog(entry.id, 'STARTED', `From ${sender.name || chatId}${by}`, this.#now());
+    } else {
+      entry = store.updateEntry(entry.id, { voucherType: chosen, voucherBase: base, question: null }, this.#now());
+    }
+    store.addLog(entry.id, 'TYPE CHOSEN', `${chosen} (${how})`, this.#now());
+    return { entry };
   }
 
   // "Send it like this: ..." - one complete message for this voucher type, with real names.
@@ -947,7 +1059,7 @@ export class VoucherAiService {
       companyId,
       companyName: company.name,
       settings: { enabled: store.getSettings(companyId).enabled },
-      defaultPrompts: Object.fromEntries(BASES.map((b) => [b, defaultPromptFor(b)])),
+      defaultPrompts: Object.fromEntries([...BASES, ALL_TYPES].map((b) => [b, defaultPromptFor(b)])),
       defaultHistory: DEFAULT_HISTORY,
       bases: BASES.map((b) => ({ name: b, family: KINDS[b].family, canBeOptional: canBeOptional(b) })),
       // "Received on" is automatic: the company's one WhatsApp number (like Voucher Approval).
@@ -991,9 +1103,11 @@ export class VoucherAiService {
     if (kind === 'number' && normalizePhone(account.phoneNumber) === target) {
       throw new VaiError('The sender cannot be the receiving WhatsApp number itself.');
     }
-    const voucherType = String(input.voucherType ?? '').trim();
+    const all = input.voucherBase === ALL_TYPES || input.voucherType === ALL_TYPES;
+    const voucherType = all ? ALL_TYPES : String(input.voucherType ?? '').trim();
     if (!voucherType) throw new VaiError('Choose the voucher type.');
-    if (!BASES.includes(input.voucherBase)) {
+    if (all) input = { ...input, voucherBase: ALL_TYPES };
+    else if (!BASES.includes(input.voucherBase)) {
       throw new VaiError(`"${voucherType}" cannot be created by Voucher with AI (stock-only and payroll types are not supported). Choose another voucher type.`);
     }
     if (input.createAs !== undefined && !['optional', 'regular'].includes(input.createAs)) throw new VaiError('Create as: choose Optional or Regular.');
@@ -1020,7 +1134,8 @@ export class VoucherAiService {
         prompt: prompt || null,
         history,
         confirm: input.confirm !== false,
-        createAs: input.createAs === 'regular' || !canBeOptional(input.voucherBase) ? 'regular' : 'optional',
+        // "All": Optional / Regular for the types that can be Optional (orders etc. are always Regular).
+        createAs: input.createAs === 'regular' || (!all && !canBeOptional(input.voucherBase)) ? 'regular' : 'optional',
       },
       this.#now(),
     );

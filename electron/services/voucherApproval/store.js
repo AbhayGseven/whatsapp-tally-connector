@@ -6,7 +6,7 @@ import { START_STATUSES, PENDING_STATUSES } from './stateMachine.js';
 
 export const DEFAULT_INTERVAL_MIN = 5;
 export const LOG_ACTIONS = Object.freeze([
-  'SENT', 'REMINDER', 'YES', 'NO', 'POSTED', 'POST_FAILED', 'CANCELLED', 'NO_RULE', 'IGNORED_REPLY', 'DRY_RUN', 'PDF',
+  'SENT', 'REMINDER', 'YES', 'NO', 'POSTED', 'POST_FAILED', 'CANCELLED', 'NO_RULE', 'IGNORED_REPLY', 'DRY_RUN', 'PDF', 'NARRATION',
 ]);
 
 const db = () => getDb();
@@ -308,6 +308,12 @@ export function insertApproval(a) {
     d.exec('ROLLBACK');
     throw error;
   }
+}
+
+// The voucher's AlterID after this app changed it in Tally (the rejection narration),
+// so the next scan does not take that change as an edit.
+export function setAlterId(id, alterId) {
+  db().prepare('UPDATE va_approvals SET tally_alter_id = ?, updated_at = ? WHERE id = ?').run(alterId, Date.now(), id);
 }
 
 export function setPdfPath(id, pdfPath) {

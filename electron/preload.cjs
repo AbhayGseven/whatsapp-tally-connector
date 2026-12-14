@@ -259,6 +259,35 @@ contextBridge.exposeInMainWorld(
       listRequests: (companyId, o) =>
         invoke('cr:list-requests', { companyId: asString(companyId), page: Number(o?.page) || 1, pageSize: Number(o?.pageSize) || 20, status: asString(o?.status) }),
     }),
+    rai: Object.freeze({
+      getConfig: (companyId) => invoke('rai:get-config', asString(companyId)),
+      saveSettings: (companyId, s) => {
+        const settings = {};
+        for (const key of ['enabled', 'useAi']) {
+          if (s && key in s) settings[key] = s[key] === true;
+        }
+        for (const key of ['plMonths', 'stockMonths', 'billMonths']) {
+          if (s && key in s) settings[key] = Number(s[key]);
+        }
+        return invoke('rai:save-settings', { companyId: asString(companyId), settings });
+      },
+      saveUser: (companyId, u) =>
+        invoke('rai:save-user', {
+          companyId: asString(companyId),
+          user: {
+            id: Number.isInteger(Number(u?.id)) && Number(u?.id) > 0 ? Number(u.id) : null,
+            name: asString(u?.name),
+            number: asString(u?.number),
+            role: u?.role === 'owner' ? 'owner' : 'sales',
+            reports: Array.isArray(u?.reports) ? u.reports.filter((k) => ['pl', 'bs', 'stock', 'bill'].includes(k)) : [],
+            showValue: u?.showValue === true,
+            enabled: u?.enabled !== false,
+          },
+        }),
+      deleteUser: (companyId, userId) => invoke('rai:delete-user', { companyId: asString(companyId), userId: Number(userId) }),
+      listRequests: (companyId, o) =>
+        invoke('rai:list-requests', { companyId: asString(companyId), page: Number(o?.page) || 1, pageSize: Number(o?.pageSize) || 20, status: asString(o?.status) }),
+    }),
     settings: Object.freeze({
       get: (companyId) => invoke('settings:get', asString(companyId)),
       setApiKey: (companyId, apiKey) => invoke('settings:set-api-key', { companyId: asString(companyId), apiKey: asString(apiKey) }),

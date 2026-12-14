@@ -16,6 +16,7 @@ import { outstandingReminderService } from './services/outstanding/index.js';
 import { voucherAiService } from './services/voucherAi/index.js';
 import { masterAiService } from './services/masterAi/index.js';
 import { customerRequestsService } from './services/customerRequests/index.js';
+import { reportsAiService } from './services/reportsAi/index.js';
 import { renderPdf as renderVoucherPdf } from './services/voucherApproval/pdf.js';
 import { messageRouter } from './services/messageRouter.js';
 import { createTallyClient } from './services/tallyApi.js';
@@ -187,6 +188,7 @@ function shutdown() {
     voucherAiService.stop();
     masterAiService.stop();
     customerRequestsService.stop();
+    reportsAiService.stop();
     whatsappService.shutdown();
     disposeIpc?.();
     destroyTray();
@@ -312,6 +314,21 @@ if (!app.requestSingleInstanceLock()) {
     });
     voucherApprovalService.pruneCompanies();
     tallyService.on('companies-changed', () => voucherApprovalService.pruneCompanies());
+    // Feature 6: Reports with AI - owners / salespeople listed on its screen ask for a preset
+    // report (P&L, Balance Sheet, Stock level, a bill by number). Registered BEFORE Customer
+    // Requests (a listed number is answered here) and AFTER the other features.
+    reportsAiService.init({
+      tallyClient: createTallyClient({ timeoutMs: 60_000 }),
+      getTallyConfig: () => tallyService.getConfig(),
+      whatsapp: whatsappService,
+      router: messageRouter,
+      renderPdf: renderVoucherPdf,
+      dataDir: app.getPath('userData'),
+      queue: actionQueue,
+      ai: companySettingsService, // reads the message (company's OpenAI key / model)
+    });
+    reportsAiService.pruneCompanies();
+    tallyService.on('companies-changed', () => reportsAiService.pruneCompanies());
     // Feature 5: Customer Requests - a customer asks for its ledger statement / bill / sales
     // order; only numbers written in its Tally ledger are answered. Registered AFTER every
     // other feature on the router: their senders and approval replies stay with them.

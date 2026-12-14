@@ -356,6 +356,7 @@ const ACTION_LABEL = {
   IGNORED_REPLY: 'Reply ignored',
   DRY_RUN: 'Not changed in Tally (old dry-run)',
   PDF: 'PDF made',
+  NARRATION: 'Narration in Tally',
 };
 const statusTone = (s) =>
   ({ POSTED: 'ok', APPROVED: 'ok', REJECTED: 'bad', POST_FAILED: 'bad', NO_RULE: 'warn', CANCELLED: 'idle' })[s] ?? 'info';

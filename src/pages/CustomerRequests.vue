@@ -204,17 +204,30 @@ const CONTACT_LIMIT = 200;
 
 // ---------------------------------------------------------------- requests
 
-const PAGE_SIZE = 20;
+const PAGE_SIZES = [10, 20, 50, 100];
+const pageSize = ref(10);
 const requests = ref({ total: 0, rows: [] });
 const page = ref(1);
 const statusFilter = ref('');
 const reqMsg = ref(null);
-const pages = computed(() => Math.max(1, Math.ceil(requests.value.total / PAGE_SIZE)));
+const pages = computed(() => Math.max(1, Math.ceil(requests.value.total / pageSize.value)));
+const shownFrom = computed(() => (requests.value.total ? (page.value - 1) * pageSize.value + 1 : 0));
+const shownTo = computed(() => Math.min(page.value * pageSize.value, requests.value.total));
+// Page buttons: the first, the last and two either side of this page ("…" for the gaps).
+const pageButtons = computed(() => {
+  const out = [];
+  for (let p = 1; p <= pages.value; p += 1) {
+    if (p === 1 || p === pages.value || Math.abs(p - page.value) <= 2) out.push(p);
+    else if (out.at(-1) !== '…') out.push('…');
+  }
+  return out;
+});
 
 async function loadRequests() {
   if (!companyId.value) return;
   try {
-    requests.value = await api().listRequests(companyId.value, { page: page.value, pageSize: PAGE_SIZE, status: statusFilter.value });
+    requests.value = await api().listRequests(companyId.value, { page: page.value, pageSize: pageSize.value, status: statusFilter.value });
+    if (page.value > pages.value) page.value = pages.value;
     reqMsg.value = null;
   } catch (error) {
     reqMsg.value = { tone: 'bad', text: error.message };
@@ -222,6 +235,10 @@ async function loadRequests() {
 }
 
 watch(statusFilter, () => {
+  page.value = 1;
+  loadRequests();
+});
+watch(pageSize, () => {
   page.value = 1;
   loadRequests();
 });
@@ -308,10 +325,10 @@ const asked = (r) => {
     <p v-if="loadMsg" class="alert" :class="`alert--${loadMsg.tone}`">{{ loadMsg.text }}</p>
 
     <template v-if="config">
-      <!-- ============================== SETTINGS ============================== -->
-      <section class="card company" :class="{ off: !config.settings.enabled }">
-        <header class="bar">
-          <div class="bar__title">
+      <!-- ============================== STATUS STRIP ============================== -->
+      <section class="card hero" :class="{ off: !config.settings.enabled }">
+        <div class="hero__main">
+          <div class="hero__title">
             <h2>{{ config.companyName }}</h2>
             <span class="muted small">
               Answers from
@@ -323,113 +340,148 @@ const asked = (r) => {
             <span class="switch__knob" />
             <span class="switch__text">{{ config.settings.enabled ? 'ON' : 'OFF' }}</span>
           </button>
-        </header>
-
+        </div>
+        <div class="stats">
+          <div class="stat">
+            <span class="stat__value">{{ config.counts.ledgers }}</span>
+            <span class="stat__label">Customers (ledgers)</span>
+            <span class="stat__hint">{{ config.counts.numbers }} WhatsApp numbers</span>
+          </div>
+          <div class="stat">
+            <span class="stat__value">{{ config.links.length }}</span>
+            <span class="stat__label">Groups linked</span>
+            <span class="stat__hint">{{ config.settings.groupsEnabled ? 'groups answered' : 'Enable groups is off' }}</span>
+          </div>
+          <div class="stat" :class="{ 'stat--bad': config.settings.lastSyncError || config.counts.conflicts }">
+            <span class="stat__value stat__value--sm">{{ time(config.settings.lastSyncAt) }}</span>
+            <span class="stat__label">Last sync from Tally</span>
+            <span class="stat__hint">
+              {{ config.settings.lastSyncError ? 'last sync failed' : config.counts.conflicts ? `${config.counts.conflicts} number(s) in 2 ledgers` : config.settings.syncHours ? `auto every ${hoursLabel(config.settings.syncHours)}` : 'auto sync off' }}
+            </span>
+          </div>
+          <div class="stat">
+            <span class="stat__value">{{ config.settings.useAi ? 'On' : 'Off' }}</span>
+            <span class="stat__label">AI reading</span>
+            <span class="stat__hint">{{ config.settings.useAi ? 'own words understood' : 'menu only' }}</span>
+          </div>
+        </div>
         <p v-if="settingsMsg" class="alert msg" :class="`alert--${settingsMsg.tone}`">
           {{ settingsMsg.text }}
           <button type="button" class="msg__close" aria-label="Close" @click="settingsMsg = null">×</button>
         </p>
         <p v-if="!config.settings.enabled" class="note">OFF: no customer message is read for this company.</p>
+      </section>
 
-        <div class="setting">
-          <div>
-            <div class="setting__label">Options sent to customers</div>
-            <p class="setting__help">
-              A registered customer who writes anything gets this menu. They reply 1 or 2 – or the option's name, for example "ledger
-              statement" or "bill" – and get the report for the default period, as text and PDF. Adding months (for example "1 3 months"
-              or "ledger 3 months") sends that period instead. Until an option is chosen nothing else is sent; every new message gets the
-              menu again.
-            </p>
-          </div>
-          <div class="setting__control">
-            <div class="option">
-              <label class="check">
-                <input type="checkbox" :checked="config.settings.allowLedger" :disabled="saving" @change="toggle('allowLedger')" />
-                <span><strong>1 – Ledger statement</strong>
-                  <span class="check__help muted small">Opening balance, every entry, debit, credit and closing balance.</span></span>
-              </label>
+      <!-- ============================== MENU + PREVIEW ============================== -->
+      <div class="split">
+        <section class="card company" :class="{ off: !config.settings.enabled }">
+          <header class="bar">
+            <div class="bar__title">
+              <h2>Options on the customer's menu</h2>
+              <span class="muted small">
+                A registered customer who writes anything gets the menu. They reply 1 or 2 (or "ledger statement", "bill"); adding months – "1 3
+                months" – sends that period instead of the default.
+              </span>
+            </div>
+          </header>
+          <div class="options-grid">
+            <article class="option-card" :class="{ dim: !config.settings.allowLedger }">
+              <div class="option-card__head">
+                <span class="option-card__num">1</span>
+                <span aria-hidden="true">📒</span>
+                <strong>Ledger statement</strong>
+                <button type="button" class="switch switch--sm" :class="{ on: config.settings.allowLedger }" role="switch" :aria-checked="config.settings.allowLedger" aria-label="Ledger statement on the menu" :disabled="saving" @click="toggle('allowLedger')">
+                  <span class="switch__knob" />
+                </button>
+              </div>
+              <p class="option-card__text">Opening balance, every entry with debit and credit, and the closing balance – text + PDF.</p>
               <label class="months">
                 Default period
                 <input type="number" :min="config.monthLimits.min" :max="config.monthLimits.max" :value="config.settings.ledgerMonths" :disabled="saving" @change="setMonths('ledgerMonths', $event.target)" />
                 months
               </label>
-            </div>
-            <div class="option">
-              <label class="check">
-                <input type="checkbox" :checked="config.settings.allowInvoice" :disabled="saving" @change="toggle('allowInvoice')" />
-                <span><strong>2 – Sales invoice (bill)</strong>
-                  <span class="check__help muted small">Every bill of the period with date, number and amount, and the total.</span></span>
-              </label>
+            </article>
+            <article class="option-card" :class="{ dim: !config.settings.allowInvoice }">
+              <div class="option-card__head">
+                <span class="option-card__num">2</span>
+                <span aria-hidden="true">🧾</span>
+                <strong>Sales invoice (bill)</strong>
+                <button type="button" class="switch switch--sm" :class="{ on: config.settings.allowInvoice }" role="switch" :aria-checked="config.settings.allowInvoice" aria-label="Sales invoice on the menu" :disabled="saving" @click="toggle('allowInvoice')">
+                  <span class="switch__knob" />
+                </button>
+              </div>
+              <p class="option-card__text">Every bill of the period with date, number and amount, and the total – text + PDF.</p>
               <label class="months">
                 Default period
                 <input type="number" :min="config.monthLimits.min" :max="config.monthLimits.max" :value="config.settings.invoiceMonths" :disabled="saving" @change="setMonths('invoiceMonths', $event.target)" />
                 months
               </label>
+            </article>
+          </div>
+
+          <div class="row-setting">
+            <div>
+              <div class="setting__label">Read messages with AI</div>
+              <p class="setting__help">
+                "mera 6 mahine ka hisaab bhejo", "march se june ke bill" – AI understands it and the report goes directly. Not understood: the
+                menu. Who gets what is still decided by the rules. Uses the OpenAI key from Settings.
+              </p>
             </div>
-            <details class="preview">
-              <summary class="small">What the customer sees</summary>
-              <div class="wa-bubble" v-html="waHtml(config.menuPreview)" />
-            </details>
-          </div>
-        </div>
-        <div class="setting">
-          <div>
-            <div class="setting__label">Read messages with AI</div>
-            <p class="setting__help">
-              When a customer writes in their own words – for example "mera 6 mahine ka hisaab bhejo" or "march se june ke bill" – AI
-              understands it and the report is sent directly, without the menu. Not understood: the menu is sent. Who receives what is still
-              decided by the rules. Uses the company's OpenAI key and model from Settings.
-            </p>
-          </div>
-          <div class="setting__control">
-            <button type="button" class="switch switch--sm" :class="{ on: config.settings.useAi }" role="switch" :aria-checked="config.settings.useAi" :disabled="saving" @click="toggle('useAi')">
+            <button type="button" class="switch switch--sm" :class="{ on: config.settings.useAi }" role="switch" :aria-checked="config.settings.useAi" aria-label="Read messages with AI" :disabled="saving" @click="toggle('useAi')">
               <span class="switch__knob" />
             </button>
-            <span class="muted small">{{ config.settings.useAi ? 'On – only messages from numbers / groups in a ledger are sent to the AI.' : 'Off – customers always get the menu (no AI cost).' }}</span>
           </div>
-        </div>
-        <div class="setting">
-          <div>
-            <div class="setting__label">Auto sync from Tally</div>
-            <p class="setting__help">
-              How often the customers' numbers (and party ledgers) are read again from Tally. After adding or changing a number in Tally,
-              press "Sync now" to use it at once. Linking a group on this screen needs no sync.
-            </p>
+          <div class="row-setting">
+            <div>
+              <div class="setting__label">Enable groups</div>
+              <p class="setting__help">
+                {{ config.settings.groupsEnabled ? 'Groups linked below (or written in a ledger) are answered, in the group.' : 'Only personal numbers are answered.' }}
+              </p>
+            </div>
+            <button type="button" class="switch switch--sm" :class="{ on: config.settings.groupsEnabled }" role="switch" :aria-checked="config.settings.groupsEnabled" aria-label="Enable groups" :disabled="saving" @click="toggle('groupsEnabled')">
+              <span class="switch__knob" />
+            </button>
           </div>
-          <div class="setting__control">
+          <div class="row-setting">
+            <div>
+              <div class="setting__label">Auto sync from Tally</div>
+              <p class="setting__help">
+                How often customers' numbers and party ledgers are read again. Changed a number in Tally? Press "Sync now" below. Tally closed: it
+                waits.
+              </p>
+            </div>
             <select class="sync-pick" :value="config.settings.syncHours" :disabled="saving" aria-label="Auto sync" @change="setSyncHours($event.target.value)">
               <option v-for="h in config.syncOptions" :key="h" :value="h">
                 {{ h ? `Every ${hoursLabel(h)}` : 'Off – only "Sync now"' }}{{ h === config.defaultSyncHours ? ' (default)' : '' }}
               </option>
             </select>
-            <span class="muted small">
-              Last sync {{ time(config.settings.lastSyncAt) }}<template v-if="config.nextSyncAt"> · next about {{ time(Math.max(config.nextSyncAt, Date.now())) }}</template>.
-              It also runs when the feature is turned ON. Tally closed: it waits and runs when Tally is open.
-            </span>
           </div>
-        </div>
-        <div class="setting">
-          <div>
-            <div class="setting__label">Enable groups</div>
-            <p class="setting__help">Answer WhatsApp groups linked to a customer's ledger: link them below (easiest), or write the group ID in the ledger's phone field in Tally.</p>
-          </div>
-          <div class="setting__control">
-            <button type="button" class="switch switch--sm" :class="{ on: config.settings.groupsEnabled }" role="switch" :aria-checked="config.settings.groupsEnabled" :disabled="saving" @click="toggle('groupsEnabled')">
-              <span class="switch__knob" />
-            </button>
-            <span class="muted small">{{ config.settings.groupsEnabled ? 'Groups written in a ledger are answered (in the group).' : 'Only numbers are answered.' }}</span>
-          </div>
-        </div>
 
-        <p class="intro">
-          Who is answered: only a WhatsApp number (or group) written in a party ledger in Tally (Sundry Debtors / Creditors, mobile or phone
-          field; several numbers per ledger are fine), and only with that ledger's own data. A number written in more than one ledger gets
-          nothing. Anyone else is not answered. A linked group works the same way: any message there gets the menu and 1 / 2 work
-          any time (only for the members allowed on this screen). Optional and cancelled vouchers are never sent. At most
-          {{ config.hourlyLimit }} requests per chat in one hour. Nothing is changed in Tally. Numbers and groups that are Voucher with AI
-          or Master with AI senders stay with those features.
-        </p>
-      </section>
+          <details class="rules">
+            <summary>Who is answered – the rules</summary>
+            <ul>
+              <li>Only a WhatsApp number (or group) written in a party ledger in Tally (Sundry Debtors / Creditors, mobile or phone field; several numbers per ledger are fine) – and only with that ledger's own data.</li>
+              <li>A number written in more than one ledger gets nothing. Anyone else is not answered.</li>
+              <li>A linked group: any message gets the menu, 1 / 2 work any time – only for the members allowed below.</li>
+              <li>Optional and cancelled vouchers are never sent. At most {{ config.hourlyLimit }} requests per chat in one hour. Nothing is changed in Tally.</li>
+              <li>Numbers and groups that are Voucher with AI / Master with AI senders, or in Reports with AI, stay with those features.</li>
+            </ul>
+          </details>
+        </section>
+
+        <aside class="card phone">
+          <header class="phone__bar">
+            <span>WhatsApp preview</span>
+            <span class="phone__sub">what the customer sees</span>
+          </header>
+          <div class="phone__chat">
+            <div class="bubble bubble--out">hi</div>
+            <div class="bubble bubble--in" v-html="waHtml(config.menuPreview)" />
+            <div class="bubble bubble--out">1 3 months</div>
+            <div class="bubble bubble--in bubble--file">📄 Ledger statement (PDF) + summary – last 3 months, from Tally</div>
+          </div>
+        </aside>
+      </div>
 
       <!-- ============================== GROUP LINKS ============================== -->
       <section class="card card--pick">
@@ -618,9 +670,9 @@ const asked = (r) => {
               <tr v-for="r in requests.rows" :key="r.id">
                 <td class="mono">{{ r.code }}</td>
                 <td class="nowrap">{{ time(r.createdAt) }}</td>
-                <td>
-                  {{ r.senderName || (r.senderNumber ? phone(r.senderNumber) : '—') }}
-                  <span v-if="r.isGroup" class="muted small">(group)</span>
+                <td class="nowrap" :title="r.senderName ? `WhatsApp name: ${r.senderName}` : ''">
+                  <span class="mono">{{ r.senderNumber ? phone(r.senderNumber) : r.senderName || '—' }}</span>
+                  <span v-if="r.isGroup" class="muted small"> (group)</span>
                 </td>
                 <td>{{ r.ledger || '—' }}</td>
                 <td>{{ KIND[r.kind] ?? r.kind }} <span class="muted small">{{ asked(r) }}</span></td>
@@ -633,10 +685,24 @@ const asked = (r) => {
         </div>
         <p v-else class="empty-row muted">Nothing yet. Requests appear here as soon as a customer asks.</p>
 
-        <div v-if="requests.total > PAGE_SIZE" class="pager">
-          <button type="button" class="btn btn--sm" :disabled="page <= 1" @click="page -= 1">‹ Prev</button>
-          <span class="muted small">Page {{ page }} of {{ pages }} · {{ requests.total }} requests</span>
-          <button type="button" class="btn btn--sm" :disabled="page >= pages" @click="page += 1">Next ›</button>
+        <div v-if="requests.total" class="pager">
+          <span class="muted small">Showing {{ shownFrom }}–{{ shownTo }} of {{ requests.total }}</span>
+          <div class="pager__pages">
+            <button type="button" class="btn btn--sm" :disabled="page <= 1" title="First page" @click="page = 1">«</button>
+            <button type="button" class="btn btn--sm" :disabled="page <= 1" @click="page -= 1">‹ Prev</button>
+            <template v-for="(p, i) in pageButtons" :key="`${p}-${i}`">
+              <span v-if="p === '…'" class="muted small">…</span>
+              <button v-else type="button" class="btn btn--sm" :class="{ 'btn--primary': p === page }" :aria-current="p === page ? 'page' : null" @click="page = p">{{ p }}</button>
+            </template>
+            <button type="button" class="btn btn--sm" :disabled="page >= pages" @click="page += 1">Next ›</button>
+            <button type="button" class="btn btn--sm" :disabled="page >= pages" title="Last page" @click="page = pages">»</button>
+          </div>
+          <label class="muted small pager__size">
+            Rows per page
+            <select v-model.number="pageSize">
+              <option v-for="n in PAGE_SIZES" :key="n" :value="n">{{ n }}</option>
+            </select>
+          </label>
         </div>
       </section>
     </template>
@@ -1032,11 +1098,77 @@ select,
   margin-left: 6px;
 }
 .pager {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  padding: 12px;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px;
+  padding: 12px 20px; border-top: 1px solid var(--line);
+}
+.pager__pages { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.pager__pages .btn { min-width: 32px; }
+.pager__size { display: inline-flex; align-items: center; gap: 6px; }
+.pager__size select { padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+
+/* status strip */
+.hero__main { display: flex; align-items: center; gap: 12px; padding: 16px 20px 12px; }
+.hero__title { flex: 1; display: flex; flex-direction: column; }
+.hero__title h2 { margin: 0; font-size: 16px; }
+.hero .switch { align-self: center; }
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--line); }
+.stat { display: flex; flex-direction: column; padding: 12px 20px; gap: 1px; min-width: 0; }
+.stat + .stat { border-left: 1px solid var(--line); }
+.stat__value { font-size: 22px; font-weight: 700; line-height: 1.1; }
+.stat__value--sm { font-size: 15px; line-height: 1.6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat__label { font-size: 12px; font-weight: 600; }
+.stat__hint { font-size: 11.5px; color: var(--muted); }
+.stat--bad .stat__hint { color: var(--bad); font-weight: 600; }
+.hero.off .stats { opacity: 0.6; }
+.hero .note, .hero .msg { margin-bottom: 14px; }
+
+/* menu + preview */
+.split { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; align-items: start; margin-bottom: 18px; }
+.split > .card { margin-bottom: 0; }
+.options-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 16px 20px; }
+.option-card {
+  border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px;
+  display: flex; flex-direction: column; gap: 8px; background: var(--surface); transition: opacity 0.15s;
+}
+.option-card.dim { opacity: 0.55; }
+.option-card__head { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.option-card__head strong { flex: 1; }
+.option-card__num {
+  width: 22px; height: 22px; border-radius: 50%; background: var(--accent); color: #fff;
+  font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;
+}
+.option-card__text { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--muted); flex: 1; }
+.row-setting { display: flex; align-items: center; gap: 16px; padding: 12px 20px; border-top: 1px solid var(--line); }
+.row-setting > div { flex: 1; min-width: 0; }
+.row-setting .sync-pick { min-width: 200px; }
+.company.off .option-card, .company.off .row-setting { opacity: 0.75; }
+.rules { border-top: 1px solid var(--line); padding: 10px 20px 12px; font-size: 12.5px; color: var(--muted); }
+.rules summary { cursor: pointer; font-weight: 600; color: var(--fg); }
+.rules ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.55; }
+.phone { position: sticky; top: 16px; }
+.phone__bar {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  padding: 10px 14px; background: #075e54; color: #fff; font-size: 13px; font-weight: 600;
+}
+.phone__sub { font-size: 11.5px; font-weight: 400; opacity: 0.85; }
+.phone__chat { background: #efeae2; padding: 14px; display: flex; flex-direction: column; gap: 8px; max-height: 560px; overflow-y: auto; }
+.bubble {
+  max-width: 92%; padding: 7px 10px; border-radius: 8px; font-size: 12.5px; line-height: 1.45;
+  white-space: pre-wrap; color: #111; box-shadow: 0 1px 1px rgba(0, 0, 0, 0.08);
+}
+.bubble--out { align-self: flex-end; background: #d9fdd3; }
+.bubble--in { align-self: flex-start; background: #fff; }
+.bubble--file { font-weight: 600; }
+
+@media (max-width: 1100px) {
+  .split { grid-template-columns: 1fr; }
+  .phone { position: static; }
+}
+@media (max-width: 760px) {
+  .options-grid { grid-template-columns: 1fr; }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat:nth-child(3) { border-left: 0; }
+  .row-setting { flex-wrap: wrap; }
 }
 
 @media (max-width: 860px) {

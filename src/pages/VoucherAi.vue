@@ -118,9 +118,13 @@ const promptIsDefault = computed(() => !!editing.value && editing.value.prompt.t
 function resetPrompt() {
   if (editing.value) editing.value.prompt = defaultPromptOf(editing.value.voucherBase);
 }
+// "All voucher types" (value "*"): the AI finds out (or asks) which voucher each message is for.
+const ALL_TYPES = '*';
+const typeLabel = (name) => (name === ALL_TYPES ? 'All voucher types' : name);
 function setBase(base) {
   const e = editing.value;
   if (!e || e.voucherBase === base) return;
+  if (base === ALL_TYPES) e.voucherType = ALL_TYPES;
   const wasDefault = !e.prompt.trim() || e.prompt.trim() === defaultPromptOf(e.voucherBase).trim();
   e.voucherBase = base;
   if (wasDefault) e.prompt = defaultPromptOf(base);
@@ -128,6 +132,7 @@ function setBase(base) {
 watch(
   () => editing.value?.voucherType,
   (name) => {
+    if (name === ALL_TYPES) return setBase(ALL_TYPES);
     const t = voucherTypes.value.find((x) => x.name === name);
     if (t?.base) setBase(t.base);
   },
@@ -378,6 +383,7 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { day: 'numeri
               <span class="field__label">Voucher type</span>
               <select v-if="supportedTypes.length" v-model="editing.voucherType">
                 <option value="" disabled>Choose a voucher type</option>
+                <option :value="ALL_TYPES">All voucher types</option>
                 <option v-for="t in supportedTypes" :key="t.name" :value="t.name">{{ t.name }}{{ t.name !== t.base ? ` (${t.base})` : '' }}</option>
               </select>
               <template v-else>
@@ -385,11 +391,13 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { day: 'numeri
                   <input v-model="editing.voucherType" placeholder="Voucher type name" />
                   <select :value="editing.voucherBase" @change="setBase($event.target.value)">
                     <option value="" disabled>Kind</option>
+                    <option :value="ALL_TYPES">All voucher types</option>
                     <option v-for="b in config.bases" :key="b.name" :value="b.name">{{ b.name }}</option>
                   </select>
                 </div>
                 <span class="help">{{ typesMsg ? `Tally list not available: ${typesMsg}` : 'Loading types from Tally…' }}</span>
               </template>
+              <span v-if="editing.voucherBase === ALL_TYPES" class="help">Any voucher type: if the message does not say which voucher to make, the AI asks the sender, then makes it like for that one type.</span>
             </label>
             <label class="field">
               <span class="field__label">Create as</span>
@@ -398,7 +406,7 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { day: 'numeri
                   <label :class="{ active: editing.createAs === 'optional' }"><input v-model="editing.createAs" type="radio" value="optional" />Optional</label>
                   <label :class="{ active: editing.createAs === 'regular' }"><input v-model="editing.createAs" type="radio" value="regular" />Regular</label>
                 </div>
-                <span class="help">Optional: not in the books until approved (Voucher Approval picks it up if a rule matches).</span>
+                <span class="help">Optional: not in the books until approved (Voucher Approval picks it up if a rule matches).{{ editing.voucherBase === ALL_TYPES ? ' Orders and notes are always Regular.' : '' }}</span>
               </template>
               <template v-else>
                 <span class="always">Always Regular</span>
@@ -472,7 +480,7 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { day: 'numeri
                   </button>
                 </td>
                 <td>
-                  {{ s.voucherType }}<span v-if="s.voucherType !== s.voucherBase" class="muted small"> ({{ s.voucherBase }})</span>
+                  {{ typeLabel(s.voucherType) }}<span v-if="s.voucherType !== s.voucherBase" class="muted small"> ({{ s.voucherBase }})</span>
                 </td>
                 <td>{{ s.createAs === 'regular' || !canBeOptional(s.voucherBase) ? 'Regular' : 'Optional' }}</td>
                 <td><span class="pill" :class="s.prompt ? 'pill--info' : ''">{{ s.prompt ? 'Edited' : 'Default' }}</span></td>
@@ -524,7 +532,7 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { day: 'numeri
                   <td class="mono">{{ e.code }}</td>
                   <td class="nowrap">{{ time(e.createdAt) }}</td>
                   <td>{{ e.senderName }}</td>
-                  <td>{{ e.voucherType }}</td>
+                  <td>{{ e.voucherType === ALL_TYPES ? 'Asking type' : e.voucherType }}</td>
                   <td>{{ e.data?.party || '—' }}</td>
                   <td class="right">{{ e.total != null ? money(e.total) : '—' }}</td>
                   <td><span class="pill" :class="`pill--${STATUS[e.status]?.tone}`">{{ STATUS[e.status]?.label ?? e.status }}</span></td>

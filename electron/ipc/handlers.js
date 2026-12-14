@@ -18,6 +18,7 @@ import { OrError, outstandingReminderService } from '../services/outstanding/ind
 import { VaiError, voucherAiService } from '../services/voucherAi/index.js';
 import { MaiError, masterAiService } from '../services/masterAi/index.js';
 import { CrError, customerRequestsService } from '../services/customerRequests/index.js';
+import { RaiError, reportsAiService } from '../services/reportsAi/index.js';
 import { PUBLISHER } from '../services/publisher.js';
 import { QueueError, actionQueue } from '../services/queue/index.js';
 
@@ -43,6 +44,7 @@ function handle(channel, isTrustedSender, fn) {
         error instanceof VaiError ||
         error instanceof MaiError ||
         error instanceof CrError ||
+        error instanceof RaiError ||
         error instanceof QueueError) {
         return { ok: false, error: error.message };
       }
@@ -250,6 +252,30 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender }) {
   handle('cr:list-requests', isTrustedSender, (payload) => {
     const { companyId, page, pageSize, status } = requireObject(payload);
     return customerRequestsService.listRequests(crCompany(companyId), { page, pageSize, status });
+  });
+
+  // ---- Feature 6: Reports with AI (settings, authorised people, requests per company).
+  const raiCompany = (id) => {
+    if (typeof id !== 'string' || !id) throw new ValidationError('Choose a company.');
+    return id;
+  };
+  handle('rai:get-config', isTrustedSender, (companyId) => reportsAiService.getConfig(raiCompany(companyId)));
+  handle('rai:save-settings', isTrustedSender, (payload) => {
+    const { companyId, settings } = requireObject(payload);
+    return reportsAiService.saveSettings(raiCompany(companyId), requireObject(settings));
+  });
+  handle('rai:save-user', isTrustedSender, (payload) => {
+    const { companyId, user } = requireObject(payload);
+    return reportsAiService.saveUser(raiCompany(companyId), requireObject(user));
+  });
+  handle('rai:delete-user', isTrustedSender, (payload) => {
+    const { companyId, userId } = requireObject(payload);
+    if (!Number.isInteger(userId) || userId <= 0) throw new ValidationError('Invalid person.');
+    return reportsAiService.deleteUser(raiCompany(companyId), userId);
+  });
+  handle('rai:list-requests', isTrustedSender, (payload) => {
+    const { companyId, page, pageSize, status } = requireObject(payload);
+    return reportsAiService.listRequests(raiCompany(companyId), { page, pageSize, status });
   });
 
   // ---- Feature 1: Voucher Approval (settings and rules per company).
