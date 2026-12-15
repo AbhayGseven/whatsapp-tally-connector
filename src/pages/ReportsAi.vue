@@ -53,7 +53,7 @@ function toggleCompany() {
 }
 const toggleAi = () => save({ useAi: !config.value.settings.useAi });
 // A default period in months: saved when valid; else the old value is put back.
-const PERIOD_NAMES = { plMonths: 'Profit & Loss', stockMonths: 'Stock level', billMonths: 'Sales bills' };
+const PERIOD_NAMES = { plMonths: 'Profit & Loss', stockMonths: 'Stock level', billMonths: 'Sales bills', ledgerMonths: 'Customer ledger' };
 function setMonths(key, input) {
   const n = Number(input.value);
   if (n === config.value.settings[key]) return;
@@ -70,7 +70,7 @@ const waHtml = (text) =>
     .replace(/\*([^*\n]+)\*/g, '<strong>$1</strong>')
     .replace(/(^|[\s(])_([^_\n]+)_/g, '$1<em>$2</em>');
 
-// The 4 reports as cards: what each one sends and its default period.
+// The 5 reports as cards: what each one sends and its default period.
 // P&L and Sales bills cover a period (editable); Balance Sheet and Stock are as on today, as in Tally.
 const REPORT_INFO = [
   {
@@ -92,6 +92,11 @@ const REPORT_INFO = [
     text: "One permission gives both views: the bill-wise list of a period, or one bill as Tally's own invoice print.",
     months: 'billMonths',
   },
+  {
+    key: 'ledger', n: 5, icon: '📒', title: 'Customer ledger',
+    text: "A customer's or supplier's ledger statement by name (\"5 sharma\") – opening, debit, credit and closing, every entry in the PDF.",
+    months: 'ledgerMonths',
+  },
 ];
 const previewRole = ref('owner');
 const people = computed(() => {
@@ -101,8 +106,8 @@ const people = computed(() => {
 
 // ---------------------------------------------------------------- people
 
-const REPORT_KEYS = ['pl', 'bs', 'stock', 'bill'];
-const NUMBER = { pl: 1, bs: 2, stock: 3, bill: 4 };
+const REPORT_KEYS = ['pl', 'bs', 'stock', 'bill', 'ledger'];
+const NUMBER = { pl: 1, bs: 2, stock: 3, bill: 4, ledger: 5 };
 const ROLES = { owner: 'Owner', sales: 'Salesperson' };
 const blank = (role = 'sales') => ({
   id: null,
@@ -357,6 +362,10 @@ const asked = (r) => {
     if (d.from) return `list ${ymdText(d.from)} to ${ymdText(d.to)}${ai}`;
     return `list, ${d.fy ? 'this financial year' : d.months === 0 ? 'this month' : `last ${d.months} months`}${d.default ? ' (default)' : ''}${ai}`;
   }
+  if (r.kind === 'ledger') {
+    const when = d.from ? `${ymdText(d.from)} to ${ymdText(d.to)}` : d.fy ? 'this financial year' : d.months === 0 ? 'this month' : `last ${d.months} months${d.default ? ' (default)' : ''}`;
+    return `${d.party ? `"${d.party}"` : 'no name given'}, ${when}${ai}`;
+  }
   return ai;
 };
 </script>
@@ -437,7 +446,7 @@ const asked = (r) => {
           <header class="bar">
             <div class="bar__title">
               <h2>Reports on the menu</h2>
-              <span class="muted small">Reply with the number, or the name: "p&amp;l", "balance sheet", "stock cement", "bills 3 months", "bill 245". Each person gets only the reports ticked for them below.</span>
+              <span class="muted small">Reply with the number, or the name: "p&amp;l", "balance sheet", "stock cement", "bills 3 months", "bill 245", "ledger sharma". Each person gets only the reports ticked for them below.</span>
             </div>
           </header>
           <div class="reports-grid">

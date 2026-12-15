@@ -12,7 +12,7 @@ import { MessageRouter } from '../../electron/services/messageRouter.js';
 import { ActionQueue } from '../../electron/services/queue/index.js';
 import { ReportsAiService, HOURLY_LIMIT } from '../../electron/services/reportsAi/index.js';
 import * as store from '../../electron/services/reportsAi/store.js';
-import { matchItems, menuChoice, periodRange } from '../../electron/services/reportsAi/parse.js';
+import { findParty, matchItems, menuChoice, periodRange } from '../../electron/services/reportsAi/parse.js';
 import { parseGodowns, parseReportLines, pickBill, summariseBs, summarisePl } from '../../electron/services/reportsAi/tallyReports.js';
 import { readAiAnswer } from '../../electron/services/reportsAi/ai.js';
 
@@ -57,10 +57,29 @@ const TYPES = `<ENVELOPE><DATA><COLLECTION>
   <VOUCHERTYPE NAME="Sales"><PARENT>Sales</PARENT></VOUCHERTYPE><VOUCHERTYPE NAME="GST Sales"><PARENT>Sales</PARENT></VOUCHERTYPE>
   <VOUCHERTYPE NAME="Purchase"><PARENT>Purchase</PARENT></VOUCHERTYPE>
 </COLLECTION></DATA></ENVELOPE>`;
+// Party ledgers for option 5 (Customer ledger).
+const PARTIES = `<ENVELOPE><DATA><COLLECTION>
+  <LEDGER NAME="Sharma Traders"><PARENT>Sundry Debtors</PARENT></LEDGER>
+  <LEDGER NAME="Verma &amp; Sons"><PARENT>Sundry Debtors</PARENT></LEDGER>
+  <LEDGER NAME="Verma Steel"><PARENT>Sundry Creditors</PARENT></LEDGER>
+</COLLECTION></DATA></ENVELOPE>`;
+const pv = (id, type, no, date, net) =>
+  `<VOUCHER VCHTYPE="${type}"><DATE>${date}</DATE><MASTERID>${id}</MASTERID><VOUCHERTYPENAME>${type}</VOUCHERTYPENAME><VOUCHERNUMBER>${no}</VOUCHERNUMBER><PARTYLEDGERNAME>Sharma Traders</PARTYLEDGERNAME><AMOUNT>${net}</AMOUNT>
+   <ALLLEDGERENTRIES.LIST><LEDGERNAME>Sharma Traders</LEDGERNAME><AMOUNT>${net}</AMOUNT></ALLLEDGERENTRIES.LIST>
+   <ALLLEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>${-net}</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER>`;
+const SHARMA_VOUCHERS = `<ENVELOPE><DATA><COLLECTION>
+  ${pv(101, 'Sales', '40', '20241210', -500)}
+  ${pv(102, 'Sales', '45', '20260505', -1000)}
+  ${pv(103, 'Receipt', '7', '20260601', 800)}
+  ${pv(104, 'Sales', '46', '20261205', -1800)}
+</COLLECTION></DATA></ENVELOPE>`;
+// Tally's report with sub-lines (for the Tally-style PDF) fails when a test says so.
+const look = { fail: false };
 const tallyClient = {
   postXml: async (_config, body) => {
     if (!tally.up) throw new Error('connect ECONNREFUSED 127.0.0.1:9000');
     tally.requests.push(body);
+    if (body.includes('<EXPLODEFLAG>Yes</EXPLODEFLAG>') && look.fail) return '<RESPONSE><LINEERROR>Could not find Report</LINEERROR></RESPONSE>';
     if (body.includes('<ID>Profit and Loss</ID>')) return PL;
     if (body.includes('<ID>Balance Sheet</ID>')) return BS;
     if (body.includes('WATCRaStock')) {
@@ -74,6 +93,10 @@ const tallyClient = {
     if (body.includes('WATCRaBills')) return BILLS; // the period's vouchers
     if (body.includes('WATCRaBill')) return BILLS; // number contains
     if (body.includes('WATCVoucherTypes')) return TYPES;
+    // Customer ledger (option 5): the party ledgers, one party's vouchers and its balances
+    if (body.includes('WATCCrParties')) return PARTIES;
+    if (body.includes('WATCCrVouchers')) return body.includes('Sharma Traders') ? SHARMA_VOUCHERS : '<ENVELOPE><DATA><COLLECTION></COLLECTION></DATA></ENVELOPE>';
+    if (body.includes('WATCCrLedger')) return '<ENVELOPE><DATA><COLLECTION><LEDGER NAME="Sharma Traders"><OPENINGBALANCE>-100.00</OPENINGBALANCE><CLOSINGBALANCE>-2600.00</CLOSINGBALANCE></LEDGER></COLLECTION></DATA></ENVELOPE>';
     throw new Error(`unexpected request: ${body.slice(0, 200)}`);
   },
 };
@@ -192,6 +215,26 @@ test('anything else gets the menu: the owner sees all 4 reports, a salesperson o
 });
 
 // ---------------------------------------------------------------- 1 Profit & Loss
+
+test('the PDF is laid out like Tally\'s own report (from Tally\'s report); Tally cannot give it -> the simple PDF', async () => {
+  try {
+    await send('1');
+    await drain();
+    assert.ok(last(OWNER).document);
+    assert.match(pdfs.at(-1), /<div class="title">Profit &amp; Loss A\/c<\/div>[\s\S]*Sales Accounts[\s\S]*Nett Profit<\/td><td><\/td><td class="n">15,000\.00/);
+    assert.ok(tally.requests.some((b) => b.includes('<ID>Profit and Loss</ID>') && b.includes('<EXPLODEFLAG>Yes</EXPLODEFLAG>')));
+    assert.ok(!tally.requests.some((b) => /<ID>Voucher<\/ID>/.test(b)), 'never the Voucher report');
+    // Tally answers with an error -> the app's simple PDF, the person still gets the report
+    look.fail = true;
+    await send('1');
+    await drain();
+    assert.ok(last(OWNER).document);
+    assert.doesNotMatch(pdfs.at(-1), /Nett Profit/);
+    assert.match(pdfs.at(-1), /Profit &amp; Loss A\/c|Profit & Loss/);
+  } finally {
+    look.fail = false;
+  }
+});
 
 test('1 -> Profit & Loss of the default 12 months, Tally\'s own report, text + PDF; "1 3" -> 3 months', async () => {
   await send('1');
@@ -318,7 +361,7 @@ test('4 / "bills 3 months" -> the bill-wise list of the period (sales only, newe
     r.text,
     '🧾 *Sales bills* – Test Co\n11-Dec-2025 to 10-Dec-2026: 2 bill(s)\n\n• 1245 – 9-Dec-2026 – XYZ – ₹100.00\n• INV/245 – 8-Dec-2026 – ABC Traders – ₹2,800.00\n\n*Total: ₹2,900.00*\nFor one bill\'s print send *4* and its number, for example *4 245*.',
   );
-  assert.match(pdfs.at(-1), /Sales bills \(bill-wise\)[\s\S]*INV\/245[\s\S]*Total \(2 bills\)/);
+  assert.match(pdfs.at(-1), /Sales Register[\s\S]*INV\/245[\s\S]*Total \(2\)/);
   assert.doesNotMatch(pdfs.at(-1), /Supplier/, 'a purchase is not a sales bill');
   assert.deepEqual(lastRequest().detail, { kind: 'bill', by: 'menu', months: 12, default: true });
   assert.match(tally.requests.find((b) => b.includes('WATCRaBills')), /<SVFROMDATE TYPE="Date">20251211<\/SVFROMDATE><SVTODATE TYPE="Date">20261210<\/SVTODATE>/);
@@ -499,4 +542,111 @@ test('parts: periods, item matching, bill picking, report lines, AI answers', ()
   assert.deepEqual(readAiAnswer(JSON.stringify({ report: 'bs', asOn: '2026-03-31' }), now).request, { kind: 'bs', asOn: '20260331' });
   assert.deepEqual(readAiAnswer(JSON.stringify({ report: null, other: 'GST report' }), now), { request: null, other: 'GST report', reason: '' });
   assert.throws(() => readAiAnswer('nope', now));
+});
+
+// ---------------------------------------------------------------- 5 Customer ledger
+
+// The period text for the test clock (the clock moves on from test to test).
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const dmy = (v) => `${Number(v.slice(6, 8))}-${MON[Number(v.slice(4, 6)) - 1]}-${v.slice(0, 4)}`;
+const periodText = (months) => {
+  const r = periodRange({ months }, clock);
+  return `${dmy(r.from)} to ${dmy(r.to)}`;
+};
+
+test('5 Customer ledger: on the menu only when ticked; "5 sharma" -> the statement of the default 12 months, text + PDF', async () => {
+  await send('hello');
+  await drain();
+  assert.doesNotMatch(last(OWNER).text, /Customer ledger/, 'not ticked: not on the menu');
+
+  svc.saveUser('c1', { name: 'Naman', number: '9000000001', role: 'owner', reports: ['pl', 'bs', 'stock', 'bill', 'ledger'], showValue: true, id: store.userByNumber('c1', OWNER).id });
+  await send('hello');
+  await drain();
+  const menu = last(OWNER).text;
+  assert.match(menu, /\*5\* – Customer ledger\n {6}_send 5 and the customer's name, last 12 months_/);
+  assert.match(menu, /📒 \*Customer ledger:\* \*5 sharma\*/);
+  assert.match(menu, /_Reply \*1\*, \*2\*, \*3\*, \*4\* or \*5\*\._$/);
+
+  await send('5 sharma');
+  await drain();
+  const r = last(OWNER);
+  assert.ok(r.document, 'PDF sent');
+  assert.equal(r.fileName, `Ledger Sharma Traders ${periodRange({}, clock).to}.pdf`);
+  // opening on 11-Dec-2025 = Tally opening -100 + bill of 2024 (-500) = 600 Dr; then 1000 Dr, 800 Cr, 1800 Dr
+  assert.equal(
+    r.text,
+    `📒 *Ledger – Sharma Traders*\n${periodText(12)}\n\nOpening balance: ₹600.00 Dr\nDebit: ₹2,800.00 · Credit: ₹800.00 (3 entries)\n*Closing balance: ₹2,600.00 Dr*\n\nThe full statement is in the PDF.`,
+  );
+  assert.deepEqual(lastRequest().detail, { kind: 'ledger', by: 'menu', party: 'sharma', months: 12, default: true });
+  assert.match(pdfs.at(-1), /Sharma Traders/);
+
+  svc.saveSettings('c1', { ledgerMonths: 3 });
+  await send('ledger sharma traders');
+  await drain();
+  assert.ok(last(OWNER).text.startsWith(`📒 *Ledger – Sharma Traders*\n${periodText(3)}\n`));
+  await send('5 sharma 1 month');
+  await drain();
+  assert.ok(last(OWNER).text.includes(`${periodText(1)}\n\nOpening balance: ₹800.00 Dr\nDebit: ₹1,800.00 · Credit: ₹0.00 (1 entries)`));
+});
+
+test('5 Customer ledger: no name -> asked for it; several parties match -> asked which; unknown -> said; not ticked -> denied', async () => {
+  svc.saveUser('c1', { name: 'Naman', number: '9000000001', role: 'owner', reports: ['ledger'], showValue: true, id: store.userByNumber('c1', OWNER).id });
+  await send('5');
+  await drain();
+  assert.match(last(OWNER).text, /^📒 \*Customer ledger\*\nPlease send \*5\* and the customer's name, for example \*5 Sharma\*\./);
+  await send('5 verma');
+  await drain();
+  assert.equal(last(OWNER).text, '📒 2 parties match *verma*:\n• Verma & Sons\n• Verma Steel\n\nPlease send *5* with the full name, for example *5 Verma & Sons*.');
+  assert.equal(last(OWNER).document, false);
+  await send('5 kapoor');
+  await drain();
+  assert.match(last(OWNER).text, /^📒 No customer or party matches \*kapoor\* in Tally\./);
+
+  await send('5 sharma', { from: SALES, name: 'Ramesh' });
+  await drain();
+  assert.match(last(SALES).text, /^Sorry, \*Customer ledger\* is not available for you\./);
+});
+
+test('5 Customer ledger: own words read by the AI ("sharma ka khata 2 mahine ka")', async () => {
+  svc.saveUser('c1', { name: 'Naman', number: '9000000001', role: 'owner', reports: ['ledger'], showValue: true, id: store.userByNumber('c1', OWNER).id });
+  ai.keySaved = true;
+  ai.answers.push({ report: 'ledger', party: 'sharma', period: 'months', months: 2 });
+  await send('sharma ka khata 2 mahine ka bhejo');
+  await drain();
+  assert.equal(ai.calls.length, 1);
+  assert.ok(last(OWNER).text.startsWith(`📒 *Ledger – Sharma Traders*\n${periodText(2)}\n`));
+  assert.deepEqual(lastRequest().detail, { kind: 'ledger', months: 2, party: 'sharma', by: 'ai' });
+});
+
+test('menu and AI reading of option 5; its default period is checked', () => {
+  assert.deepEqual(menuChoice('5'), { option: 5 });
+  assert.deepEqual(menuChoice('5 sharma traders'), { option: 5, party: 'sharma traders' });
+  assert.deepEqual(menuChoice('5 sharma 3 months'), { option: 5, party: 'sharma', months: 3 });
+  assert.deepEqual(menuChoice('ledger gupta'), { option: 5, party: 'gupta', byName: true });
+  assert.deepEqual(menuChoice('customer ledger of gupta 1 saal'), { option: 5, party: 'of gupta', months: 12, byName: true });
+  assert.deepEqual(menuChoice('5 with ABC Traders'), { option: 5, party: 'with abc traders' });
+  assert.deepEqual(menuChoice('khata sharma'), { option: 5, party: 'sharma', byName: true });
+  const now = Date.UTC(2026, 11, 10);
+  assert.deepEqual(readAiAnswer(JSON.stringify({ report: 'ledger', party: 'Gupta', period: 'default' }), now).request, { kind: 'ledger', party: 'Gupta' });
+  assert.deepEqual(readAiAnswer(JSON.stringify({ report: 'ledger', party: null, period: 'this_month' }), now).request, { kind: 'ledger', months: 0 });
+  assert.equal(svc.getConfig('c1').settings.ledgerMonths, 12);
+  assert.throws(() => svc.saveSettings('c1', { ledgerMonths: 0 }), /Customer ledger – default period/);
+});
+
+test('5 Customer ledger: the party name is found inside the message ("5 with ABC Traders", "5 for test")', async () => {
+  const parties = ['ABC Traders', 'For Test', 'Sharma Traders', 'Sharma Electricals', 'Kapoor & Sons'];
+  assert.deepEqual(findParty(parties, 'with abc traders'), ['ABC Traders']);
+  assert.deepEqual(findParty(parties, 'of with customer name for test'), ['For Test'], 'a name that starts with a common word');
+  assert.deepEqual(findParty(parties, 'for test'), ['For Test']);
+  assert.deepEqual(findParty(parties, 'sharma ka ledger bhejo'), ['Sharma Traders', 'Sharma Electricals'], 'several: the person is asked');
+  assert.deepEqual(findParty(parties, 'sharma traders ka'), ['Sharma Traders']);
+  assert.deepEqual(findParty(parties, 'kapoor'), ['Kapoor & Sons']);
+  assert.deepEqual(findParty(parties, 'with the customer'), [], 'only words around a name: nothing');
+  assert.deepEqual(findParty(parties, 'gupta'), []);
+
+  svc.saveUser('c1', { name: 'Naman', number: '9000000001', role: 'owner', reports: ['ledger'], showValue: true, id: store.userByNumber('c1', OWNER).id });
+  await send('5 with Sharma Traders');
+  await drain();
+  assert.match(last(OWNER).text, /^📒 \*Ledger – Sharma Traders\*\n/);
+  assert.ok(last(OWNER).document);
 });

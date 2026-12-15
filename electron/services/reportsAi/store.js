@@ -11,17 +11,17 @@ const json = (text, fallback) => {
   }
 };
 
-// The preset reports: 1 Profit & Loss, 2 Balance Sheet, 3 Stock level, 4 Bill by number.
-export const REPORTS = Object.freeze(['pl', 'bs', 'stock', 'bill']);
+// The preset reports: 1 Profit & Loss, 2 Balance Sheet, 3 Stock level, 4 Sales bills, 5 Customer ledger.
+export const REPORTS = Object.freeze(['pl', 'bs', 'stock', 'bill', 'ledger']);
 // What each role gets by default (changed per person on the screen).
 export const ROLE_DEFAULTS = Object.freeze({
-  owner: Object.freeze({ reports: ['pl', 'bs', 'stock', 'bill'], showValue: true }),
+  owner: Object.freeze({ reports: ['pl', 'bs', 'stock', 'bill', 'ledger'], showValue: true }),
   sales: Object.freeze({ reports: ['stock', 'bill'], showValue: false }),
 });
 
 // ---------------------------------------------------------------- company settings
 
-export const DEFAULT_SETTINGS = Object.freeze({ enabled: false, useAi: true, plMonths: 12, stockMonths: 12, billMonths: 12 });
+export const DEFAULT_SETTINGS = Object.freeze({ enabled: false, useAi: true, plMonths: 12, stockMonths: 12, billMonths: 12, ledgerMonths: 12 });
 
 export function getSettings(companyId) {
   const r = db().prepare('SELECT * FROM rai_settings WHERE company_id = ?').get(companyId);
@@ -32,6 +32,7 @@ export function getSettings(companyId) {
     plMonths: Number.isInteger(r.pl_months) ? r.pl_months : DEFAULT_SETTINGS.plMonths,
     stockMonths: Number.isInteger(r.stock_months) ? r.stock_months : DEFAULT_SETTINGS.stockMonths,
     billMonths: Number.isInteger(r.bill_months) ? r.bill_months : DEFAULT_SETTINGS.billMonths,
+    ledgerMonths: Number.isInteger(r.ledger_months) ? r.ledger_months : DEFAULT_SETTINGS.ledgerMonths,
   };
 }
 
@@ -39,10 +40,10 @@ export function saveSettings(companyId, patch, now = Date.now()) {
   const next = { ...getSettings(companyId), ...patch };
   db()
     .prepare(
-      `INSERT INTO rai_settings (company_id, enabled, use_ai, pl_months, stock_months, bill_months, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(company_id) DO UPDATE SET enabled = excluded.enabled, use_ai = excluded.use_ai, pl_months = excluded.pl_months, stock_months = excluded.stock_months, bill_months = excluded.bill_months, updated_at = excluded.updated_at`,
+      `INSERT INTO rai_settings (company_id, enabled, use_ai, pl_months, stock_months, bill_months, ledger_months, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(company_id) DO UPDATE SET enabled = excluded.enabled, use_ai = excluded.use_ai, pl_months = excluded.pl_months, stock_months = excluded.stock_months, bill_months = excluded.bill_months, ledger_months = excluded.ledger_months, updated_at = excluded.updated_at`,
     )
-    .run(companyId, next.enabled ? 1 : 0, next.useAi ? 1 : 0, next.plMonths, next.stockMonths, next.billMonths, now);
+    .run(companyId, next.enabled ? 1 : 0, next.useAi ? 1 : 0, next.plMonths, next.stockMonths, next.billMonths, next.ledgerMonths, now);
   return getSettings(companyId);
 }
 

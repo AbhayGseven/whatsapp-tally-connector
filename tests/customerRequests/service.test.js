@@ -189,6 +189,7 @@ test('option 1: the ledger statement for the default 12 months - text summary an
   );
   const html = statements.at(-1);
   assert.match(html, /GST Sales/);
+  assert.match(html, /Ledger: Sharma Traders[\s\S]*Ledger Account[\s\S]*Opening Balance[\s\S]*Current Total :[\s\S]*Closing Balance :/, 'laid out like Tally\'s Ledger Vouchers');
   assert.doesNotMatch(html, /SO-12|>47<|>48</, 'orders / optional / cancelled left out');
   assert.doesNotMatch(html, /could not be listed/, "matches Tally's own closing balance");
   const r = lastRequest();
@@ -207,7 +208,8 @@ test('option 2: the sales invoices of the default 12 months - list on WhatsApp a
     '🧾 Sales invoices – Sharma Traders\n10-Dec-2025 to 10-Dec-2026: 3 bills\n• 46 – 2-Jul-2026 – ₹2,000.00\n• 45 – 5-May-2026 – ₹1,000.00\n• 40 – 10-Mar-2026 – ₹500.00\nTotal: ₹3,500.00',
   );
   const html = statements.at(-1);
-  assert.match(html, /Sales invoices: Sharma Traders/);
+  assert.match(html, /Sales Invoices<\/div><div class="sub">Sharma Traders/);
+  assert.match(html, /Vch Type<\/th><th class="l">Vch No\.<\/th><th class="n">Debit Amount/, 'laid out like Tally\'s Voucher Register');
   assert.match(html, /40[\s\S]*45[\s\S]*46/, 'oldest first in the PDF');
   assert.doesNotMatch(html, />47<|>48<|SO-12/);
 });
@@ -303,7 +305,7 @@ test('ledger statement: a difference to Tally\'s closing balance is written in t
   try {
     await send('1');
     await drain();
-    assert.match(statements.at(-1), /could not be listed here\. Balance as per Tally: ₹3,300\.00 Dr/);
+    assert.match(statements.at(-1), /could not be listed here\. Balance as per Tally: 3,300\.00 Dr/);
   } finally {
     tallyClient.postXml = original;
   }

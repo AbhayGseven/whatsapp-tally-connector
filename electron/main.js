@@ -36,6 +36,7 @@ import { voucherAiService } from './services/voucherAi/index.js';
 import { masterAiService } from './services/masterAi/index.js';
 import { customerRequestsService } from './services/customerRequests/index.js';
 import { reportsAiService } from './services/reportsAi/index.js';
+import { assistantService } from './services/assistant/index.js';
 import { renderPdf as renderVoucherPdf } from './services/voucherApproval/pdf.js';
 import { messageRouter } from './services/messageRouter.js';
 import { createTallyClient, normalizeTallyConfig } from './services/tallyApi.js';
@@ -248,6 +249,7 @@ function stopServices() {
   masterAiService.stop();
   customerRequestsService.stop();
   reportsAiService.stop();
+  assistantService.stop();
   whatsappService.shutdown();
 }
 
@@ -338,17 +340,29 @@ function startServices() {
   });
   apiService.start().catch((error) => appState.reportError('api', `WhatsApp API did not start: ${error?.message ?? error}`));
   // 2.4 Settings: each company's OpenAI API key, encrypted by Windows (DPAPI) for this user.
-  companySettingsService.init({
-    encrypt: async (text) => {
-      if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error('Secure storage is not available.');
-      return (await safeStorage.encryptStringAsync(text)).toString('base64');
-    },
-    decrypt: async (cipher) => (await safeStorage.decryptStringAsync(Buffer.from(cipher, 'base64'))).result,
-  });
+  companySettingsService.init({ encrypt: encryptText, decrypt: decryptText });
   companySettingsService.pruneCompanies();
   tallyService.on('companies-changed', () => companySettingsService.pruneCompanies());
   // Shared router for incoming WhatsApp messages (features register handlers).
   messageRouter.attach(whatsappService);
+  // Feature 11: AI Assistant - the people listed on its screen chat with an AI (Claude or
+  // ChatGPT, its own key) that reads Tally, sends messages and makes vouchers after OK.
+  // Registered FIRST on the router: it takes only messages of its own listed people while it
+  // is ON (approval replies are passed on); every other message goes on unchanged.
+  assistantService.init({
+    tallyClient: createTallyClient({ timeoutMs: 60_000 }),
+    getTallyConfig: () => tallyService.getConfig(),
+    whatsapp: whatsappService,
+    router: messageRouter,
+    queue: actionQueue,
+    renderPdf: renderVoucherPdf,
+    dataDir: app.getPath('userData'),
+    encrypt: encryptText,
+    decrypt: decryptText,
+    processImage: smallerPhoto, // a photo (a bill) is made smaller before the AI reads it
+  });
+  assistantService.pruneCompanies();
+  tallyService.on('companies-changed', () => assistantService.pruneCompanies());
   // Feature 3: Voucher with AI - vouchers from WhatsApp messages of configured senders.
   // Registered on the router BEFORE Voucher Approval: it takes only messages of its own
   // senders and leaves approval replies to Voucher Approval.

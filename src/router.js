@@ -1,19 +1,22 @@
 import { createRouter, createWebHashHistory } from 'vue-router';
 import TallySetup from './pages/TallySetup.vue';
-import Companies from './pages/Companies.vue';
-import WhatsAppConnection from './pages/WhatsAppConnection.vue';
-import ConnectionStatus from './pages/ConnectionStatus.vue';
-import Settings from './pages/Settings.vue';
-import VoucherApproval from './pages/VoucherApproval.vue';
-import OutstandingReminders from './pages/OutstandingReminders.vue';
-import ActionQueue from './pages/ActionQueue.vue';
-import VoucherAi from './pages/VoucherAi.vue';
-import MasterAi from './pages/MasterAi.vue';
-import CustomerRequests from './pages/CustomerRequests.vue';
-import ReportsAi from './pages/ReportsAi.vue';
+// The License page opens first without a license, so it loads with the app.
 import License from './pages/License.vue';
-import CloudApi from './pages/CloudApi.vue';
 import { useStatusStore } from './stores/status.js';
+// Other pages load on first visit (own chunk): faster start, smaller main bundle.
+const Companies = () => import('./pages/Companies.vue');
+const WhatsAppConnection = () => import('./pages/WhatsAppConnection.vue');
+const ConnectionStatus = () => import('./pages/ConnectionStatus.vue');
+const Settings = () => import('./pages/Settings.vue');
+const VoucherApproval = () => import('./pages/VoucherApproval.vue');
+const OutstandingReminders = () => import('./pages/OutstandingReminders.vue');
+const ActionQueue = () => import('./pages/ActionQueue.vue');
+const VoucherAi = () => import('./pages/VoucherAi.vue');
+const MasterAi = () => import('./pages/MasterAi.vue');
+const CustomerRequests = () => import('./pages/CustomerRequests.vue');
+const ReportsAi = () => import('./pages/ReportsAi.vue');
+const AiAssistant = () => import('./pages/AiAssistant.vue');
+const CloudApi = () => import('./pages/CloudApi.vue');
 
 // Hash history works with file:// in the packaged application.
 // Setup order: 2.1 Configure Tally -> 2.2 Connect Company -> 2.3 Connect WhatsApp -> 2.4 Settings.
@@ -31,6 +34,7 @@ const router = createRouter({
     { path: '/master-ai', name: 'master-ai', component: MasterAi, meta: { title: 'Master with AI' } },
     { path: '/customer-requests', name: 'customer-requests', component: CustomerRequests, meta: { title: 'Customer Requests with AI' } },
     { path: '/reports-ai', name: 'reports-ai', component: ReportsAi, meta: { title: 'Reports with AI' } },
+    { path: '/ai-assistant', name: 'ai-assistant', component: AiAssistant, meta: { title: 'AI Assistant' } },
     { path: '/queue', name: 'queue', component: ActionQueue, meta: { title: 'Action Queue' } },
     { path: '/cloud-api', name: 'cloud-api', component: CloudApi, meta: { title: 'WhatsApp API' } },
     { path: '/status', name: 'status', component: ConnectionStatus, meta: { title: 'Connection Status' } },

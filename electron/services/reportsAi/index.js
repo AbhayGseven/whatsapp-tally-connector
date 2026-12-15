@@ -1,9 +1,11 @@
 // Feature 6 - Reports with AI: the owners and salespeople listed on the screen get a menu on
 // WhatsApp
-//   1 – Profit & Loss   2 – Balance Sheet   3 – Stock level   4 – Sales bills
+//   1 – Profit & Loss   2 – Balance Sheet   3 – Stock level   4 – Sales bills   5 – Customer ledger
 // and answer "1" (P&L of the default period, 12 months, set on the screen), "1 3" (last 3
 // months), "2", "3" (all items, godown-wise: opening / in / out / closing of the default period), "3 cement" (items matching "cement"), "3 3 months", "4" (the
-// bill-wise list of the default period), "4 3 months", "4 245" (bill no. 245) - or the report's name ("p&l", "balance sheet", "stock cement", "bill 245").
+// bill-wise list of the default period), "4 3 months", "4 245" (bill no. 245), "5 sharma" (the ledger statement of
+// the party matching "sharma", default period), "5 sharma 3 months" - or the report's name ("p&l", "balance sheet",
+// "stock cement", "bill 245", "ledger sharma").
 // With "Read messages with AI" the person's own words are read by the AI, which only says
 // WHICH preset report is wanted (and the period / item / bill no.). The data always comes
 // from TallyPrime (read-only), as text + PDF in the same chat. Each person gets only the
@@ -26,15 +28,17 @@ import { normalizePhone } from '../voucherApproval/rules.js';
 import { approvalForMessage } from '../voucherApproval/store.js';
 import { companyNumberId } from '../voucherApproval/companyNumber.js';
 import { createTallyPdf } from '../voucherApproval/tallyPdf.js';
+import { balanceSheetHtml, ledgerVouchersHtml, profitLossHtml, stockSummaryHtml, voucherRegisterHtml } from '../tallyLook.js';
 import { baseTypeOf } from '../voucherApproval/voucherPrint.js';
 import { parseVoucherTypes, voucherTypesRequest } from '../tallyApi.js';
 import { InlineQueue, PermanentError, WaitError, isConnectionProblem } from '../queue/index.js';
 import * as vaiStore from '../voucherAi/store.js';
 import * as maiStore from '../masterAi/store.js';
 import * as store from './store.js';
-import { OPTIONS, dayBefore, fyStart, matchItems, menuChoice, periodRange, ymd } from './parse.js';
+import { OPTIONS, dayBefore, findParty, fyStart, matchItems, menuChoice, periodRange, ymd } from './parse.js';
 import { AI_HINTS, AI_MAX_LENGTH, aiMessages, readAiAnswer } from './ai.js';
-import { billListHtml, bsHtml, createReportsSource, money, pickBill, plHtml, qtyText, showDate, stockHtml, summariseBs, summarisePl } from './tallyReports.js';
+import { bsHtml, createReportsSource, money, pickBill, plHtml, qtyText, showDate, stockHtml, summariseBs, summarisePl } from './tallyReports.js';
+import { buildStatement, createCustomerRequestsSource, drCr } from '../customerRequests/tallyRequests.js';
 
 export class RaiError extends Error {}
 
@@ -50,8 +54,8 @@ const GODOWN_ITEMS = 60;
 const MATCH_LIMIT = 10;
 const TRY_LATER = 'Sorry, the report could not be read from Tally right now. Please try again later.';
 
-export const LABELS = Object.freeze({ pl: 'Profit & Loss', bs: 'Balance Sheet', stock: 'Stock level', bill: 'Sales bills' });
-const NUMBER_OF = { pl: 1, bs: 2, stock: 3, bill: 4 };
+export const LABELS = Object.freeze({ pl: 'Profit & Loss', bs: 'Balance Sheet', stock: 'Stock level', bill: 'Sales bills', ledger: 'Customer ledger' });
+const NUMBER_OF = { pl: 1, bs: 2, stock: 3, bill: 4, ledger: 5 };
 
 function requireCompany(companyId) {
   const company = typeof companyId === 'string' ? getCompany(companyId) : null;
@@ -77,7 +81,8 @@ export class ReportsAiService {
   // ActionQueue. renderPdf + dataDir: the PDFs. ai: the company's OpenAI key / model.
   init({ tallyClient, getTallyConfig, whatsapp, router, queue, renderPdf, dataDir, now, ai, tallyPdf }) {
     this.#ai = ai ?? null;
-    this.#tally = { client: tallyClient, getConfig: getTallyConfig, source: createReportsSource(tallyClient) };
+    // ledgers: the party ledgers and their vouchers (read as in Customer Requests).
+    this.#tally = { client: tallyClient, getConfig: getTallyConfig, source: createReportsSource(tallyClient), ledgers: createCustomerRequestsSource(tallyClient) };
     this.#whatsapp = whatsapp;
     this.#queue = queue ?? new InlineQueue();
     this.#renderPdf = renderPdf ?? null;
@@ -213,13 +218,13 @@ export class ReportsAiService {
       let other = null;
       if (p.type === 'choice') {
         const c = p.choice;
-        request = { kind: OPTIONS[c.option], by: 'menu', ...(c.months ? { months: c.months } : {}), ...(c.item ? { item: c.item } : {}), ...(c.billNo ? { billNo: c.billNo } : {}) };
+        request = { kind: OPTIONS[c.option], by: 'menu', ...(c.months ? { months: c.months } : {}), ...(c.item ? { item: c.item } : {}), ...(c.billNo ? { billNo: c.billNo } : {}), ...(c.party ? { party: c.party } : {}) };
       } else if (p.type === 'ai') ({ request, other } = await this.#readWithAi(p, settings));
       // "1 ..." read as another report: the number decides, so not understood.
       if (request && p.lead && request.kind !== OPTIONS[p.lead]) request = null;
       if (!request) return this.#sendMenu(p, settings, user, p.type === 'invalid' || (p.notUnderstood && !other) ? 'invalid' : other ? 'unsupported' : 'menu', other);
-      // No period said: the report's default (Profit & Loss / Stock / the bill-wise list).
-      const defaults = { pl: settings.plMonths, stock: settings.stockMonths, bill: request.billNo ? null : settings.billMonths };
+      // No period said: the report's default (Profit & Loss / Stock / the bill-wise list / Customer ledger).
+      const defaults = { pl: settings.plMonths, stock: settings.stockMonths, bill: request.billNo ? null : settings.billMonths, ledger: settings.ledgerMonths };
       if (defaults[request.kind] && !request.from && !request.fy && !Number.isInteger(request.months)) request = { ...request, months: defaults[request.kind], default: true };
     }
     const req =
@@ -256,6 +261,7 @@ export class ReportsAiService {
       if (request.kind === 'pl') return await this.#sendPl(req, config, company, request);
       if (request.kind === 'bs') return await this.#sendBs(req, config, company, request);
       if (request.kind === 'stock') return await this.#sendStock(req, config, company, request, user);
+      if (request.kind === 'ledger') return await this.#sendLedger(req, config, company, request);
       return await this.#sendBill(req, config, company, request);
     } catch (error) {
       if (isConnectionProblem(error)) throw error;
@@ -271,8 +277,14 @@ export class ReportsAiService {
   // The person's options: [{ n, kind, label, note }].
   #options(s, user) {
     const last = (n) => (n === 1 ? 'last 1 month' : `last ${n} months`);
-    const notes = { pl: last(s.plMonths), bs: 'as on today', stock: `all items or one item, godown-wise, ${last(s.stockMonths)}`, bill: `bill-wise list, ${last(s.billMonths)} – or one bill` };
-    return ['pl', 'bs', 'stock', 'bill'].filter((k) => user.reports.includes(k)).map((k) => ({ n: NUMBER_OF[k], kind: k, label: LABELS[k], note: notes[k] }));
+    const notes = {
+      pl: last(s.plMonths),
+      bs: 'as on today',
+      stock: `all items or one item, godown-wise, ${last(s.stockMonths)}`,
+      bill: `bill-wise list, ${last(s.billMonths)} – or one bill`,
+      ledger: `send 5 and the customer's name, ${last(s.ledgerMonths)}`,
+    };
+    return ['pl', 'bs', 'stock', 'bill', 'ledger'].filter((k) => user.reports.includes(k)).map((k) => ({ n: NUMBER_OF[k], kind: k, label: LABELS[k], note: notes[k] }));
   }
 
   #optionLines(s, user) {
@@ -296,6 +308,7 @@ export class ReportsAiService {
       has('stock') ? '📦 *One item:* *3 cement* → stock of cement, godown-wise' : null,
       has('stock') ? '📦 *Stock period:* *3 3 months* → opening, in, out, closing of 3 months' : null,
       has('bill') ? '🧾 *One bill:* *4 245* → bill no. 245 (Tally print)' : null,
+      has('ledger') ? '📒 *Customer ledger:* *5 sharma* → ledger of Sharma (*5 sharma 3 months* for 3 months)' : null,
     ].filter(Boolean);
     const reply = options.map((o) => `*${o.n}*`);
     return [head, '', this.#optionLines(s, user), '', ...hints, ...(hints.length ? [''] : []), `_Reply ${reply.length > 1 ? `${reply.slice(0, -1).join(', ')} or ${reply.at(-1)}` : reply[0]}._`].join('\n');
@@ -337,11 +350,30 @@ export class ReportsAiService {
     return path.join(this.#pdfDir, `${req.code}.pdf`);
   }
 
+  // The PDF laid out like Tally's own report (tallyHtml: from Tally's report XML). Tally cannot
+  // give that report -> the app's simple PDF (appHtml), so a report is always sent.
+  // -> 'tally' | 'app'
+  async #reportPdf(file, tallyHtml, appHtml) {
+    try {
+      await this.#renderPdf(await tallyHtml(), file, { scale: 1 });
+      return 'tally';
+    } catch (error) {
+      if (isConnectionProblem(error)) throw error;
+      console.warn('[reports-ai] Tally-style PDF not made, simple PDF sent:', error?.message ?? error);
+    }
+    await this.#renderPdf(await appHtml(), file, { scale: 1 });
+    return 'app';
+  }
+
   async #sendPl(req, config, company, request) {
     const { from, to } = periodRange(request, this.#now());
     const pl = summarisePl(await this.#tally.source.report(config, company.name, 'pl', from, to));
     const file = this.#file(req);
-    await this.#renderPdf(plHtml({ companyName: company.name, from, to, pl }), file, { scale: 1 });
+    await this.#reportPdf(
+      file,
+      async () => profitLossHtml({ companyName: company.name, from, to, lines: await this.#tally.source.tallyLines(config, company.name, 'pl', from, to) }),
+      () => plHtml({ companyName: company.name, from, to, pl }),
+    );
     const text = [
       `📊 *Profit & Loss* – ${company.name}`,
       `${showDate(from)} to ${showDate(to)}`,
@@ -363,7 +395,11 @@ export class ReportsAiService {
     const asOnMs = Date.UTC(Number(asOn.slice(0, 4)), Number(asOn.slice(4, 6)) - 1, Number(asOn.slice(6, 8)));
     const bs = summariseBs(await this.#tally.source.report(config, company.name, 'bs', fyStart(asOnMs), asOn));
     const file = this.#file(req);
-    await this.#renderPdf(bsHtml({ companyName: company.name, asOn, bs }), file, { scale: 1 });
+    await this.#reportPdf(
+      file,
+      async () => balanceSheetHtml({ companyName: company.name, asOn, lines: await this.#tally.source.tallyLines(config, company.name, 'bs', fyStart(asOnMs), asOn) }),
+      () => bsHtml({ companyName: company.name, asOn, bs }),
+    );
     const text = [
       `📘 *Balance Sheet* – ${company.name}`,
       `as at ${showDate(asOn)}`,
@@ -422,9 +458,21 @@ export class ReportsAiService {
       [i.opening !== null ? `Opening ${qtyText(i.opening, i.unit)}` : null, i.inward !== null ? `In ${qtyText(i.inward, i.unit)}` : null, i.outward !== null ? `Out ${qtyText(i.outward, i.unit)}` : null]
         .filter(Boolean)
         .join(' · ');
+    // The PDF: Tally's own Stock Summary laid out like Tally (only these items when some were
+    // asked for; rates / values only for people who may see them). Tally cannot give it: the
+    // app's simple PDF (with the godown-wise closing).
     const pdf = async (items, name) => {
       const file = this.#file(req);
-      await this.#renderPdf(stockHtml({ companyName: company.name, from, to, items, showValue }), file, { scale: 1 });
+      const wanted = new Set(items.map((i) => i.name.toLowerCase()));
+      await this.#reportPdf(
+        file,
+        async () => {
+          const rows = (await this.#tally.source.stockSummary(config, company.name, from, to)).filter((r) => wanted.has(r.name.toLowerCase()));
+          if (!rows.length) throw new Error('the items are not in Tally\'s Stock Summary');
+          return stockSummaryHtml({ companyName: company.name, from, to, rows, showValue });
+        },
+        async () => stockHtml({ companyName: company.name, from, to, items: items[0]?.godowns === undefined ? await this.#withGodowns(config, company, items, from, to) : items, showValue }),
+      );
       return { file, fileName: `${safeName(name)}.pdf` };
     };
     const done = async (text, result, file = null) => {
@@ -456,9 +504,8 @@ export class ReportsAiService {
     }
     // All items with stock or a movement in the period.
     const moved = (i) => Math.abs(i.qty) > 0.0005 || Math.abs(i.opening ?? 0) > 0.0005 || (i.inward ?? 0) > 0 || (i.outward ?? 0) > 0;
-    const listed = all.filter(moved);
-    if (!listed.length) return done(`📦 *Stock level* – ${company.name}\n${period}: no item has stock in Tally.`, 'No item in stock.');
-    const items = await this.#withGodowns(config, company, listed, from, to);
+    const items = all.filter(moved);
+    if (!items.length) return done(`📦 *Stock level* – ${company.name}\n${period}: no item has stock in Tally.`, 'No item in stock.');
     const total = items.reduce((s, i) => s + i.value, 0);
     const text = [
       `📦 *Stock level* – ${company.name}`,
@@ -467,7 +514,7 @@ export class ReportsAiService {
       ...items.slice(0, LIST_LINES).map((i) => `• ${i.name} – ${qtyText(i.qty, i.unit)}${i.opening !== null ? ` (opening ${qtyText(i.opening, i.unit)})` : ''}`),
       ...(items.length > LIST_LINES ? [`…and ${items.length - LIST_LINES} more in the PDF`] : []),
       ...(showValue ? ['', `Closing value: ${money(total)}`] : []),
-      'Opening, inward, outward, closing and godown-wise quantities are in the PDF.',
+      'Opening, inwards, outwards and closing are in the PDF.',
     ].join('\n');
     return done(text, `Stock of ${items.length} items sent.`, await pdf(items, `Stock ${to}`));
   }
@@ -488,7 +535,10 @@ export class ReportsAiService {
     }
     const total = bills.reduce((sum, b) => sum + b.amount, 0);
     const file = this.#file(req);
-    await this.#renderPdf(billListHtml({ companyName: company.name, from, to, bills }), file, { scale: 1 });
+    const rows = [...bills]
+      .sort((a, b) => (a.date === b.date ? (a.masterId ?? 0) - (b.masterId ?? 0) : a.date.localeCompare(b.date)))
+      .map((b) => ({ date: b.date, particulars: b.party, voucherType: b.voucherType, voucherNo: b.voucherNo, debit: b.amount, credit: 0 }));
+    await this.#renderPdf(voucherRegisterHtml({ companyName: company.name, title: 'Sales Register', from, to, rows }), file, { scale: 1 });
     const text = [
       `🧾 *Sales bills* – ${company.name}`,
       `${period}: ${bills.length} bill(s)`,
@@ -539,6 +589,57 @@ export class ReportsAiService {
     return `${req.code}: bill ${bill.voucherNo} sent.`;
   }
 
+  // Option 5: one party's ledger statement of the period (as in Customer Requests): opening,
+  // debit, credit and closing on WhatsApp, every entry in the PDF. The party is found by name;
+  // no name / several matches: the person is asked (nothing is guessed).
+  async #sendLedger(req, config, company, request) {
+    const done = async (text, result, file = null) => {
+      store.updateRequest(req.id, { status: 'sent', result }, this.#now());
+      await this.#reply(req, text, file);
+      this.#publish();
+      return `${req.code}: ${result}`;
+    };
+    const typed = String(request.party ?? '').trim();
+    if (!typed) return done('📒 *Customer ledger*\nPlease send *5* and the customer\'s name, for example *5 Sharma*.\nFor another period: *5 Sharma 3 months*.', 'Asked for the customer name.');
+    const src = this.#tally.ledgers;
+    const { parties } = await src.contacts(config, company.name);
+    const names = findParty(parties, typed);
+    if (!names.length) return done(`📒 No customer or party matches *${typed}* in Tally.\nPlease send *5* with the name as in Tally, for example *5 ${parties[0] ?? 'Sharma'}*.`, `No party matches "${typed}".`);
+    if (names.length > 1) {
+      const shown = [...names].sort().slice(0, MATCH_LIMIT);
+      return done(
+        [`📒 ${names.length} parties match *${typed}*:`, ...shown.map((n) => `• ${n}`), ...(names.length > MATCH_LIMIT ? ['…'] : []), '', `Please send *5* with the full name, for example *5 ${shown[0]}*.`].join('\n'),
+        `${names.length} parties match "${typed}".`,
+      );
+    }
+    const ledger = names[0];
+    const { from, to } = periodRange(request, this.#now());
+    const info = await src.ledger(config, company.name, ledger);
+    const vouchers = await src.vouchers(config, company.name, ledger);
+    let types = [];
+    try {
+      types = await src.voucherTypes(config, company.name);
+    } catch (error) {
+      if (isConnectionProblem(error)) throw error;
+      types = [];
+    }
+    const statement = buildStatement({ opening: info?.opening ?? 0, vouchers, from, to, types });
+    const file = this.#file(req);
+    await this.#renderPdf(ledgerVouchersHtml({ companyName: company.name, ledger, statement, tallyClosing: info?.closing ?? null }), file, { scale: 1 });
+    const period = `${showDate(from)} to ${showDate(to)}`;
+    const text = [
+      `📒 *Ledger – ${ledger}*`,
+      period,
+      '',
+      `Opening balance: ${drCr(statement.opening)}`,
+      `Debit: ${money(statement.debit)} · Credit: ${money(statement.credit)} (${statement.rows.length} entries)`,
+      `*Closing balance: ${drCr(statement.closing)}*`,
+      '',
+      'The full statement is in the PDF.',
+    ].join('\n');
+    return done(text, `Ledger ${ledger}, ${period}: ${statement.rows.length} entries, closing ${drCr(statement.closing)}.`, { file, fileName: `${safeName(`Ledger ${ledger} ${to}`)}.pdf` });
+  }
+
   // ---------------------------------------------------------------- screen
 
   // The feature an authorised number is already used by (its messages go there first).
@@ -575,7 +676,7 @@ export class ReportsAiService {
     requireCompany(companyId);
     const patch = {};
     for (const key of ['enabled', 'useAi']) if (key in input) patch[key] = input[key] === true;
-    const periods = { plMonths: 'Profit & Loss', stockMonths: 'Stock level', billMonths: 'Sales bills' };
+    const periods = { plMonths: 'Profit & Loss', stockMonths: 'Stock level', billMonths: 'Sales bills', ledgerMonths: 'Customer ledger' };
     for (const [key, name] of Object.entries(periods)) {
       if (!(key in input)) continue;
       const n = Number(input[key]);

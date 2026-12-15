@@ -29,6 +29,7 @@ const links = [
   { to: '/master-ai', label: '8. Master with AI' },
   { to: '/customer-requests', label: '9. Customer Requests with AI' },
   { to: '/reports-ai', label: '10. Reports with AI' },
+  { to: '/ai-assistant', label: '11. AI Assistant' },
   { to: '/queue', label: 'Action Queue' },
   { to: '/cloud-api', label: 'WhatsApp API' },
   { to: '/status', label: 'Connection Status' },

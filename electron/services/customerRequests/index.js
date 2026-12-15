@@ -36,7 +36,8 @@ import * as maiStore from '../masterAi/store.js';
 import * as store from './store.js';
 import { OPTIONS, menuChoice, statementPeriod } from './parse.js';
 import { AI_HINTS, AI_MAX_LENGTH, aiMessages, readAiAnswer } from './ai.js';
-import { buildStatement, createCustomerRequestsSource, documentListHtml, documentsOf, drCr, money, showDate, statementHtml } from './tallyRequests.js';
+import { buildStatement, createCustomerRequestsSource, documentsOf, drCr, money, showDate } from './tallyRequests.js';
+import { ledgerVouchersHtml, voucherRegisterHtml } from '../tallyLook.js';
 
 export class CrError extends Error {}
 
@@ -475,7 +476,8 @@ export class CustomerRequestsService {
     const statement = buildStatement({ opening: info?.opening ?? 0, vouchers, from, to, types });
     const file = path.join(this.#pdfDir, `${req.code}.pdf`);
     fs.mkdirSync(this.#pdfDir, { recursive: true });
-    await this.#renderPdf(statementHtml({ companyName: company.name, ledger: req.ledger, statement, tallyClosing: info?.closing ?? null }), file, { scale: 1 });
+    // Laid out like Tally's Ledger Vouchers.
+    await this.#renderPdf(ledgerVouchersHtml({ companyName: company.name, ledger: req.ledger, statement, tallyClosing: info?.closing ?? null }), file, { scale: 1 });
     const text = [
       `📒 Ledger statement – ${req.ledger}`,
       `${startText(from)} to ${showDate(to)}`,
@@ -508,7 +510,11 @@ export class CustomerRequestsService {
     const total = docs.reduce((sum, d) => sum + Math.abs(d.amount || 0), 0);
     const file = path.join(this.#pdfDir, `${req.code}.pdf`);
     fs.mkdirSync(this.#pdfDir, { recursive: true });
-    await this.#renderPdf(documentListHtml({ companyName: company.name, ledger: req.ledger, title: 'Sales invoices', docs, from, to }), file, { scale: 1 });
+    // Laid out like Tally's Voucher Register (oldest first).
+    const rows = [...docs]
+      .sort((a, b) => (a.date === b.date ? (a.masterId ?? 0) - (b.masterId ?? 0) : a.date.localeCompare(b.date)))
+      .map((d) => ({ date: d.date, particulars: req.ledger, voucherType: d.voucherType, voucherNo: d.voucherNo, debit: Math.abs(d.amount || 0), credit: 0 }));
+    await this.#renderPdf(voucherRegisterHtml({ companyName: company.name, title: 'Sales Invoices', sub: req.ledger, from, to, rows }), file, { scale: 1 });
     const shown = docs.slice(0, LIST_LINES); // newest first
     const lines = shown.map((d) => `• ${d.voucherNo || '—'} – ${showDate(d.date)} – ${money(d.amount)}`);
     if (docs.length > shown.length) lines.push(`…and ${docs.length - shown.length} more in the PDF`);

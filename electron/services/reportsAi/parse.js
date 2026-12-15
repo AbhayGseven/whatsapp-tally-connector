@@ -4,8 +4,10 @@
 //   3 Stock level   ("3" = all items, "3 cement" / "stock cement" = items matching "cement")
 //   4 Sales bills   ("4" = bill-wise list of the default period, "4 3 months" / "bills 3 months" =
 //                    that period, "4 245" / "bill 245" / "invoice no. A/245" = one bill)
+//   5 Customer ledger ("5 sharma" / "ledger sharma" = the ledger statement of the party matching
+//                    "sharma", "5 sharma 3 months" = of 3 months; "5" alone: the name is asked for)
 
-export const OPTIONS = Object.freeze({ 1: 'pl', 2: 'bs', 3: 'stock', 4: 'bill' });
+export const OPTIONS = Object.freeze({ 1: 'pl', 2: 'bs', 3: 'stock', 4: 'bill', 5: 'ledger' });
 
 const MONTH_WORD = /^(?:months?|mahine|mahina|mahino|mahinon|mnths?|mths?|mon|m)$/;
 const MONTH_TOKEN = /^(\d{1,3})(?:months?|mahine|mahina|mnths?|mths?|m)$/;
@@ -101,11 +103,78 @@ function stockOf(words) {
   return { ...(item ? { item } : {}), ...(months ? { months } : {}) };
 }
 
+// Option 5: { party?, months? } - a party name and/or a period ("5 sharma traders 3 months").
+// The words are kept as written (only a period is taken out): which of them is the party's
+// name is found against Tally's party names by findParty() ("5 with ABC Traders",
+// "5 for test" where the party is "For Test").
+function ledgerOf(words) {
+  const keep = [];
+  let months = null;
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i];
+    let m = w.match(MONTH_TOKEN);
+    if (m) {
+      months = Number(m[1]);
+      continue;
+    }
+    m = w.match(YEAR_TOKEN);
+    if (m) {
+      months = Number(m[1]) * 12;
+      continue;
+    }
+    if (/^\d{1,3}$/.test(w) && MONTH_WORD.test(words[i + 1] ?? '')) {
+      months = Number(w);
+      i += 1;
+      continue;
+    }
+    if (/^\d{1,2}$/.test(w) && YEAR_WORD.test(words[i + 1] ?? '')) {
+      months = Number(w) * 12;
+      i += 1;
+      continue;
+    }
+    keep.push(w);
+  }
+  const party = keep.join(' ').trim();
+  return { ...(party ? { party } : {}), ...(months ? { months } : {}) };
+}
+
+// Words around a party's name in a message ("5 with ABC Traders", "sharma ka ledger bhejo").
+const AROUND_NAME = new Set([
+  ...FILLER,
+  'with', 'by', 'from', 'about', 'on', 'to', 'se', 'naam', 'name', 'named', 'customer', 'customers', 'party', 'parties', 'client', 'ledger', 'ledgers',
+  'khata', 'khaata', 'hisab', 'hisaab', 'statement', 'account', 'a/c', 'details', 'detail', 'bhi', 'wale', 'waale',
+]);
+
+// The party ledgers meant by what was typed. Every run of words is tried, the longest first:
+// a run that is exactly a party's name wins ("for test" -> "For Test"); else the run without
+// the words around a name ("with abc traders" -> "abc traders") is matched like an item name
+// (exact, else starting with it, else containing every word). -> [names] (empty: none).
+export function findParty(parties, typed) {
+  const words = String(typed ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+  const exactOf = (q) => parties.filter((n) => n.toLowerCase().replace(/\s+/g, ' ') === q);
+  for (let len = words.length; len >= 1; len -= 1) {
+    for (let start = 0; start + len <= words.length; start += 1) {
+      const run = words.slice(start, start + len);
+      const exact = exactOf(run.join(' '));
+      if (exact.length) return exact;
+      let a = 0;
+      let b = run.length;
+      while (a < b && AROUND_NAME.has(run[a])) a += 1;
+      while (b > a && AROUND_NAME.has(run[b - 1])) b -= 1;
+      if (a === b || a > 0 || b < run.length) continue; // only filler, or tried as the shorter run
+      const names = matchItems(parties, run.join(' '));
+      if (names.length) return names;
+    }
+  }
+  return [];
+}
+
 const BILL_NO = /^[a-z0-9][a-z0-9/\-]*$/i;
 const PL_NAME = /^(?:p\s*&\s*l|p\s*and\s*l|pnl|pl|profit\s*(?:&|and)?\s*loss|profit|p\/l)\b/;
 const BS_NAME = /^(?:balance\s*sheet|bs|b\/s)\b/;
 const STOCK_NAME = /^(?:stock\s*(?:level|summary|report|position)?|inventory)\b/;
 const BILL_NAME = /^(?:sales\s*)?(?:bills?|invoices?|inv)(?:\s*(?:list|wise|register))?\b/;
+const LEDGER_NAME = /^(?:(?:customer|party)\s*)?(?:ledger|khata|khaata|account\s*statement)\b/;
 // A period was said ("3 months", "1 saal", "3m"): option 4 is then the bill list, not a bill number.
 const saysPeriod = (words) => words.some((w, i) => MONTH_TOKEN.test(w) || YEAR_TOKEN.test(w) || ((MONTH_WORD.test(w) || YEAR_WORD.test(w)) && /^\d{1,3}$/.test(words[i - 1] ?? '')));
 const BILL_WORDS = ['no', 'no.', 'number', '#', 'bill', 'bills', 'invoice', 'invoices', 'list', 'wise', 'sales'];
@@ -121,12 +190,12 @@ function billOf(words) {
   return null;
 }
 
-// -> { option: 1..4, months?, item?, billNo?, byName? } | { invalid: true, lead } | null
+// -> { option: 1..5, months?, item?, billNo?, party?, byName? } | { invalid: true, lead } | null
 export function menuChoice(text) {
   const t = clean(text);
   if (!t) return null;
   // A number of the menu first.
-  const lead = t.match(/^([1-4])(?:\s*[.):-]\s*|\s+|$)(.*)$/);
+  const lead = t.match(/^([1-5])(?:\s*[.):-]\s*|\s+|$)(.*)$/);
   if (lead) {
     const option = Number(lead[1]);
     const rest = lead[2].trim();
@@ -138,6 +207,7 @@ export function menuChoice(text) {
     }
     if (option === 2) return words.every((w) => FILLER.has(w) || ['balance', 'sheet', 'bs'].includes(w)) ? { option } : { invalid: true, lead: option };
     if (option === 3) return { option, ...stockOf(words) };
+    if (option === 5) return { option, ...ledgerOf(words) };
     const bill = billOf(words);
     return bill ? { option, ...bill } : { invalid: true, lead: option };
   }
@@ -157,6 +227,9 @@ export function menuChoice(text) {
   if (BILL_NAME.test(t)) {
     const bill = billOf(wordsOf(t.replace(BILL_NAME, ' ')));
     return bill ? { option: 4, ...bill, byName: true } : null;
+  }
+  if (LEDGER_NAME.test(t)) {
+    return { option: 5, ...ledgerOf(wordsOf(t.replace(LEDGER_NAME, ' '))), byName: true };
   }
   return null;
 }

@@ -25,6 +25,7 @@
     "dist:linux": "node scripts/build-linux.js"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
     "@ngrok/ngrok": "1.8.1",
     "baileys": "7.0.0-rc14",
     "electron-updater": "6.8.11",
