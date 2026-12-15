@@ -340,21 +340,15 @@ function startServices() {
   });
   apiService.start().catch((error) => appState.reportError('api', `WhatsApp API did not start: ${error?.message ?? error}`));
   // 2.4 Settings: each company's OpenAI API key, encrypted by Windows (DPAPI) for this user.
-  companySettingsService.init({
-    encrypt: async (text) => {
-      if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error('Secure storage is not available.');
-      return (await safeStorage.encryptStringAsync(text)).toString('base64');
-    },
-    decrypt: async (cipher) => (await safeStorage.decryptStringAsync(Buffer.from(cipher, 'base64'))).result,
-  });
+  companySettingsService.init({ encrypt: encryptText, decrypt: decryptText });
   companySettingsService.pruneCompanies();
   tallyService.on('companies-changed', () => companySettingsService.pruneCompanies());
   // Shared router for incoming WhatsApp messages (features register handlers).
   messageRouter.attach(whatsappService);
   // Feature 11: AI Assistant - the people listed on its screen chat with an AI (Claude or
   // ChatGPT, its own key) that reads Tally, sends messages and makes vouchers after OK.
-  // Registered FIRST of the features on the router: it takes only messages of its own listed
-  // people while it is ON (approval replies are passed on); every other message goes on unchanged.
+  // Registered FIRST on the router: it takes only messages of its own listed people while it
+  // is ON (approval replies are passed on); every other message goes on unchanged.
   assistantService.init({
     tallyClient: createTallyClient({ timeoutMs: 60_000 }),
     getTallyConfig: () => tallyService.getConfig(),

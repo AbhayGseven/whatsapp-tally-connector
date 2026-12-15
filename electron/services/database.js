@@ -855,10 +855,8 @@ const MIGRATIONS = [
   `ALTER TABLE as_messages ADD COLUMN media_path TEXT`,
   // 49: WhatsApp API served by this app (electron/services/api). The license server only
   //     licenses it; keys, jobs and webhooks live here. Keys are stored as SHA-256 only;
-  //     webhook secrets encrypted by Windows (DPAPI). IF NOT EXISTS: PCs that ran a build of
-  //     the whatsapp-api branch already have these tables (there it was number 44; see
-  //     migrate() for those databases). (Number 44 on the whatsapp-api branch;
-  //     after the merge it comes after the AI Assistant migrations 44-48, see migrate().)
+  //     webhook secrets encrypted by Windows (DPAPI). IF NOT EXISTS: PCs that ran the
+  //     whatsapp-api branch before the AI Assistant merge have them already (as their v44).
   `CREATE TABLE IF NOT EXISTS api_keys (
      id           TEXT PRIMARY KEY,
      label        TEXT NOT NULL,
@@ -923,16 +921,6 @@ const MIGRATIONS = [
    CREATE INDEX IF NOT EXISTS api_deliveries_created ON api_deliveries (created_at)`,
 ];
 
-// A database made by a build of the whatsapp-api branch (before it was merged): there migration
-// 44 was the WhatsApp API tables (now 49), so it stands at version 44 without the AI Assistant
-// tables. It goes back to 43: the AI Assistant migrations 44-48 run, then 49 (IF NOT EXISTS:
-// the API tables it already has are kept as they are).
-function isApiBranchDb(version) {
-  if (version !== 44) return false;
-  const has = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
-  return has('api_keys') && !has('as_people');
-}
-
 let db = null;
 let dbFile = null;
 
@@ -941,9 +929,19 @@ function requireDb() {
   return db;
 }
 
+// A database of the whatsapp-api branch from before the AI Assistant merge used v44 for
+// the WhatsApp API tables (now v49) and has no AI Assistant tables (master's v44-48). It is
+// set back to v43 so those migrations run; its API tables stay (v49 uses IF NOT EXISTS).
+function repairBranchNumbering() {
+  const version = db.prepare('PRAGMA user_version').get().user_version;
+  if (version !== 44) return;
+  const has = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+  if (has('api_keys') && !has('as_settings')) db.exec('PRAGMA user_version = 43');
+}
+
 function migrate() {
-  let current = db.prepare('PRAGMA user_version').get().user_version;
-  if (isApiBranchDb(current)) current = 43;
+  repairBranchNumbering();
+  const current = db.prepare('PRAGMA user_version').get().user_version;
   if (current > MIGRATIONS.length) {
     throw new Error(
       `Database schema v${current} is newer than this application supports (v${MIGRATIONS.length}). ` +

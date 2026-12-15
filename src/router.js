@@ -1,5 +1,7 @@
 import { createRouter, createWebHashHistory } from 'vue-router';
 import TallySetup from './pages/TallySetup.vue';
+// The License page opens first without a license, so it loads with the app.
+import License from './pages/License.vue';
 import { useStatusStore } from './stores/status.js';
 // Other pages load on first visit (own chunk): faster start, smaller main bundle.
 const Companies = () => import('./pages/Companies.vue');
@@ -14,7 +16,6 @@ const MasterAi = () => import('./pages/MasterAi.vue');
 const CustomerRequests = () => import('./pages/CustomerRequests.vue');
 const ReportsAi = () => import('./pages/ReportsAi.vue');
 const AiAssistant = () => import('./pages/AiAssistant.vue');
-const License = () => import('./pages/License.vue');
 const CloudApi = () => import('./pages/CloudApi.vue');
 
 // Hash history works with file:// in the packaged application.
