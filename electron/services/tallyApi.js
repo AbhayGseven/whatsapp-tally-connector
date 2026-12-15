@@ -137,9 +137,16 @@ export const LICENSE_REQUEST = `<ENVELOPE>
 </ENVELOPE>`;
 
 // The serial number from Tally's answer, or null (educational / unlicensed mode gives 0 or nothing).
+// Read from the collection's object only: with a company open, TallyPrime puts a <CMPINFO> block
+// before it that has its own <SERIALNUMBER>0</SERIALNUMBER> (the company's count of serial-number
+// masters, not the license).
 export function parseLicense(xml) {
-  const serial = childText(xml, 'SERIALNUMBER').replace(/[\s,-]/g, '');
-  return { serial: /^\d{6,20}$/.test(serial) && !/^0+$/.test(serial) ? serial : null, accountId: childText(xml, 'ACCOUNTID') || null };
+  const text = String(xml ?? '');
+  const object = text.match(/<WATCLICENSEINFO\b[\s\S]*?<\/WATCLICENSEINFO>/i)?.[0];
+  const data = text.match(/<DATA>[\s\S]*<\/DATA>/i)?.[0];
+  const part = object ?? data ?? text.replace(/<CMPINFO>[\s\S]*?<\/CMPINFO>/gi, '');
+  const serial = childText(part, 'SERIALNUMBER').replace(/[\s,-]/g, '');
+  return { serial: /^\d{6,20}$/.test(serial) && !/^0+$/.test(serial) ? serial : null, accountId: childText(part, 'ACCOUNTID') || null };
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
