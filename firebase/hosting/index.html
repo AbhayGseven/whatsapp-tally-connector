@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Tally Serials · WhatsApp Tally Connector</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <strong>Tally Serials</strong>
+      <span class="muted">WhatsApp Tally Connector licenses</span>
+    </div>
+    <div class="who">
+      <span id="who-email" class="muted"></span>
+      <button id="sign-out" class="ghost" hidden>Sign out</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="signed-out" class="center" hidden>
+      <h1>Sign in</h1>
+      <p class="muted">Only the Gseven admin account can open this page.</p>
+      <button id="sign-in" class="primary">Sign in with Google</button>
+    </section>
+
+    <section id="no-access" class="center" hidden>
+      <h1>No access</h1>
+      <p class="muted">This Google account cannot manage serials. Sign out and use the admin account.</p>
+    </section>
+
+    <section id="app" hidden>
+      <div class="toolbar">
+        <input id="search" type="search" placeholder="Search serial, customer, plan…" autocomplete="off" />
+        <select id="filter">
+          <option value="all">All</option>
+          <option value="Active">Active</option>
+          <option value="Expiring">Ending in 30 days</option>
+          <option value="Expired">Expired</option>
+          <option value="Blocked">Blocked</option>
+        </select>
+        <span class="spacer"></span>
+        <button id="open-settings" class="ghost">Sales contact</button>
+        <button id="new-serial" class="primary">+ New serial</button>
+      </div>
+
+      <div class="stats" id="stats"></div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Tally serial</th><th>Customer</th><th>Plan</th><th>Status</th>
+              <th>Start</th><th>End</th><th class="num">Days left</th>
+              <th class="num">PCs</th><th class="num">WhatsApp</th><th class="num">Daily limit</th><th>API</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <p id="empty" class="muted center-text" hidden>No serials yet. Press <b>+ New serial</b>.</p>
+      </div>
+    </section>
+  </main>
+
+  <!-- add / edit a serial -->
+  <dialog id="serial-dialog">
+    <form id="serial-form" method="dialog">
+      <h2 id="serial-title">New serial</h2>
+      <div class="grid">
+        <label class="wide">Tally serial number <b class="req">*</b>
+          <input name="serial" inputmode="numeric" pattern="[0-9]{6,20}" required placeholder="e.g. 712345678" />
+          <small class="muted">Digits only, exactly as in TallyPrime (Help → About).</small>
+        </label>
+        <label>Status <b class="req">*</b>
+          <select name="status"><option>Active</option><option>Blocked</option></select>
+        </label>
+        <label>Daily message limit <b class="req">*</b>
+          <input name="daily_message_limit" type="number" min="0" step="1" required value="0" />
+          <small class="muted">0 = no limit</small>
+        </label>
+        <label>Plan start <b class="req">*</b>
+          <input name="plan_start_date" type="date" required />
+        </label>
+        <label>Plan end <b class="req">*</b>
+          <input name="plan_end_date" type="date" required />
+          <span class="quick">
+            <button type="button" data-add="1">+1 month</button>
+            <button type="button" data-add="12">+1 year</button>
+          </span>
+        </label>
+        <label>Customer name
+          <input name="customer_name" maxlength="140" />
+        </label>
+        <label>Plan name
+          <input name="plan" maxlength="140" placeholder="e.g. Yearly" />
+        </label>
+        <label>PCs allowed
+          <input name="max_pcs" type="number" min="1" max="50" step="1" placeholder="1" />
+        </label>
+        <label>WhatsApp numbers allowed
+          <input name="max_whatsapp_accounts" type="number" min="1" step="1" placeholder="1" />
+        </label>
+        <label class="check wide"><input name="api_enabled" type="checkbox" checked /> WhatsApp API allowed</label>
+      </div>
+
+      <div id="pcs-box" hidden>
+        <h3>PCs using this serial</h3>
+        <p class="muted small">Reset a PC when the customer changes computer: its place becomes free and the new PC can activate.</p>
+        <ul id="pcs" class="pcs"></ul>
+      </div>
+
+      <p id="serial-error" class="error" hidden></p>
+      <div class="actions">
+        <button type="button" id="delete-serial" class="danger" hidden>Delete serial</button>
+        <span class="spacer"></span>
+        <button type="button" class="ghost" data-close>Cancel</button>
+        <button type="submit" class="primary" id="save-serial">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- sales contact (public/settings) -->
+  <dialog id="settings-dialog">
+    <form id="settings-form" method="dialog">
+      <h2>Sales contact</h2>
+      <p class="muted small">Shown in the connector when a serial is not registered, blocked or expired.</p>
+      <div class="grid">
+        <label>Phone <input name="sales_phone" maxlength="60" /></label>
+        <label>WhatsApp <input name="sales_whatsapp" maxlength="60" /></label>
+        <label class="wide">E-mail <input name="sales_email" type="email" maxlength="120" /></label>
+        <label class="wide">Message when expired <input name="sales_message" maxlength="300" placeholder="Please contact our sales team to renew." /></label>
+      </div>
+      <p id="settings-error" class="error" hidden></p>
+      <div class="actions">
+        <span class="spacer"></span>
+        <button type="button" class="ghost" data-close>Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" hidden></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

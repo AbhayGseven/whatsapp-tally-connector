@@ -1,46 +1,34 @@
-// Where the license server is and which public key signs its licenses.
+// Which Firebase project holds the licenses (Firestore: serials/<Tally serial>).
 //
 // Packaged builds: baked into the app's package.json ("gwtLicense") by
-// electron-builder from LICENSE_SERVER_URL / LICENSE_PUBLIC_KEY at build time.
-// The package.json sits inside app.asar, which the asar integrity fuse protects,
-// and environment variables are never read, so a customer cannot point the app
-// at another server.
+// electron-builder (FIREBASE_PROJECT_ID / FIREBASE_API_KEY at build time). It sits
+// inside app.asar, which the asar integrity fuse protects, and environment variables
+// are never read, so a customer cannot point the app at another project.
 //
-// Development (unpackaged): GWT_LICENSE_SERVER_URL / GWT_LICENSE_PUBLIC_KEY
-// override it. With neither set, licensing is off ("dev" state) so the app can
-// be worked on without a license server.
+// Development (unpackaged): GWT_FIREBASE_PROJECT_ID / GWT_FIREBASE_API_KEY override it.
+// With neither set, licensing is off ("dev" state) so the app can be worked on.
 import fs from 'node:fs';
 import path from 'node:path';
-import { isValidPublicKey } from './crypto.js';
 
-// http is allowed in development, and always for a server on this same computer
-// (localhost / 127.0.0.1): that traffic never leaves the PC.
-export function isValidServerUrl(url, { allowHttp = false } = {}) {
-  try {
-    const u = new URL(url);
-    if (u.username || u.password || u.search || u.hash) return false;
-    const loopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1';
-    return u.protocol === 'https:' || (u.protocol === 'http:' && (allowHttp || loopback));
-  } catch {
-    return false;
-  }
-}
+const PROJECT = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+const API_KEY = /^[A-Za-z0-9_-]{20,60}$/;
 
 export function resolveLicenseConfig({ meta, env = {}, isPackaged }) {
-  let serverUrl = meta?.serverUrl ?? null;
-  let publicKey = meta?.publicKey ?? null;
+  let projectId = meta?.projectId ?? null;
+  let apiKey = meta?.apiKey ?? null;
   if (!isPackaged) {
-    serverUrl = env.GWT_LICENSE_SERVER_URL || serverUrl;
-    publicKey = env.GWT_LICENSE_PUBLIC_KEY || publicKey;
+    projectId = env.GWT_FIREBASE_PROJECT_ID || projectId;
+    apiKey = env.GWT_FIREBASE_API_KEY || apiKey;
   }
-  const configured =
-    isValidServerUrl(serverUrl, { allowHttp: !isPackaged }) && isValidPublicKey(publicKey);
+  const configured = typeof projectId === 'string' && PROJECT.test(projectId) && (apiKey === null || (typeof apiKey === 'string' && API_KEY.test(apiKey)));
   return {
     configured,
-    serverUrl: configured ? String(serverUrl).replace(/\/+$/, '') : null,
-    publicKey: configured ? publicKey : null,
+    projectId: configured ? projectId : null,
+    apiKey: configured ? apiKey : null,
+    // A packaged app with extra trusted certificates could be shown a fake license server.
+    untrustedCertificates: Boolean(isPackaged && env.NODE_EXTRA_CA_CERTS),
     // Only an unpackaged app without any license settings runs unlicensed.
-    devBypass: !isPackaged && !serverUrl && !publicKey,
+    devBypass: !isPackaged && !projectId,
   };
 }
 

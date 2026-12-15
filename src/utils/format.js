@@ -21,7 +21,7 @@ const STATUS = {
   logged_out: { label: 'Logged out', tone: 'bad' },
   off: { label: 'Off', tone: 'idle' },
   pending_approval: { label: 'Awaiting approval', tone: 'warn' },
-  disabled: { label: 'Disabled in ERPNext', tone: 'bad' },
+  disabled: { label: 'Disabled', tone: 'bad' },
   unauthorized: { label: 'Access revoked', tone: 'bad' },
   error: { label: 'Error', tone: 'bad' },
 };

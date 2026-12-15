@@ -58,10 +58,13 @@ export class TallyService extends EventEmitter {
     this.#timer = null;
   }
 
-  // License page (before activation): a Tally address that answered becomes the saved one,
-  // unless one is saved already. Works before init (nothing else runs then).
+  // License page (activation): a Tally address that just answered with its serial becomes
+  // the saved one, also replacing an older one (e.g. an ngrok address that changed).
+  // Works before init (nothing else runs then).
   adoptConfig(config) {
-    if (!this.getConfig()) setSetting(CONFIG_KEY, config);
+    const saved = this.getConfig();
+    if (saved && saved.host === config.host && Number(saved.port) === Number(config.port) && Boolean(saved.secure) === Boolean(config.secure)) return;
+    setSetting(CONFIG_KEY, config);
   }
 
   getConfig() {

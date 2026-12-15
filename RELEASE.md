@@ -4,29 +4,27 @@
 
 | Variable | Required | Value |
 |---|---|---|
-| `LICENSE_SERVER_URL` | yes | `https://` address of the production ERPNext site with `gwt_connector` |
-| `LICENSE_PUBLIC_KEY` | yes | **GWT Settings → Public Key** on that site |
+| `FIREBASE_PROJECT_ID` | no | Firebase project with the licenses (default `gseventallysync`) |
+| `FIREBASE_API_KEY` | no | its web API key (default: the gseventallysync web app's key) |
 | `UPDATE_URL` | for auto-updates | `https://` folder where releases are uploaded |
 | `CSC_LINK`, `CSC_KEY_PASSWORD` | for signing | the code-signing certificate (`.pfx`) and its password |
 
-Without the license settings the build stops, so an unlicensed installer cannot be made by mistake.
+Before releasing, the Firestore rules in `firebase/firestore.rules` must be published in that project (see firebase/README.md).
 
 ## Steps
 
 1. Bump `"version"` in `package.json` (e.g. `1.0.0`). Auto-update only installs a higher version.
-2. Run the tests (Node 22+): `npm test`, and on a test copy of the ERPNext site
-   `bench --site <test site> run-tests --app gwt_connector`.
+2. Run the tests (Node 22+): `npm test`.
 3. Build the Windows installer on Ubuntu:
    ```bash
    sudo apt install -y osslsigncode            # once, for signing
-   LICENSE_SERVER_URL=https://erp.example.com LICENSE_PUBLIC_KEY=<public key> \
    UPDATE_URL=https://updates.example.com/whatsapp-tally-connector \
    CSC_LINK=/secure/gseven-codesign.pfx CSC_KEY_PASSWORD=… \
    npm run dist:win
    ```
    The build fetches the Windows part of the ngrok tunnel module by itself.
 4. Test the installer: `npm run test:installer` (Wine), then on a real Windows 10/11 PC:
-   - install; the License page opens; activate with a registered Tally serial (code arrives on WhatsApp / e-mail);
+   - install; the License page opens; activate with a Tally whose serial is saved in Firestore;
    - Configure Tally, connect a company, scan the WhatsApp QR;
    - WhatsApp API page: create a key, send a test message with curl; open `<address>/v1/docs`;
    - SmartScreen shows the publisher (signed build) instead of "Unknown publisher".

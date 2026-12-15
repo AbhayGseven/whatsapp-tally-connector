@@ -47,14 +47,12 @@ contextBridge.exposeInMainWorld(
     }),
     license: Object.freeze({
       get: () => invoke('license:get'),
-      activateSerial: (serial) => invoke('license:activate-serial', asString(serial)),
+      activateFromTally: (address) =>
+        invoke('license:activate-from-tally', address ? { host: asString(address.host), port: asString(String(address.port ?? '')) } : null),
       checkNow: () => invoke('license:check-now'),
       detectSerial: (address) =>
         invoke('license:detect-serial', address ? { host: asString(address.host), port: asString(String(address.port ?? '')) } : null),
       tallyAddress: () => invoke('license:tally-address'),
-      requestCode: (serial) => invoke('license:request-code', asString(serial)),
-      verifyCode: (code) => invoke('license:verify-code', asString(code)),
-      cancelCode: () => invoke('license:cancel-code'),
     }),
     status: Object.freeze({
       get: () => invoke('status:get'),

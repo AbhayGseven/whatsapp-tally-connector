@@ -25,14 +25,14 @@ export const DEFAULT_SETTINGS = Object.freeze({
   publicMode: 'ngrok', // cloudflare | ngrok | custom | off
   ngrokDomain: '', // a reserved ngrok domain (optional)
   cloudflareHostname: '', // the customer's hostname routed to this API in their Cloudflare tunnel
-  managed: false, // true: the connection settings come from ERPNext (GWT Tally Serial)
+  managed: false, // true: the connection settings are locked by the provider
   customUrl: '', // the public address of the customer's own tunnel
 });
 const SETTINGS_KEY = 'api.settings';
 export const DEFAULT_ACCOUNT_KEY = 'api.default_account';
 export const NGROK_TOKEN_KEY = 'api.ngrok_token'; // encrypted
 export const CLOUDFLARE_TOKEN_KEY = 'api.cloudflare_token'; // encrypted, this PC's own tunnel
-export const MANAGED_HASH_KEY = 'api.managed_hash'; // the ERPNext settings last applied
+export const MANAGED_HASH_KEY = 'api.managed_hash'; // the managed settings last applied
 
 export function getSettings() {
   const saved = getSetting(SETTINGS_KEY, null);

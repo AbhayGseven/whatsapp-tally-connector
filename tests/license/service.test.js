@@ -1,386 +1,384 @@
-// Licensing service against a fake license server that checks request
-// signatures and signs licenses like the ERPNext app does.
+// Licensing service against a fake Firestore REST API that applies the same rules as
+// firebase/firestore.rules (read one document, never list; a PC place is created once,
+// only on an Active serial and only up to max_pcs; nothing else can be written).
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import { LicenseService, LicenseError } from '../../electron/services/license/licenseService.js';
-import { hashMachineId, requestMessage } from '../../electron/services/license/crypto.js';
-import { DAY, payload, serverEnvelope, serverKeys, signToken } from './helpers.js';
+import { hashMachineId } from '../../electron/services/license/crypto.js';
 
-const KEY = 'GSV-ABCD-EFGH-JKLM-NPQR';
 const SERIAL = '712345678';
+const RAW_MACHINE = '11111111-2222-3333-4444-555555555555';
+const DAY_MS = 86_400_000;
+const PROJECT = 'gseventallysync';
+const DOCS = `https://firestore.googleapis.com/v1/projects/${PROJECT}/databases/(default)/documents`;
+
 let tallySerial; // what the fake Tally answers (null: Tally closed, '': no serial)
 let tallyAddresses = [];
-const RAW_MACHINE = '11111111-2222-3333-4444-555555555555';
+let clock;
+let firestore;
+let svc;
+const services = [];
 
-function fakeServer({ privateKey }, clock) {
-  const server = {
-    license: { status: 'Active', expiresInDays: 30 },
-    devices: new Map(), // id -> {publicKey, machineId, revoked}
-    requests: new Map(), // activation codes
-    apiConfig: null, // WhatsApp API settings managed in ERPNext
+// ------------------------------------------------------------ fake Firestore
+
+function toValue(v) {
+  if (v instanceof Date) return { timestampValue: v.toISOString() };
+  if (typeof v === 'boolean') return { booleanValue: v };
+  if (Number.isInteger(v)) return { integerValue: String(v) };
+  if (v === null) return { nullValue: null };
+  return { stringValue: String(v) };
+}
+const fromValue = (v) => ('integerValue' in v ? Number(v.integerValue) : 'stringValue' in v ? v.stringValue : 'booleanValue' in v ? v.booleanValue : null);
+
+function fakeFirestore() {
+  const fs = {
+    docs: new Map(), // path -> data
     calls: [],
     down: false,
-    reject: null, // { error, message } for the next call
-    envelope: serverEnvelope(privateKey), // encrypted transport
-    wire: [], // what was really sent (encrypted)
-    keyFetches: 0,
-    tamper: false, // change the next reply on the way
+    writes: [],
   };
-  const reply = (message, status = 200) => ({ status, json: async () => ({ message }) });
-  const token = (device) =>
-    signToken(
-      privateKey,
-      payload({
-        now: Math.floor(clock.now / 1000),
-        status: server.license.status,
-        expires_at: Math.floor(clock.now / 1000) + server.license.expiresInDays * DAY,
-        machine_id: device.machineId,
-        device_id: device.id,
-        tally_serial: device.tallySerial ?? null,
-      }),
-    );
-  const ok = (device) => ({
-    api_config: server.apiConfig,
-    ok: true,
-    device_id: device.id,
-    license: token(device),
-    server_time: Math.floor(clock.now / 1000),
-    next_sync_seconds: 900,
-    accounts_over_limit: false,
-    sales_contact: { phone: '+91 99999 00000', whatsapp: '919999900000', email: 'sales@example.com', message: 'Call us' },
-  });
-  const verify = (publicKey, path, init) => {
-    const h = init.headers;
-    const key = crypto.createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: publicKey }, format: 'jwk' });
-    const msg = requestMessage(path, h['X-GWT-Timestamp'], h['X-GWT-Nonce'], init.body);
-    return crypto.verify(null, msg, key, Buffer.from(h['X-GWT-Signature'], 'base64url'));
-  };
+  const reply = (status, json) => ({ status, headers: { get: (h) => (h.toLowerCase() === 'date' ? new Date(clock.now).toUTCString() : null) }, json: async () => json });
+  const denied = () => reply(403, { error: { code: 403, status: 'PERMISSION_DENIED' } });
 
-  // The real transport: the key is published signed; requests and replies are encrypted.
-  server.fetch = async (url, init) => {
-    if (server.down) throw new TypeError('fetch failed');
-    const path = url.split('.').pop();
-    if (path === 'encryption_key') {
-      server.keyFetches += 1;
-      return reply(server.envelope.published);
-    }
-    const wire = JSON.parse(init.body);
-    server.wire.push({ path, body: wire });
-    let opened;
-    try {
-      opened = server.envelope.open(wire, path);
-    } catch {
-      return reply({ ok: false, error: 'not_encrypted', message: 'old connector' }, 400);
-    }
-    const res = await server.handle(url, { ...init, body: opened.plain });
-    const { message } = await res.json();
-    let sealed = server.envelope.seal(opened.replyKey, path, message);
-    if (server.tamper) {
-      server.tamper = false;
-      const ct = Buffer.from(sealed.ct, 'base64url');
-      ct[0] ^= 1;
-      sealed = { ...sealed, ct: ct.toString('base64url') };
-    }
-    return { status: res.status, json: async () => ({ message: sealed }) };
-  };
+  // The rules (firebase/firestore.rules), for one new PC place.
+  function mayCreatePlace(path, data, transforms) {
+    const m = /^serials\/(\d+)\/pcs\/([^/]+)$/.exec(path);
+    if (!m) return false;
+    const serial = fs.docs.get(`serials/${m[1]}`);
+    if (!serial || !/^[1-9][0-9]?$/.test(m[2])) return false;
+    if (Number(m[2]) > (serial.max_pcs ?? 1)) return false;
+    if ((serial.status ?? '') !== 'Active') return false;
+    const keys = [...Object.keys(data), ...transforms.map((t) => t.fieldPath)];
+    if (!keys.every((k) => ['machine', 'pc_name', 'app_version', 'activated_at'].includes(k))) return false;
+    if (!/^[0-9a-f]{64}$/.test(data.machine ?? '')) return false;
+    if (String(data.pc_name ?? '').length > 100 || String(data.app_version ?? '').length > 40) return false;
+    return transforms.some((t) => t.fieldPath === 'activated_at' && t.setToServerValue === 'REQUEST_TIME');
+  }
 
-  server.handle = async (url, init) => {
-    const path = url.split('.').pop();
-    const body = JSON.parse(init.body.toString());
-    server.calls.push({ url, path, body, headers: init.headers });
-    if (server.down) throw new TypeError('fetch failed');
-    if (server.reject) {
-      const r = server.reject;
-      server.reject = null;
-      return reply({ ok: false, ...r }, 400);
+  fs.fetch = async (url, init = {}) => {
+    fs.calls.push({ url, method: init.method });
+    if (fs.down) throw new TypeError('fetch failed');
+    const clean = url.split('?')[0];
+    if (init.method === 'POST' && clean.endsWith('/documents:commit')) {
+      const [write] = JSON.parse(init.body).writes;
+      const path = decodeURIComponent(write.update.name.split('/documents/')[1]);
+      const data = Object.fromEntries(Object.entries(write.update.fields).map(([k, v]) => [k, fromValue(v)]));
+      if (write.currentDocument?.exists !== false) return denied(); // only "create" is allowed
+      if (!mayCreatePlace(path, data, write.updateTransforms ?? [])) return denied();
+      if (fs.docs.has(path)) return reply(409, { error: { code: 409, status: 'ALREADY_EXISTS' } });
+      fs.docs.set(path, { ...data, activated_at: new Date(clock.now) });
+      fs.writes.push(path);
+      return reply(200, { writeResults: [{}] });
     }
-    if (path === 'request_code') {
-      if (!verify(body.public_key, 'request_code', init)) return reply({ ok: false, error: 'bad_signature' }, 401);
-      if (body.tally_serial !== SERIAL) return reply({ ok: false, error: 'serial_not_registered', message: 'This Tally serial number is not registered with us.' }, 404);
-      const id = `act_${server.requests.size + 1}`;
-      server.requests.set(id, { publicKey: body.public_key, machineId: body.machine_id, code: '482913', status: 'Pending' });
-      return reply({ ok: true, request_id: id, sent_to: ['WhatsApp ********3210', 'E-mail r***@example.com'], expires_in: 600, resend_after: 60 });
-    }
-    if (path === 'verify_code') {
-      const req = server.requests.get(body.request_id);
-      if (!req) return reply({ ok: false, error: 'request_not_found', message: 'Request a new code.' }, 404);
-      if (!verify(req.publicKey, 'verify_code', init)) return reply({ ok: false, error: 'bad_signature' }, 401);
-      if (req.status !== 'Pending') return reply({ ok: false, error: 'code_used', message: 'Request a new code.' }, 410);
-      if (body.code !== req.code) return reply({ ok: false, error: 'wrong_code', message: 'The code is not right. 4 tries left.' }, 401);
-      req.status = 'Used';
-      const device = { id: `dev${server.devices.size + 1}`, publicKey: req.publicKey, machineId: req.machineId, tallySerial: SERIAL };
-      server.devices.set(device.id, device);
-      return reply(ok(device));
-    }
-    if (path === 'activate_serial') {
-      if (!verify(body.public_key, 'activate_serial', init)) return reply({ ok: false, error: 'bad_signature' }, 401);
-      if (body.tally_serial !== SERIAL) return reply({ ok: false, error: 'serial_not_registered', message: 'This Tally serial number is not registered with us.' }, 404);
-      const device = { id: `dev${server.devices.size + 1}`, publicKey: body.public_key, machineId: body.machine_id, tallySerial: SERIAL };
-      server.devices.set(device.id, device);
-      return reply(ok(device));
-    }
-    if (path === 'activate') {
-      if (!verify(body.public_key, 'activate', init)) return reply({ ok: false, error: 'bad_signature' }, 401);
-      if (body.license_key !== KEY) return reply({ ok: false, error: 'invalid_license', message: 'Key not valid.' }, 404);
-      const device = { id: `dev${server.devices.size + 1}`, publicKey: body.public_key, machineId: body.machine_id };
-      server.devices.set(device.id, device);
-      return reply(ok(device));
-    }
-    const device = server.devices.get(init.headers['X-GWT-Device']);
-    if (!device) return reply({ ok: false, error: 'unknown_device', message: 'Not activated.' }, 401);
-    if (!verify(device.publicKey, 'sync', init)) return reply({ ok: false, error: 'bad_signature' }, 401);
-    if (device.revoked) return reply({ ok: false, error: 'device_revoked', message: 'PC removed.' }, 403);
-    return reply(ok(device));
+    if (init.method !== 'GET' || !clean.startsWith(`${DOCS}/`)) return denied();
+    const path = decodeURIComponent(clean.slice(DOCS.length + 1));
+    const parts = path.split('/');
+    if (parts.length % 2 !== 0) return denied(); // listing a collection: never allowed
+    const readable = /^serials\/\d+$/.test(path) || /^serials\/\d+\/pcs\/[^/]+$/.test(path) || path === 'public/settings';
+    if (!readable) return denied();
+    const data = fs.docs.get(path);
+    if (!data) return reply(404, { error: { code: 404, status: 'NOT_FOUND' } });
+    return reply(200, { name: path, fields: Object.fromEntries(Object.entries(data).map(([k, v]) => [k, toValue(v)])) });
   };
-  return server;
+  return fs;
 }
 
-let svc;
-let server;
-let clock;
-let store;
-let changes;
-const keys = serverKeys();
+const serial = () => firestore.docs.get(`serials/${SERIAL}`);
+const editSerial = (patch) => firestore.docs.set(`serials/${SERIAL}`, { ...serial(), ...patch });
 
-function makeService({ config } = {}) {
+// ------------------------------------------------------------------- PCs
+
+function makeService({ machine = RAW_MACHINE, store = new Map(), config, foreignKeys = false } = {}) {
   const s = new LicenseService();
+  s.store = store;
   s.init({
-    config: config ?? { configured: true, serverUrl: 'https://erp.example.com', publicKey: keys.publicKey, devBypass: false },
+    config: config ?? { configured: true, projectId: PROJECT, apiKey: 'AIzaSyExampleExampleExample12345', untrustedCertificates: false, devBypass: false },
     store: {
       get: (k) => (store.has(k) ? structuredClone(store.get(k)) : null),
       set: (k, v) => store.set(k, structuredClone(v)),
       delete: (k) => store.delete(k),
     },
-    encrypt: async (t) => `enc:${Buffer.from(t).toString('base64')}`,
-    decrypt: async (c) => Buffer.from(c.slice(4), 'base64').toString(),
-    readMachineId: async () => RAW_MACHINE,
+    // like safeStorage: only this PC can decrypt what it encrypted
+    encrypt: async (t) => `enc:${machine}:${Buffer.from(t).toString('base64')}`,
+    decrypt: async (c) => {
+      const [, owner, data] = c.split(':');
+      if (owner !== machine || foreignKeys) throw new Error('cannot decrypt');
+      return Buffer.from(data, 'base64').toString();
+    },
+    readMachineId: async () => machine,
     readTallySerial: async (address) => {
       tallyAddresses.push(address);
       if (tallySerial === null) throw new Error('Cannot reach Tally at http://192.168.1.10:9000. Check that Tally is open.');
       return tallySerial;
     },
-    fetch: (...a) => server.fetch(...a),
+    fetch: (...a) => firestore.fetch(...a),
     now: () => clock.now,
-    appInfo: { version: '0.3.0', pcName: 'OFFICE-PC', os: 'Windows_NT 10' },
-    getAccounts: () => [{ id: 'a1', label: 'Sales', phoneNumber: '919800000001', status: 'connected' }],
+    appInfo: { version: '0.3.0', pcName: `PC-${machine.slice(0, 4)}`, os: 'Windows_NT 10' },
+    getAccounts: () => [
+      { id: 'a1', status: 'connected' },
+      { id: 'a2', status: 'connected' },
+      { id: 'a3', status: 'connected' },
+    ],
   });
-  s.on('change', (v) => changes.push(v));
+  services.push(s);
   return s;
 }
 
 beforeEach(() => {
   tallySerial = SERIAL;
   tallyAddresses = [];
-  clock = { now: 1_800_000_000_000 };
-  store = new Map();
-  changes = [];
-  server = fakeServer(keys, clock);
+  clock = { now: Date.UTC(2027, 0, 15, 6, 0, 0) }; // 2027-01-15 11:30 India
+  firestore = fakeFirestore();
+  firestore.docs.set(`serials/${SERIAL}`, {
+    status: 'Active', customer_name: 'Test Traders', plan: 'Yearly', plan_start_date: '2026-12-12', plan_end_date: '2027-12-11',
+    max_pcs: 1, max_whatsapp_accounts: 2, api_enabled: true, daily_message_limit: 500,
+  });
+  firestore.docs.set('public/settings', { sales_phone: '+91 99999 00000', sales_email: 'sales@example.com', sales_message: 'Call us to renew.' });
   svc = makeService();
 });
-afterEach(() => svc.stop());
+afterEach(() => {
+  for (const s of services.splice(0)) s.stop();
+});
+
+// ---------------------------------------------------------------- activation
 
 test('not activated at first: locked, nothing sent', async () => {
   await svc.start();
   assert.equal(svc.isUsable(), false);
   assert.equal(svc.view().state, 'not_activated');
-  assert.equal(server.calls.length, 0);
+  assert.equal(firestore.calls.length, 0);
 });
 
-test('activate with a loosely typed key: usable, key stored encrypted, PC info sent', async () => {
+test('a registered serial with a current plan activates this PC from Tally', async () => {
   await svc.start();
-  const view = await svc.activate('gsv abcd efgh jklm npqr');
+  const view = await svc.activateFromTally({ host: '192.168.1.10', port: '9000' });
   assert.equal(view.state, 'active');
   assert.equal(view.usable, true);
   assert.equal(view.customerName, 'Test Traders');
-  assert.equal(view.licenseKey, 'GSV-ABCD-••••-••••-NPQR');
-  assert.equal(view.salesContact.email, 'sales@example.com');
+  assert.equal(view.plan, 'Yearly');
+  assert.equal(view.licenseKey, SERIAL);
+  assert.equal(view.expiryDate, '2027-12-11');
   assert.equal(svc.maxWhatsappAccounts(), 2);
-  const call = server.calls[0];
-  assert.equal(call.body.license_key, KEY);
-  assert.equal(call.body.machine_id, hashMachineId(RAW_MACHINE), 'only the hash leaves the PC');
-  assert.equal(call.body.pc_name, 'OFFICE-PC');
-  assert.equal(call.body.accounts[0].phone, '919800000001');
-  assert.match(store.get('license.device_key'), /^enc:/, 'private key stored encrypted');
-  assert.ok(changes.some((v) => v.usable));
+  assert.equal(svc.apiEnabled(), true);
+  assert.equal(svc.dailyMessageLimit(), 500);
+  assert.equal(view.salesContact.phone, '+91 99999 00000');
+  assert.equal(view.accountsOverLimit, true, '3 connected numbers, plan allows 2');
+  assert.deepEqual(tallyAddresses.at(-1), { host: '192.168.1.10', port: '9000' }, 'read from the Tally at that address');
+  const place = firestore.docs.get(`serials/${SERIAL}/pcs/1`);
+  assert.equal(place.machine, hashMachineId(RAW_MACHINE), 'only the hash of the machine id leaves the PC');
+  assert.equal(place.pc_name, 'PC-1111');
+  assert.ok(place.activated_at instanceof Date);
+  assert.match(svc.store.get('license.record'), /^enc:/, 'the record is kept encrypted');
 });
 
-test('wrong key: clear error, still locked', async () => {
+test('restart: the saved record is used offline', async () => {
   await svc.start();
-  await assert.rejects(svc.activate('GSV-AAAA-BBBB-CCCC-DDDD'), (e) => e instanceof LicenseError && /not valid/.test(e.message));
-  await assert.rejects(svc.activate('hello'), LicenseError);
-  assert.equal(svc.isUsable(), false);
-});
-
-test('restart: stored license is used offline, and a check refreshes it', async () => {
-  await svc.start();
-  await svc.activate(KEY);
+  await svc.activateSerial(SERIAL);
   svc.stop();
-
-  server.down = true;
-  svc = makeService();
-  await svc.start();
-  assert.equal(svc.isUsable(), true, 'works offline from the signed license');
-
-  server.down = false;
-  await svc.checkNow();
-  assert.equal(server.calls.at(-1).path, 'sync');
-  assert.equal(server.calls.at(-1).headers['X-GWT-Device'], 'dev1');
-  assert.equal(svc.view().lastError, null);
+  firestore.down = true;
+  const again = makeService({ store: svc.store });
+  await again.start();
+  assert.equal(again.view().state, 'active');
 });
 
-test('expiry from the server locks; renewal unlocks', async () => {
+test('an unregistered serial is refused and nothing is saved', async () => {
   await svc.start();
-  await svc.activate(KEY);
-
-  server.license.status = 'Expired';
-  await svc.checkNow();
-  assert.equal(svc.view().state, 'expired');
-  assert.equal(svc.isUsable(), false);
-
-  server.license.status = 'Active';
-  await svc.checkNow();
-  assert.equal(svc.isUsable(), true);
+  tallySerial = '799999999';
+  await assert.rejects(svc.activateFromTally(null), /not registered with us\. Please contact our sales team \(\+91 99999 00000\)/);
+  assert.equal(svc.view().state, 'not_activated');
+  assert.equal(firestore.writes.length, 0);
+  assert.equal(svc.store.has('license.record'), false);
 });
 
-test('suspended', async () => {
+test('blocked, no end date, not started, expired: refused with the reason', async () => {
   await svc.start();
-  await svc.activate(KEY);
-  server.license.status = 'Suspended';
-  await svc.checkNow();
-  assert.equal(svc.view().state, 'suspended');
+  editSerial({ status: 'Blocked' });
+  await assert.rejects(svc.activateSerial(SERIAL), /blocked/);
+  editSerial({ status: 'Active', plan_end_date: null });
+  await assert.rejects(svc.activateSerial(SERIAL), /no active subscription/);
+  editSerial({ plan_end_date: '2027-12-11', plan_start_date: '2027-02-01' });
+  await assert.rejects(svc.activateSerial(SERIAL), /no active subscription/);
+  editSerial({ plan_start_date: '2026-01-01', plan_end_date: '2027-01-14' });
+  await assert.rejects(svc.activateSerial(SERIAL), /This subscription has expired\. Call us to renew\./);
+  assert.equal(firestore.writes.length, 0, 'no PC place was taken');
 });
 
-test('offline too long locks; coming back online unlocks', async () => {
+test('only status, plan dates and daily limit are needed; the rest has defaults', async () => {
+  firestore.docs.set(`serials/${SERIAL}`, { status: 'Active', plan_start_date: '2026-12-12', plan_end_date: '2027-12-11', daily_message_limit: 100 });
   await svc.start();
-  await svc.activate(KEY);
-  server.down = true;
-  clock.now += 4 * DAY * 1000; // grace is 3 days
+  const view = await svc.activateSerial(SERIAL);
+  assert.equal(view.state, 'active');
+  assert.equal(view.customerName, null);
+  assert.equal(view.plan, null);
+  assert.equal(svc.maxWhatsappAccounts(), 1);
+  assert.equal(svc.apiEnabled(), true);
+  assert.equal(svc.dailyMessageLimit(), 100);
+  const second = makeService({ machine: '22222222-0000' });
+  await second.start();
+  await assert.rejects(second.activateSerial(SERIAL), /already used on 1 PC/);
+});
+
+test('a serial without status is not active', async () => {
+  firestore.docs.set(`serials/${SERIAL}`, { plan_start_date: '2026-12-12', plan_end_date: '2027-12-11', daily_message_limit: 0 });
+  await svc.start();
+  await assert.rejects(svc.activateSerial(SERIAL), /not active/);
+});
+
+test('api_enabled false turns the WhatsApp API off', async () => {
+  editSerial({ api_enabled: false });
+  await svc.start();
+  await svc.activateSerial(SERIAL);
+  assert.equal(svc.apiEnabled(), false);
+});
+
+test('dates picked in the Firebase console (timestamps) work', async () => {
+  editSerial({ plan_end_date: new Date('2027-12-10T18:30:00Z') }); // 2027-12-11 00:00 India
+  await svc.start();
+  assert.equal((await svc.activateSerial(SERIAL)).expiryDate, '2027-12-11');
+});
+
+test('Max PCs: a second PC is refused, the same PC again keeps its place, more PCs allow it', async () => {
+  await svc.start();
+  await svc.activateSerial(SERIAL);
+  const second = makeService({ machine: '22222222-0000' });
+  await second.start();
+  await assert.rejects(second.activateSerial(SERIAL), /already used on 1 PC\(s\)\. Ask sales to reset it/);
+  const reinstall = makeService(); // same PC, fresh install
+  await reinstall.start();
+  assert.equal((await reinstall.activateSerial(SERIAL)).state, 'active');
+  assert.equal(firestore.writes.length, 1, 'the PC kept its place');
+  editSerial({ max_pcs: 2 });
+  assert.equal((await second.activateSerial(SERIAL)).state, 'active');
+  assert.equal(firestore.docs.get(`serials/${SERIAL}/pcs/2`).machine, hashMachineId('22222222-0000'));
+});
+
+test('the rules stop tricks: places above Max PCs, overwriting a place, listing serials', async () => {
+  const create = (path, fields, transforms = [{ fieldPath: 'activated_at', setToServerValue: 'REQUEST_TIME' }]) =>
+    firestore.fetch(`${DOCS}:commit`, {
+      method: 'POST',
+      body: JSON.stringify({ writes: [{ update: { name: `projects/${PROJECT}/databases/(default)/documents/${path}`, fields }, currentDocument: { exists: false }, updateTransforms: transforms }] }),
+    });
+  const machine = { stringValue: 'a'.repeat(64) };
+  assert.equal((await create(`serials/${SERIAL}/pcs/2`, { machine })).status, 403, 'above max_pcs');
+  assert.equal((await create(`serials/${SERIAL}/pcs/1`, { machine })).status, 200);
+  assert.equal((await create(`serials/${SERIAL}/pcs/1`, { machine })).status, 409, 'a place is never overwritten');
+  assert.equal((await create(`serials/${SERIAL}/pcs/9`, { machine, max_pcs: { integerValue: '9' } })).status, 403);
+  assert.equal((await create(`serials/999`, { machine })).status, 403, 'serials cannot be written');
+  assert.equal((await firestore.fetch(`${DOCS}/serials`, { method: 'GET' })).status, 403, 'serials cannot be listed');
+  assert.equal((await firestore.fetch(`${DOCS}/serials/${SERIAL}/pcs`, { method: 'GET' })).status, 403);
+});
+
+// ------------------------------------------------------------------- checks
+
+test('end date passed: locked; a renewal (new end date) unlocks at the next check', async () => {
+  await svc.start();
+  await svc.activateSerial(SERIAL);
+  editSerial({ plan_end_date: '2027-01-14' });
+  assert.equal((await svc.checkNow()).state, 'expired');
+  assert.match(svc.view().lastError, /expired/);
+  editSerial({ plan_end_date: '2028-01-14' });
+  const view = await svc.checkNow();
+  assert.equal(view.state, 'active');
+  assert.equal(view.expiryDate, '2028-01-14');
+  assert.equal(view.lastError, null);
+});
+
+test('the plan ends at the end of its end date even without a check', async () => {
+  editSerial({ plan_end_date: '2027-01-16' });
+  await svc.start();
+  await svc.activateSerial(SERIAL);
+  firestore.down = true;
+  clock.now = Date.UTC(2027, 0, 16, 18, 29); // 23:59 India
+  svc.stop();
+  const later = makeService({ store: svc.store });
+  await later.start();
+  assert.equal(later.view().state, 'active');
+  clock.now = Date.UTC(2027, 0, 16, 18, 30);
+  later.stop();
+  const after = makeService({ store: svc.store });
+  await after.start();
+  assert.equal(after.view().state, 'expired');
+});
+
+test('blocked while in use: suspended; unblocked: active', async () => {
+  await svc.start();
+  await svc.activateSerial(SERIAL);
+  editSerial({ status: 'Blocked' });
+  assert.equal((await svc.checkNow()).state, 'suspended');
+  editSerial({ status: 'Active' });
+  assert.equal((await svc.checkNow()).state, 'active');
+});
+
+test('PC reset (its place deleted in the console): the PC forgets and can activate again', async () => {
+  await svc.start();
+  await svc.activateSerial(SERIAL);
+  firestore.docs.delete(`serials/${SERIAL}/pcs/1`);
+  const view = await svc.checkNow();
+  assert.equal(view.state, 'not_activated');
+  assert.match(view.lastError, /removed from the license/);
+  assert.equal((await svc.activateSerial(SERIAL)).state, 'active');
+});
+
+test('the place given to another PC, or the serial deleted: this PC is removed', async () => {
+  await svc.start();
+  await svc.activateSerial(SERIAL);
+  firestore.docs.set(`serials/${SERIAL}/pcs/1`, { machine: 'b'.repeat(64) });
+  assert.equal((await svc.checkNow()).state, 'not_activated');
+  firestore.docs.delete(`serials/${SERIAL}/pcs/1`);
+  await svc.activateSerial(SERIAL);
+  firestore.docs.delete(`serials/${SERIAL}`);
+  assert.equal((await svc.checkNow()).state, 'not_activated');
+});
+
+test('offline longer than 3 days locks; coming back online unlocks', async () => {
+  await svc.start();
+  await svc.activateSerial(SERIAL);
+  firestore.down = true;
+  clock.now += 3 * DAY_MS - 60_000;
+  await svc.checkNow();
+  assert.equal(svc.view().state, 'active');
+  assert.match(svc.view().lastError, /internet/);
+  clock.now += 120_000;
   await svc.checkNow();
   assert.equal(svc.view().state, 'offline');
-  assert.match(svc.view().lastError, /Cannot reach/);
-  server.down = false;
-  await svc.checkNow();
-  assert.equal(svc.isUsable(), true);
+  firestore.down = false;
+  assert.equal((await svc.checkNow()).state, 'active');
 });
 
-test('clock set back locks until a check succeeds', async () => {
+test('clock set back: locked until a check gets the real time', async () => {
   await svc.start();
-  await svc.activate(KEY);
-  server.down = true;
-  clock.now -= 2 * 3600 * 1000;
-  await svc.checkNow().catch(() => {});
-  assert.equal(svc.view().state, 'clock_error');
-  server.down = false;
-  await svc.checkNow();
-  assert.equal(svc.isUsable(), true, 'server accepted the time: clock is fine again');
-});
-
-test('PC removed by sales: license forgotten, activation needed', async () => {
-  await svc.start();
-  await svc.activate(KEY);
-  server.devices.get('dev1').revoked = true;
-  await svc.checkNow();
-  assert.equal(svc.view().state, 'not_activated');
-  assert.equal(svc.view().lastError, 'PC removed.');
-  assert.equal(store.has('license.device_key'), false);
-});
-
-test('a reply signed with another key is not accepted', async () => {
-  await svc.start();
-  await svc.activate(KEY);
-  const before = store.get('license.token');
-  const realFetch = server.fetch;
-  const impostor = fakeServer(serverKeys(), clock);
-  impostor.devices = server.devices;
-  impostor.envelope = server.envelope; // even with the encryption key, the license signature gives it away
-  server.fetch = impostor.fetch;
-  await svc.checkNow();
-  assert.equal(store.get('license.token'), before, 'forged license ignored');
-  assert.match(svc.view().lastError, /could not be verified/);
-  server.fetch = realFetch;
-});
-
-test('a license copied to another PC is invalid', async () => {
-  await svc.start();
-  await svc.activate(KEY);
+  await svc.activateSerial(SERIAL);
+  const real = clock.now;
+  clock.now = real - 2 * 3600_000;
   svc.stop();
-  const other = new LicenseService();
-  other.init({ ...svcDeps(), readMachineId: async () => 'another-machine' });
-  await other.start();
-  assert.equal(other.view().state, 'invalid');
-  other.stop();
+  const s = makeService({ store: svc.store });
+  await s.start();
+  assert.equal(s.view().state, 'clock_error');
+  clock.now = real;
+  assert.equal((await s.checkNow()).state, 'active');
 });
 
-test('development build without settings: unlocked, no server calls', async () => {
-  svc = makeService({ config: { configured: false, serverUrl: null, publicKey: null, devBypass: true } });
+test('a license copied to another PC does not work there', async () => {
   await svc.start();
-  assert.equal(svc.view().state, 'dev');
-  assert.equal(svc.isUsable(), true);
-  await assert.rejects(svc.activate(KEY), LicenseError);
-  assert.equal(server.calls.length, 0);
+  await svc.activateSerial(SERIAL);
+  const copy = makeService({ machine: '33333333-0000', store: new Map(svc.store) });
+  firestore.down = true;
+  await copy.start();
+  assert.equal(copy.view().state, 'invalid');
+  assert.equal(copy.isUsable(), false);
 });
-
-test('packaged build without settings: locked', async () => {
-  svc = makeService({ config: { configured: false, serverUrl: null, publicKey: null, devBypass: false } });
-  await svc.start();
-  assert.equal(svc.view().state, 'not_configured');
-  assert.equal(svc.isUsable(), false);
-});
-
-function svcDeps() {
-  return {
-    config: { configured: true, serverUrl: 'https://erp.example.com', publicKey: keys.publicKey, devBypass: false },
-    store: { get: (k) => store.get(k) ?? null, set: (k, v) => store.set(k, v), delete: (k) => store.delete(k) },
-    encrypt: async (t) => t,
-    decrypt: async (c) => c,
-    fetch: (...a) => server.fetch(...a),
-    now: () => clock.now,
-  };
-}
 
 // ------------------------------------------------------------------ Tally serial
 
-test('activation by Tally serial: code to the owner, then a license bound to that serial', async () => {
-  await svc.start();
-  assert.equal(await svc.detectTallySerial(), SERIAL);
-  const sent = await svc.requestCode('7123-45678');
-  assert.deepEqual(sent.pendingCode.sentTo, ['WhatsApp ********3210', 'E-mail r***@example.com']);
-  assert.equal(sent.usable, false);
-  await assert.rejects(svc.verifyCode('111111'), /not right/);
-  const view = await svc.verifyCode('482 913');
-  assert.equal(view.state, 'active');
-  assert.equal(view.tallySerial, SERIAL);
-  assert.equal(view.pendingCode, null);
-  assert.match(store.get('license.device_key'), /^enc:/);
-  const call = server.calls.find((c) => c.path === 'request_code');
-  assert.equal(call.body.tally_serial, SERIAL);
-  assert.equal(call.body.machine_id, hashMachineId(RAW_MACHINE));
-});
-
-test('unknown serial: clear message, nothing pending', async () => {
-  await svc.start();
-  await assert.rejects(svc.requestCode('799999999'), /not registered/);
-  assert.equal(svc.view().pendingCode, null);
-  await assert.rejects(svc.verifyCode('482913'), /Request an activation code first/);
-  await assert.rejects(svc.requestCode('12ab'), LicenseError);
-});
-
 test('a different Tally locks the license; a closed Tally does not', async () => {
   await svc.start();
-  await svc.requestCode(SERIAL);
-  await svc.verifyCode('482913');
-
-  tallySerial = null; // Tally closed
+  await svc.activateSerial(SERIAL);
+  tallySerial = null;
   await svc.checkNow();
   assert.equal(svc.isUsable(), true, 'Tally not reachable: keeps working');
-
-  tallySerial = '799999999'; // another Tally
+  tallySerial = '799999999';
   await svc.checkNow();
   assert.equal(svc.view().state, 'tally_mismatch');
-  assert.equal(svc.isUsable(), false);
-  assert.equal(server.calls.at(-1).body.tally_serial, '799999999', 'the server is told which Tally this PC sees');
-
   tallySerial = SERIAL;
   await svc.checkNow();
   assert.equal(svc.isUsable(), true);
@@ -389,9 +387,7 @@ test('a different Tally locks the license; a closed Tally does not', async () =>
 test('read from Tally at the address typed on the License page; failures say why', async () => {
   await svc.start();
   assert.equal(await svc.detectTallySerial({ host: '192.168.1.10', port: '9000' }), SERIAL);
-  assert.deepEqual(tallyAddresses.at(-1), { host: '192.168.1.10', port: '9000' });
   assert.equal(svc.view().tallySerialSeen, SERIAL);
-
   tallySerial = null;
   await assert.rejects(svc.detectTallySerial({ host: '192.168.1.10', port: '9000' }), (e) => e instanceof LicenseError && /Cannot reach Tally/.test(e.message));
   tallySerial = '';
@@ -399,78 +395,53 @@ test('read from Tally at the address typed on the License page; failures say why
   assert.equal(svc.view().tallySerialSeen, SERIAL, 'a failed read keeps the last serial seen');
 });
 
-test('WhatsApp API settings managed in ERPNext arrive with the license', async () => {
+test('Tally cannot be read: nothing is sent and the PC stays not activated', async () => {
   await svc.start();
-  const seen = [];
-  svc.on('api-config', (c) => seen.push(c));
-  server.apiConfig = { managed: true, port: 3000, publicMode: 'cloudflare' };
-  await svc.activate(KEY);
-  server.apiConfig = null;
-  await svc.checkNow();
-  assert.deepEqual(seen, [{ managed: true, port: 3000, publicMode: 'cloudflare' }, null]);
-});
-
-// ------------------------------------------------- activation by Tally serial alone
-
-test('the Tally serial alone activates this PC', async () => {
-  await svc.start();
-  const view = await svc.activateSerial('7123-45678');
-  assert.equal(view.state, 'active');
-  assert.equal(view.usable, true);
-  assert.equal(view.tallySerial, SERIAL);
-  const call = server.calls.find((c) => c.path === 'activate_serial');
-  assert.equal(call.body.tally_serial, SERIAL);
-  assert.equal(call.body.machine_id, hashMachineId(RAW_MACHINE), 'only the hash leaves the PC');
-  assert.ok(!server.calls.some((c) => ['request_code', 'verify_code', 'activate'].includes(c.path)), 'no code, no key');
-  await svc.checkNow();
-  assert.equal(server.calls.at(-1).path, 'sync');
-});
-
-test('a serial that is not registered says so, and nothing is saved', async () => {
-  await svc.start();
-  await assert.rejects(svc.activateSerial('799999999'), (e) => e instanceof LicenseError && /not registered/.test(e.message));
-  await assert.rejects(svc.activateSerial('abc'), /digits only/);
-  assert.equal(svc.view().state, 'not_activated');
-  assert.equal(store.get('license.device_id'), undefined);
-});
-
-// ----------------------------------------------------------- encrypted transport
-
-test('requests and replies are encrypted on the wire', async () => {
-  await svc.start();
-  await svc.activateSerial(SERIAL);
-  await svc.checkNow();
-  assert.equal(server.keyFetches, 1, 'the server key is fetched once');
-  for (const { body } of server.wire) {
-    assert.deepEqual(Object.keys(body).sort(), ['ct', 'epk', 'iv', 'v']);
-    const text = JSON.stringify(body);
-    assert.ok(!text.includes(SERIAL) && !text.includes(hashMachineId(RAW_MACHINE)), 'nothing readable is sent');
-  }
-  assert.notEqual(server.wire[0].body.epk, server.wire[1].body.epk, 'a new key for every request');
-});
-
-test('a reply changed on the way is refused', async () => {
-  await svc.start();
-  server.tamper = true;
-  await assert.rejects(svc.activateSerial(SERIAL), (e) => e instanceof LicenseError && /could not be verified/.test(e.message));
+  tallySerial = null;
+  await assert.rejects(svc.activateFromTally(null), /Cannot reach Tally/);
+  assert.equal(firestore.calls.length, 0, 'Firestore is not asked');
   assert.equal(svc.view().state, 'not_activated');
 });
 
-test('a server key not signed by our license server is refused', async () => {
-  const impostor = serverKeys();
-  server.envelope = serverEnvelope(impostor.privateKey);
+test('a project that is not set up (requests refused) is not mistaken for "not registered"', async () => {
   await svc.start();
-  await assert.rejects(svc.activateSerial(SERIAL), (e) => e instanceof LicenseError && /could not be verified/.test(e.message));
-  assert.equal(server.wire.length, 0, 'nothing is sent to an unverified server');
+  const real = firestore.fetch;
+  firestore.fetch = async () => ({ status: 403, headers: { get: () => null }, json: async () => ({ error: { status: 'PERMISSION_DENIED' } }) });
+  await assert.rejects(svc.activateSerial(SERIAL), /not available right now/);
+  firestore.fetch = real;
 });
 
-test('a request the server cannot read: the key is fetched again next time', async () => {
+test('Firestore unreachable during activation: says so, not activated', async () => {
   await svc.start();
-  await svc.activateSerial(SERIAL);
-  server.envelope = serverEnvelope(keys.privateKey); // the server's encryption key changed
-  await svc.checkNow();
-  assert.match(svc.view().lastError, /could not read/);
-  await svc.checkNow();
-  assert.equal(svc.view().lastError, null);
-  assert.equal(server.keyFetches, 2);
+  firestore.down = true;
+  await assert.rejects(svc.activateSerial(SERIAL), /Cannot reach the license server/);
+  assert.equal(svc.view().state, 'not_activated');
+});
+
+// ------------------------------------------------------------------ builds
+
+test('development build without settings: unlocked, nothing sent', async () => {
+  const dev = makeService({ config: { configured: false, projectId: null, apiKey: null, untrustedCertificates: false, devBypass: true } });
+  await dev.start();
+  assert.equal(dev.isUsable(), true);
+  assert.equal(dev.view().state, 'dev');
+  assert.equal(firestore.calls.length, 0);
+});
+
+test('packaged build without settings, or trusting extra certificates: locked', async () => {
+  const none = makeService({ config: { configured: false, projectId: null, apiKey: null, untrustedCertificates: false, devBypass: false } });
+  await none.start();
+  assert.equal(none.view().state, 'not_configured');
+  const mitm = makeService({ config: { configured: true, projectId: PROJECT, apiKey: null, untrustedCertificates: true, devBypass: false } });
+  await mitm.start();
+  assert.equal(mitm.view().state, 'invalid');
+  await assert.rejects(mitm.activateSerial(SERIAL), /extra certificates/);
+});
+
+test('the old ERPNext license data is removed on start', async () => {
+  svc.store.set('license.token', 'x');
+  svc.store.set('license.device_key', 'y');
+  await svc.start();
+  assert.equal(svc.store.has('license.token'), false);
+  assert.equal(svc.store.has('license.device_key'), false);
 });

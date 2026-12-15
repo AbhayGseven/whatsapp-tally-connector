@@ -1,87 +1,67 @@
-// Licensing: when the connector may run, from the server-signed license alone.
+// The license decision from the last confirmed record (pure).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateLicense, ROLLBACK_TOLERANCE_S } from '../../electron/services/license/evaluate.js';
-import { DAY, payload, serverKeys, signToken } from './helpers.js';
+import { evaluateLicense } from '../../electron/services/license/evaluate.js';
+import { endOfDay } from '../../electron/services/license/dates.js';
 
-const { privateKey, publicKey } = serverKeys();
-const now = 1_800_000_000;
-const machineId = 'm'.repeat(64);
-const evaluate = (overrides = {}, opts = {}) =>
-  evaluateLicense({
-    token: signToken(privateKey, payload({ now, ...overrides })),
-    publicKey,
-    machineId,
-    now,
-    ...opts,
-  });
+const DAY = 86_400;
+const NOW = Date.UTC(2027, 0, 15, 6) / 1000; // 2027-01-15 11:30 India
+const record = (o = {}) => ({
+  v: 1, serial: '784525671', machine: 'm1', status: 'Active', customerName: 'Test Traders', plan: 'Yearly',
+  startDate: '2026-12-12', endDate: '2027-12-11', maxPcs: 1, maxWhatsappAccounts: 2, apiEnabled: true,
+  dailyMessageLimit: 0, checkedAt: NOW, slot: 1, ...o,
+});
+const run = (o = {}, args = {}) => evaluateLicense({ record: record(o), machineId: 'm1', now: NOW, ...args });
 
-test('active license is usable with days left', () => {
-  const r = evaluate();
+test('active: usable, with the plan details', () => {
+  const r = run();
   assert.equal(r.state, 'active');
   assert.equal(r.usable, true);
-  assert.equal(r.daysLeft, 30);
-  assert.equal(r.warning, false);
   assert.equal(r.license.customerName, 'Test Traders');
   assert.equal(r.license.maxWhatsappAccounts, 2);
+  assert.equal(r.license.expiresAt, endOfDay('2027-12-11'));
+  assert.equal(r.warning, false);
 });
 
-test('trial, and a warning in the last 7 days', () => {
-  assert.equal(evaluate({ status: 'Trial' }).state, 'trial');
-  const r = evaluate({ expires_at: now + 5 * DAY });
+test('no record: not activated; another PC or damaged: invalid', () => {
+  assert.equal(evaluateLicense({ record: null, machineId: 'm1', now: NOW }).state, 'not_activated');
+  assert.equal(run({}, { machineId: 'm2' }).state, 'invalid');
+  assert.equal(run({ v: 2 }).state, 'invalid');
+});
+
+test('valid through the whole end date (India time), expired after', () => {
+  const end = endOfDay('2027-01-15');
+  assert.equal(end, Date.UTC(2027, 0, 15, 18, 30) / 1000);
+  assert.equal(run({ endDate: '2027-01-15', checkedAt: end - 60 }, { now: end - 1 }).state, 'active');
+  assert.equal(run({ endDate: '2027-01-15', checkedAt: end - 60 }, { now: end }).state, 'expired');
+});
+
+test('warning in the last 7 days', () => {
+  const r = run({ endDate: '2027-01-20' });
   assert.equal(r.usable, true);
   assert.equal(r.warning, true);
-  assert.equal(r.daysLeft, 5);
+  assert.equal(r.daysLeft, 6);
 });
 
-test('no token means not activated', () => {
-  assert.deepEqual(evaluateLicense({ token: null, publicKey, machineId, now }), {
-    state: 'not_activated',
-    usable: false,
-    license: null,
-  });
+test('blocked, other status, no end date, not started yet: suspended', () => {
+  assert.equal(run({ status: 'Blocked' }).state, 'suspended');
+  assert.equal(run({ status: 'Paused' }).state, 'suspended');
+  assert.equal(run({ endDate: null }).state, 'suspended');
+  assert.equal(run({ startDate: '2027-02-01' }).state, 'suspended');
 });
 
-test('expires exactly at expires_at, even offline, and on server status', () => {
-  assert.equal(evaluate({ expires_at: now }).state, 'expired');
-  assert.equal(evaluate({ expires_at: now + 1 }).usable, true);
-  const r = evaluate({ status: 'Expired' });
-  assert.equal(r.state, 'expired');
-  assert.equal(r.usable, false);
+test('offline longer than 3 days locks', () => {
+  assert.equal(run({}, { now: NOW + 3 * DAY - 1 }).state, 'active');
+  assert.equal(run({}, { now: NOW + 3 * DAY }).state, 'offline');
 });
 
-test('suspended', () => {
-  assert.equal(evaluate({ status: 'Suspended' }).state, 'suspended');
+test('clock set back: locked', () => {
+  assert.equal(run({}, { now: NOW - 2 * 3600 }).state, 'clock_error');
+  assert.equal(run({}, { now: NOW, lastSeen: NOW + 3600 }).state, 'clock_error');
+  assert.equal(run({}, { now: NOW, lastSeen: NOW + 60 }).state, 'active', 'small differences are fine');
 });
 
-test('offline grace ends at valid_until', () => {
-  assert.equal(evaluate({ valid_until: now }).state, 'offline');
-  assert.equal(evaluate({ valid_until: now + 60 }).usable, true);
-});
-
-test('forged, other key, or other PC is invalid', () => {
-  const token = signToken(privateKey, payload({ now }));
-  const [body, sig] = token.split('.');
-  const forged = Buffer.from(
-    Buffer.from(body, 'base64url').toString().replace('"Active"', '"Active" '),
-  ).toString('base64url');
-  assert.equal(evaluateLicense({ token: `${forged}.${sig}`, publicKey, machineId, now }).state, 'invalid');
-  assert.equal(evaluateLicense({ token, publicKey: serverKeys().publicKey, machineId, now }).state, 'invalid');
-  assert.equal(evaluateLicense({ token, publicKey, machineId: 'x'.repeat(64), now }).state, 'invalid');
-  assert.equal(evaluateLicense({ token: 'garbage', publicKey, machineId, now }).state, 'invalid');
-  assert.equal(evaluate({ status: 'Weird' }).state, 'invalid');
-});
-
-test('clock set back is detected', () => {
-  assert.equal(evaluate({}, { lastSeen: now + ROLLBACK_TOLERANCE_S + 1 }).state, 'clock_error');
-  assert.equal(evaluate({}, { lastSeen: now + ROLLBACK_TOLERANCE_S - 1 }).usable, true);
-  // PC clock far behind the time the server issued the license
-  assert.equal(evaluate({ issued_at: now + 2 * 3600 }).state, 'clock_error');
-});
-
-test('bound to a Tally serial: another Tally locks, an unknown Tally does not', () => {
-  assert.equal(evaluate({ tally_serial: '712345678' }, { tallySerial: '712345678' }).usable, true);
-  assert.equal(evaluate({ tally_serial: '712345678' }, { tallySerial: null }).usable, true, 'Tally never reached');
-  assert.equal(evaluate({ tally_serial: '712345678' }, { tallySerial: '799999999' }).state, 'tally_mismatch');
-  assert.equal(evaluate({}, { tallySerial: '799999999' }).usable, true, 'a license without a serial is not bound');
+test('a different Tally locks; an unknown (closed) Tally does not', () => {
+  assert.equal(run({}, { tallySerial: '700000001' }).state, 'tally_mismatch');
+  assert.equal(run({}, { tallySerial: null }).state, 'active');
 });

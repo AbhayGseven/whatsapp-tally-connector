@@ -3,8 +3,8 @@
 // the icon, version info and asar integrity hash into the Windows .exe.
 //
 //   npm run dist:win
-//   LICENSE_SERVER_URL=https://erp.example.com LICENSE_PUBLIC_KEY=<key> npm run dist:win
-//   UPDATE_URL=https://updates.example.com/wec LICENSE_SERVER_URL=... LICENSE_PUBLIC_KEY=... npm run dist:win
+//   npm run dist:win
+//   UPDATE_URL=https://updates.example.com/wec npm run dist:win
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

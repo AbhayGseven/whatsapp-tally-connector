@@ -71,13 +71,11 @@ electron-builder needs `wine64` to write the icon, version info and asar integri
 
 ### Build
 
-Every build needs the license server (ERPNext site with the `gwt_connector` app) and its public key, from **GWT Settings → Public Key** on that site:
+Licenses live in the Firebase project **gseventallysync** (Firestore, free Spark plan); its project id and web API key are built in (override with `FIREBASE_PROJECT_ID` / `FIREBASE_API_KEY`). See [firebase/README.md](firebase/README.md).
 
 ```bash
-LICENSE_SERVER_URL=https://erp.example.com LICENSE_PUBLIC_KEY=<public key> npm run dist:win
+npm run dist:win
 ```
-
-Without them the build stops with an error, so an unlicensed `.exe` cannot be shipped by mistake.
 
 The full release procedure (version, signing, testing, publishing updates) is in [RELEASE.md](RELEASE.md).
 
@@ -116,19 +114,19 @@ A build made without `UPDATE_URL` has updates turned off, and the status screen 
 
 ### Licensing
 
-The connector runs only with an active subscription from the ERPNext license server (app `gwt_connector`). Sales creates and renews licenses there.
+The connector runs only for a Tally serial saved in Firestore (Firebase project `gseventallysync`) with a current plan. Sales adds and renews serials in the Firebase console (see [firebase/README.md](firebase/README.md)).
 
 | | |
 | --- | --- |
-| First start | Only the **License** page opens. The customer enters the **Tally serial number** (or presses *Read from Tally*); a 6-digit code goes to the WhatsApp number / e-mail registered for that serial in ERPNext, and the code activates the PC. A license key from sales still works as a backup |
-| Tally binding | The license carries the Tally serial. If the connector reaches a Tally with another serial it stops ("Other Tally"); a closed Tally never stops it |
-| While running | The license is checked every 15 minutes (set on the server). WhatsApp numbers on the PC are reported; linking more than the plan allows is refused |
-| Expired / suspended | WhatsApp, Tally and all features stop at once, and the License page says why with the sales contact. After a renewal the app restarts itself (or press **Check now**) |
-| Offline | Keeps working until the offline grace ends (3 days by default), then asks for a connection |
-| Tamper checks | The license is signed by the server (Ed25519) and bound to this PC's machine id; a copied or edited license, or a clock set back, locks the app |
-| Development | `npm run dev` without `GWT_LICENSE_SERVER_URL` / `GWT_LICENSE_PUBLIC_KEY` runs unlicensed. Set both (http allowed) to test against a local bench, e.g. `GWT_LICENSE_SERVER_URL=http://mysite.local:8001` |
+| First start | Only the **License** page opens. The serial is read from **Tally** (never typed); if Firestore has `serials/<serial>` with status Active and today within its plan dates, and a PC place is free (`max_pcs`), the PC is activated |
+| Tally binding | The license belongs to that Tally serial. If the connector reaches a Tally with another serial it stops ("Other Tally"); a closed Tally never stops it |
+| While running | The serial and this PC's place are read again every hour. Linking more WhatsApp numbers than `max_whatsapp_accounts` is refused |
+| Expired / blocked | WhatsApp, Tally and all features stop, and the License page says why with the sales contact (`public/settings`). A new end date unlocks at the next check (or **Check now**) |
+| Offline | Keeps working for 3 days after the last successful check, then asks for a connection |
+| Tamper checks | The confirmed record is encrypted by the OS (DPAPI / `safeStorage`) and bound to this PC's machine id; a copied record, or a clock set back, locks the app. Times come from Google's servers. Firestore rules allow reading one serial, never listing, and creating a PC place only up to `max_pcs` |
+| Development | `npm run dev` without `GWT_FIREBASE_PROJECT_ID` runs unlicensed. Set it (and optionally `GWT_FIREBASE_API_KEY`) to test against a Firebase project |
 
-The device's private key is encrypted with Windows DPAPI (`safeStorage`) in the app's database. Changing PC: sales presses **Reset PCs** on the license, then the key is entered on the new PC.
+Changing PC: delete that PC's place (`serials/<serial>/pcs/<n>`) in the Firebase console, then activate on the new PC.
 
 ### WhatsApp API (served by the connector)
 

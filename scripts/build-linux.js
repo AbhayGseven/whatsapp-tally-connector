@@ -2,7 +2,7 @@
 //   release/whatsapp-tally-connector_<version>_amd64.deb
 //   release/WhatsApp-Tally-Connector-<version>.AppImage
 //
-//   LICENSE_SERVER_URL=https://erp.example.com LICENSE_PUBLIC_KEY=<key> npm run dist:linux
+//   npm run dist:linux
 import path from 'node:path';
 import { build as viteBuild } from 'vite';
 import builder from 'electron-builder';

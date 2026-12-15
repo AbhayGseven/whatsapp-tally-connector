@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useStatusStore } from '../stores/status.js';
 import { formatTimestamp } from '../utils/format.js';
 import InfoRow from '../components/InfoRow.vue';
@@ -12,6 +12,11 @@ const message = ref(null);
 const showKeyForm = ref(false);
 const serial = ref('');
 const detecting = ref(false);
+// What reading the serial from Tally gave: { tone: 'idle' | 'ok' | 'bad', text }
+const readState = ref(null);
+let readId = 0; // only the newest read counts (the address may change while one runs)
+let addressReady = false; // the saved address is loaded: changes after this are the user's
+let autoTimer = null;
 const tally = reactive(emptyTallyAddress()); // where "Read from Tally" looks: this PC / network or ngrok
 
 // What each state means for the customer, and its badge.
@@ -24,7 +29,7 @@ const STATES = {
     text: 'This copy of the connector has no license server configured. Please contact support.',
   },
   machine_error: { label: 'Error', tone: 'bad', text: 'This computer could not be identified.' },
-  not_activated: { label: 'Not activated', tone: 'warn', text: 'Enter your Tally serial number below to activate this PC.' },
+  not_activated: { label: 'Not activated', tone: 'warn', text: 'Connect to your Tally below to activate this PC.' },
   invalid: {
     label: 'Invalid',
     tone: 'bad',
@@ -65,22 +70,43 @@ const needsKey = computed(
   () => ['not_activated', 'invalid', 'tally_mismatch'].includes(license.value.state) || showKeyForm.value,
 );
 
-// quiet: on opening the page, a Tally that is not reachable is not an error worth showing.
-async function detectSerial({ quiet = false } = {}) {
+// Reads the serial from the Tally at the address above and shows it (it cannot be typed:
+// Activate reads it from Tally again in the main process).
+async function detectSerial() {
+  if (!tallyAddressReady(tally)) return null;
+  const id = ++readId;
   detecting.value = true;
-  if (!quiet) message.value = null;
+  readState.value = { tone: 'idle', text: 'Reading the serial number from Tally…' };
   try {
     const found = await window.connector.license.detectSerial(tallyAddressPayload(tally));
+    if (id !== readId) return null;
     serial.value = found;
-    if (!quiet) message.value = { tone: 'ok', text: `Tally serial number ${found} read from Tally.` };
+    readState.value = { tone: 'ok', text: `✓ Serial number ${found} read from Tally.` };
     return found;
   } catch (error) {
-    if (!quiet) message.value = { tone: 'bad', text: error.message };
+    if (id !== readId) return null;
+    serial.value = '';
+    readState.value = {
+      tone: 'bad',
+      text: `${error.message} Fix the address above: it reads again by itself.`,
+    };
     return null;
   } finally {
-    detecting.value = false;
+    if (id === readId) detecting.value = false;
   }
 }
+
+// A new address (typed, pasted, or This PC <-> ngrok): read again a moment after the last change.
+watch(
+  tally,
+  () => {
+    if (!addressReady || !needsKey.value) return;
+    clearTimeout(autoTimer);
+    readState.value = null;
+    autoTimer = setTimeout(() => detectSerial(), 900);
+  },
+  { deep: true },
+);
 
 // The saved Tally address (or this build's default) - this PC / network or ngrok.
 async function loadTallyAddress() {
@@ -96,8 +122,15 @@ async function loadTallyAddress() {
 
 onMounted(async () => {
   await loadTallyAddress();
-  if (license.value.tallySerialSeen) serial.value = license.value.tallySerialSeen;
-  else if (needsKey.value) detectSerial({ quiet: true });
+  // the serial seen last, until Tally answers now
+  addressReady = true;
+  if (needsKey.value) detectSerial();
+});
+onUnmounted(() => clearTimeout(autoTimer));
+
+// "Activate again" opens the form: read the serial from Tally then too.
+watch(showKeyForm, (open) => {
+  if (open) detectSerial();
 });
 const canCheck = computed(() => activated.value && !license.value.devMode && license.value.state !== 'not_configured');
 const contact = computed(() => license.value.salesContact ?? {});
@@ -118,15 +151,18 @@ async function run(kind, action, success) {
   }
 }
 
-// The Tally serial alone: our server checks that it is registered and has an active
-// subscription, and activates this PC.
+// The serial is read from Tally once more by the app itself (not taken from this page), and
+// our server activates this PC when that serial has an active plan.
 async function activateSerial() {
-  const view = await run('serial', () => window.connector.license.activateSerial(serial.value), (v) =>
+  const view = await run('serial', () => window.connector.license.activateFromTally(tallyAddressPayload(tally)), (v) =>
     v.usable
       ? 'Activated. The connector is starting (it may restart itself once).'
       : 'Activated, but the license is not active yet.',
   );
-  if (view) showKeyForm.value = false;
+  if (view) {
+    serial.value = view.tallySerialSeen || serial.value;
+    showKeyForm.value = false;
+  }
 }
 
 const checkNow = () =>
@@ -199,7 +235,7 @@ const checkNow = () =>
 
     <!-- Tally serial -> our server checks it has an active subscription -->
     <p class="muted intro">
-      The connector works with your Tally license. Enter its serial number: if it has an active subscription with
+      The connector works with your Tally license. It reads the serial number from your Tally: if it has an active plan with
       us, this PC is activated at once.
     </p>
     <form class="form" autocomplete="off" @submit.prevent="activateSerial">
@@ -229,11 +265,12 @@ const checkNow = () =>
       </div>
       <label class="field">
         <span>Tally serial number</span>
-        <input v-model="serial" type="text" class="mono" inputmode="numeric" placeholder="e.g. 712345678" maxlength="30" spellcheck="false" required />
-        <span class="muted small">Filled in by "Read from Tally", or type it: TallyPrime F1 (Help) → Settings → License.</span>
+        <input :value="serial" type="text" class="mono" placeholder="Read from Tally" readonly tabindex="-1" aria-readonly="true" />
+        <span v-if="readState" class="small read-state" :class="`read-state--${readState.tone}`">{{ readState.text }}</span>
+        <span class="muted small">Read from your Tally by itself; it cannot be typed. Tally must be open and reachable at the address above.</span>
       </label>
       <div class="actions">
-        <button type="submit" class="btn btn--primary" :disabled="!!busy || license.checking || !serial.trim()">
+        <button type="submit" class="btn btn--primary" :disabled="!!busy || license.checking || detecting || !serial">
           {{ busy === 'serial' ? 'Activating…' : 'Activate' }}
         </button>
       </div>
@@ -262,6 +299,15 @@ const checkNow = () =>
 </template>
 
 <style scoped>
+.read-state--idle {
+  color: var(--muted, #8a9a93);
+}
+.read-state--ok {
+  color: var(--ok, #2fb37a);
+}
+.read-state--bad {
+  color: var(--bad, #e5675a);
+}
 .intro {
   margin-bottom: 14px;
   font-size: 14px;

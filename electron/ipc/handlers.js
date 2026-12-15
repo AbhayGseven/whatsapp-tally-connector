@@ -111,15 +111,17 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRu
   handle('api:remove-webhook', isTrustedSender, (id) => apiService.webhooks.remove(str(id, 64)));
   handle('api:test-webhook', isTrustedSender, (id) => apiService.webhooks.test(str(id, 64)));
 
-  // ---- License (subscription from the ERPNext license server).
+  // ---- License (subscription: Tally serial saved in Firestore).
   handle('license:get', isTrustedSender, () => licenseService.view());
   handle('license:check-now', isTrustedSender, () => licenseService.checkNow());
-  // Activation by Tally serial alone: a registered serial with an active subscription.
-  handle('license:activate-serial', isTrustedSender, (serial) => {
-    if (typeof serial !== 'string' || serial.length > 40) throw new ValidationError('Enter the Tally serial number.');
-    return licenseService.activateSerial(serial);
+  // Activation: the serial is read from Tally here (never taken from the page), then checked
+  // by the license server. address: the Tally address on the License page.
+  handle('license:activate-from-tally', isTrustedSender, (address) => {
+    if (address === null || address === undefined) return licenseService.activateFromTally(null);
+    const { host, port } = requireObject(address);
+    if (typeof host !== 'string' || host.length > 300) throw new ValidationError('Enter the Tally address.');
+    return licenseService.activateFromTally({ host, port: typeof port === 'string' ? port.slice(0, 6) : '' });
   });
-  // Activation by Tally serial: a code is sent to the serial's registered owner.
   handle('license:detect-serial', isTrustedSender, (address) => {
     if (address === null || address === undefined) return licenseService.detectTallySerial(null);
     const { host, port } = requireObject(address);
@@ -128,15 +130,6 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRu
   });
   // The saved Tally address (the License page starts with it).
   handle('license:tally-address', isTrustedSender, () => tallyService.getConfig());
-  handle('license:request-code', isTrustedSender, (serial) => {
-    if (typeof serial !== 'string' || serial.length > 40) throw new ValidationError('Enter the Tally serial number.');
-    return licenseService.requestCode(serial);
-  });
-  handle('license:verify-code', isTrustedSender, (code) => {
-    if (typeof code !== 'string' || code.length > 20) throw new ValidationError('Enter the 6-digit code.');
-    return licenseService.verifyCode(code);
-  });
-  handle('license:cancel-code', isTrustedSender, () => licenseService.cancelCode());
 
   handle('app:get-info', isTrustedSender, () => ({
     name: app.getName(),

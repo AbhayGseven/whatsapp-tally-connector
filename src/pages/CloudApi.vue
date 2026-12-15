@@ -239,7 +239,7 @@ onUnmounted(() => clearInterval(timer));
     <section class="card">
       <h2>Connection</h2>
       <p v-if="data.settings.managed" class="alert alert--info">
-        Managed by your provider (ERPNext) for this Tally: port, office network and internet access are set there and
+        Managed by your provider for this Tally: port, office network and internet access are set there and
         applied automatically. Contact them to change them.
       </p>
       <form class="form" @submit.prevent="saveConnection">

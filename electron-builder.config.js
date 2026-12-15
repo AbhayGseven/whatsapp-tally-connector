@@ -2,13 +2,28 @@
 //   Windows NSIS installer:      npm run dist:win    (scripts/build-win.js, needs Wine)
 //   Ubuntu .deb + AppImage:      npm run dist:linux  (scripts/build-linux.js)
 //
-// Required environment variables at build time (licensing, ERPNext app gwt_connector):
-//   LICENSE_SERVER_URL  HTTPS address of the ERPNext site, e.g. https://erp.gseven.in
-//   LICENSE_PUBLIC_KEY  "Public Key" from GWT Settings on that site
+// Licensing (Firebase / Firestore, see firebase/README.md), optional overrides:
+//   FIREBASE_PROJECT_ID  Firebase project with the licenses (default gseventallysync)
+//   FIREBASE_API_KEY     its web API key (default: the gseventallysync web app's key)
 //
 // Optional environment variables at build time:
 //   UPDATE_URL  HTTPS folder where you upload new releases (latest.yml + Setup.exe).
 //               When set, installed copies update themselves automatically.
+
+// What goes into the app: only the main process, the built renderer and package.json
+// (production dependencies are added by electron-builder). Repeated in the win / linux
+// sections, because a platform "files" list replaces this one: a list of exclusions alone
+// would package the whole project folder (dev data with a WhatsApp session, sources, tests).
+const APP_FILES = [
+  'electron/**/*',
+  'dist/**/*',
+  'package.json',
+  // never, whatever the patterns above match
+  '!**/.dev-data/**',
+  '!**/.env*',
+  '!**/*.pem',
+  '!**/*.pfx',
+];
 
 const updateUrl = process.env.UPDATE_URL?.trim() || null;
 if (updateUrl && !updateUrl.startsWith('https://')) {
@@ -17,20 +32,12 @@ if (updateUrl && !updateUrl.startsWith('https://')) {
 
 // Baked into the packaged package.json (inside app.asar, protected by the asar
 // integrity fuse). The app never reads these from the environment once packaged.
-const licenseServerUrl = process.env.LICENSE_SERVER_URL?.trim().replace(/\/+$/, '') || null;
-const licensePublicKey = process.env.LICENSE_PUBLIC_KEY?.trim() || null;
-// Plain http only for a license server on the same computer (testing): that traffic never
-// leaves the PC. Every other address must be https.
-const loopbackHttp = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/[^?#@\s]*)?$/.test(licenseServerUrl ?? '');
-if (!licenseServerUrl || (!loopbackHttp && !/^https:\/\/[^/?#@\s]+(\/[^?#@\s]*)?$/.test(licenseServerUrl))) {
-  throw new Error(
-    'LICENSE_SERVER_URL must be set to the https:// address of the ERPNext license site, e.g.\n' +
-      '  LICENSE_SERVER_URL=https://erp.gseven.in LICENSE_PUBLIC_KEY=<GWT Settings public key> npm run dist:win',
-  );
-}
-if (!licensePublicKey || !/^[A-Za-z0-9_-]{43}$/.test(licensePublicKey)) {
-  throw new Error('LICENSE_PUBLIC_KEY must be the 43-character "Public Key" from GWT Settings on the license site.');
-}
+// The Firebase project that holds the licenses (Firestore: serials/<Tally serial>).
+// Both values are public identifiers (the Firestore rules protect the data).
+const firebaseProjectId = process.env.FIREBASE_PROJECT_ID?.trim() || 'gseventallysync';
+const firebaseApiKey = process.env.FIREBASE_API_KEY?.trim() || 'AIzaSyCQ9mUL70wl7QItuC1V8ycpJ8wpWmAPRS4';
+if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(firebaseProjectId)) throw new Error('FIREBASE_PROJECT_ID is not a valid Firebase project id.');
+if (!/^[A-Za-z0-9_-]{20,60}$/.test(firebaseApiKey)) throw new Error('FIREBASE_API_KEY is not a valid Firebase web API key.');
 
 export default {
   // Never change appId after the first release: Windows uses it to recognise
@@ -47,14 +54,10 @@ export default {
   // The renderer is bundled by Vite into dist/, so only the main process,
   // the built renderer and production dependencies are packaged.
   extraMetadata: {
-    gwtLicense: { serverUrl: licenseServerUrl, publicKey: licensePublicKey },
+    gwtLicense: { projectId: firebaseProjectId, apiKey: firebaseApiKey },
   },
 
-  files: [
-    'electron/**/*',
-    'dist/**/*',
-    'package.json',
-  ],
+  files: APP_FILES,
   asar: true,
   // Native modules (the ngrok tunnel of the WhatsApp API) load from outside the archive.
   asarUnpack: ['**/*.node'],
@@ -74,6 +77,7 @@ export default {
     // sharp's Linux binaries come from the Ubuntu dev install and are useless on
     // Windows; sharp falls back to its portable WebAssembly build (@img/sharp-wasm32).
     files: [
+      ...APP_FILES,
       '!node_modules/@img/sharp-linux*/**',
       '!node_modules/@img/sharp-libvips-linux*/**',
       // the ngrok tunnel's Linux part comes from the Ubuntu build machine; Windows uses ngrok-win32-x64-msvc
@@ -130,7 +134,7 @@ export default {
       },
     },
     // Linux build: drop the Windows sharp binaries instead.
-    files: ['!node_modules/@img/sharp-win32*/**', '!node_modules/@ngrok/ngrok-win32*/**'],
+    files: [...APP_FILES, '!node_modules/@img/sharp-win32*/**', '!node_modules/@ngrok/ngrok-win32*/**'],
   },
 
   deb: {

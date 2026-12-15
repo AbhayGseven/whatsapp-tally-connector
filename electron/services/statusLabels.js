@@ -12,7 +12,7 @@ const LABELS = {
   error: 'Error',
   off: 'Off',
   pending_approval: 'Awaiting approval',
-  disabled: 'Disabled in ERPNext',
+  disabled: 'Disabled',
   unauthorized: 'Access revoked',
 };
 

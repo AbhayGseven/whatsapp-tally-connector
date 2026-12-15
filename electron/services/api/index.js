@@ -1,5 +1,5 @@
-// WhatsApp API served by this app. The license server (ERPNext app gwt_connector)
-// only sells and checks the subscription; everything else is here:
+// WhatsApp API served by this app. The license (Tally serial in Firestore)
+// only says whether the plan includes it; everything else is here:
 //   server.js    HTTP API (keys, subscription check, speed limits)
 //   requests.js  what each endpoint does
 //   jobs.js      messages / files / group actions through the action queue
@@ -91,7 +91,9 @@ export class ApiService {
       this.#onGroupEvent(event);
     });
     deps.license.on?.('change', () => this.apply());
-    deps.license.on?.('api-config', (config) => this.applyManaged(config).catch((e) => console.error('[api] managed settings failed:', e?.message ?? e)));
+    // Connection settings are no longer managed from ERPNext (licensing is in Firestore):
+    // a PC still locked by them gets its page back.
+    if (store.getSettings().managed) this.applyManaged(null).catch((e) => console.error('[api] unlocking settings failed:', e?.message ?? e));
   }
 
   // Starts / stops the server and the tunnel to match the settings and the subscription.
@@ -197,9 +199,9 @@ export class ApiService {
     };
   }
 
-  // Connection settings sent by ERPNext for this PC's Tally serial (GWT Tally Serial ->
-  // "Manage from ERPNext"). Applied only when they change; tokens stored encrypted.
-  // null: ERPNext no longer manages them - the customer's page controls them again.
+  // Connection settings managed by the provider (formerly sent by ERPNext). Applied only
+  // when they change; tokens stored encrypted. null: not managed - the customer's page
+  // controls them again.
   async applyManaged(config) {
     const hash = config ? crypto.createHash('sha256').update(JSON.stringify(config)).digest('hex') : null;
     if (hash === (getSetting(store.MANAGED_HASH_KEY) ?? null)) return;
@@ -231,7 +233,7 @@ export class ApiService {
 
   #refuseIfManaged() {
     if (store.getSettings().managed) {
-      throw new ApiPageError('These connection settings are managed by your provider (ERPNext). Please contact them to change them.');
+      throw new ApiPageError('These connection settings are managed by your provider. Please contact them to change them.');
     }
   }
 

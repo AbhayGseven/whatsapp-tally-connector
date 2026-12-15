@@ -340,7 +340,7 @@ test('the API documents itself without a key', async () => {
   assert.doesNotMatch(html, /<script/i);
 });
 
-test('settings managed from ERPNext (per Tally serial): applied, read-only, tokens encrypted', async () => {
+test('settings managed by the provider: applied, read-only, tokens encrypted', async () => {
   const token = Buffer.from(JSON.stringify({ a: 'acct', t: 'tid', s: 'sec' })).toString('base64');
   const config = {
     managed: true,
@@ -366,7 +366,7 @@ test('settings managed from ERPNext (per Tally serial): applied, read-only, toke
   await api.saveSettings({ enabled: true }); // turning the API on / off stays with the customer
 
   await api.applyManaged(config); // same again: nothing to do
-  await api.applyManaged(null); // ERPNext stops managing: the page controls it again
+  await api.applyManaged(null); // no longer managed: the page controls it again
   assert.equal(store.getSettings().managed, false);
   await api.saveSettings({ publicMode: 'off' });
   assert.equal((await call('GET', '/health')).status, 200, 'still serving on its port');
