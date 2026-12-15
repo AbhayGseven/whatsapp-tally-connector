@@ -3,26 +3,36 @@ import { computed, onMounted, reactive, ref } from 'vue';
 import { useTallyStore } from '../stores/tally.js';
 import { useStatusStore } from '../stores/status.js';
 import { formatTimestamp } from '../utils/format.js';
+import { emptyTallyAddress, tallyAddressFrom, tallyAddressPayload, tallyAddressReady } from '../utils/tallyAddress.js';
 import StatusBadge from '../components/StatusBadge.vue';
 import InfoRow from '../components/InfoRow.vue';
 
 const store = useTallyStore();
 const status = useStatusStore();
-const form = reactive({ host: 'localhost', port: '9000' });
+// Pre-filled until an address is saved: the Tally on this PC (localhost:9000); in
+// development GWT_DEV_TALLY_URL may replace it (see electron/services/tallyDefaults.js).
+// An https:// address (Tally behind a tunnel such as ngrok) carries its own port, so the
+// Port field is hidden.
+const form = reactive(emptyTallyAddress()); // { via: local | ngrok, host, port, tunnelUrl }
 const message = ref(null);
 
 const tally = computed(() => status.tally);
 const configured = computed(() => Boolean(store.config));
-const changed = computed(
-  () => !store.config || store.config.host !== form.host.trim() || String(store.config.port) !== String(form.port).trim(),
-);
+const ready = computed(() => tallyAddressReady(form));
+const changed = computed(() => {
+  if (!store.config) return true;
+  return JSON.stringify(tallyAddressPayload(form)) !== JSON.stringify(tallyAddressPayload(tallyAddressFrom(store.config)));
+});
 
 onMounted(async () => {
   try {
     await store.loadConfig();
     if (store.config) {
-      form.host = store.config.host;
-      form.port = String(store.config.port);
+      Object.assign(form, tallyAddressFrom(store.config));
+    } else {
+      await status.init();
+      const d = status.appInfo?.defaultTally;
+      if (d) Object.assign(form, tallyAddressFrom(d));
     }
   } catch (error) {
     message.value = { tone: 'bad', text: error.message };
@@ -40,10 +50,10 @@ async function act(action, success) {
 }
 
 const test = () =>
-  act(() => store.testConnection({ ...form }), (r) => `Success: ${r.product} is running at ${r.url} (${r.latencyMs} ms).`);
+  act(() => store.testConnection(tallyAddressPayload(form)), (r) => `Success: ${r.product} is running at ${r.url} (${r.latencyMs} ms).`);
 
 const save = () =>
-  act(() => store.saveConfig({ ...form }), (r) => `Saved. Connected to ${r.product} at ${r.url}. Next: connect a company.`);
+  act(() => store.saveConfig(tallyAddressPayload(form)), (r) => `Saved. Connected to ${r.product} at ${r.url}. Next: connect a company.`);
 </script>
 
 <template>
@@ -54,30 +64,45 @@ const save = () =>
 
   <section class="card">
     <h2>Tally address</h2>
-    <p class="muted intro">
-      Where this app reaches Tally. Tally is usually on this computer (<span class="mono">localhost</span>) on port
-      <span class="mono">9000</span>.
-    </p>
-
     <form class="form" autocomplete="off" @submit.prevent="save">
-      <div class="row">
+      <fieldset class="via">
+        <legend>How does this app reach Tally?</legend>
+        <label class="choice">
+          <input v-model="form.via" type="radio" value="local" />
+          <span><b>This PC or office network</b> <span class="muted">(address and port, usually localhost : 9000)</span></span>
+        </label>
+        <label class="choice">
+          <input v-model="form.via" type="radio" value="ngrok" />
+          <span><b>ngrok</b> <span class="muted">(Tally on another network, through an ngrok address)</span></span>
+        </label>
+      </fieldset>
+
+      <div v-if="form.via === 'local'" class="row">
         <label class="field grow">
-          <span>Tally URL</span>
-          <input v-model="form.host" type="text" placeholder="localhost" required spellcheck="false" />
+          <span>Tally address</span>
+          <input v-model="form.host" type="text" placeholder="localhost or 192.168.1.10" required spellcheck="false" />
         </label>
         <label class="field port">
           <span>Port</span>
           <input v-model="form.port" type="text" inputmode="numeric" placeholder="9000" spellcheck="false" />
         </label>
       </div>
+      <label v-else class="field">
+        <span>ngrok address</span>
+        <input v-model="form.tunnelUrl" type="text" placeholder="https://xxxx-xx-xx.ngrok-free.app" required spellcheck="false" />
+        <span class="muted small">
+          On the Tally computer run <span class="mono">ngrok http 9000</span> and copy the https address it shows. A free
+          ngrok address changes when ngrok restarts: enter the new one here then.
+        </span>
+      </label>
 
       <p v-if="message" class="alert" :class="`alert--${message.tone}`">{{ message.text }}</p>
 
       <div class="actions">
-        <button type="button" class="btn" :disabled="!!store.busy || !form.host" @click="test">
+        <button type="button" class="btn" :disabled="!!store.busy || !ready" @click="test">
           {{ store.busy === 'test' ? 'Testing…' : 'Test Tally Connection' }}
         </button>
-        <button type="submit" class="btn btn--primary" :disabled="!!store.busy || !form.host || (configured && !changed)">
+        <button type="submit" class="btn btn--primary" :disabled="!!store.busy || !ready || (configured && !changed)">
           {{ store.busy === 'save' ? 'Saving…' : configured ? 'Save changes' : 'Save' }}
         </button>
         <router-link v-if="configured && tally.status === 'connected'" to="/companies" class="btn next">
@@ -94,7 +119,7 @@ const save = () =>
       <InfoRow label="Tally URL" mono>{{ tally.url }}</InfoRow>
       <InfoRow label="Tally product">{{ tally.product || '—' }}</InfoRow>
       <InfoRow label="Last checked">{{ formatTimestamp(tally.lastCheck) }}</InfoRow>
-      <InfoRow label="Serial number"><span class="muted">Captured in a later step</span></InfoRow>
+      <InfoRow label="Serial number" mono>{{ status.license.tallySerialSeen || '—' }}</InfoRow>
     </dl>
     <p v-if="tally.status === 'error' && tally.message" class="alert alert--bad result">{{ tally.message }}</p>
     <p class="muted small">This app checks Tally every minute.</p>
@@ -111,11 +136,37 @@ const save = () =>
       </li>
       <li>In Tally.ERP 9: <strong>F12 → Advanced Configuration</strong>, same settings.</li>
       <li>If Tally is on another computer, allow the port in that computer's Windows Firewall.</li>
+      <li>
+        Using an <span class="mono">https://</span> tunnel (e.g. ngrok): the tunnel must be running on the Tally computer
+        and point to Tally's port. A free ngrok address changes each time ngrok restarts; enter the new one here.
+      </li>
     </ol>
   </section>
 </template>
 
 <style scoped>
+.via {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.via legend {
+  font-size: 13px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.choice {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 14px;
+}
+.small {
+  font-size: 12px;
+}
 .intro {
   margin-bottom: 16px;
   font-size: 13px;

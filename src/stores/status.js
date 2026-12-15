@@ -5,23 +5,26 @@ export const useStatusStore = defineStore('status', () => {
   const snapshot = ref(null);
   const appInfo = ref(null);
   const loadError = ref(null);
-  let unsubscribe = null;
+  let ready = null;
 
-  async function init() {
-    if (unsubscribe) return;
-    unsubscribe = window.connector.status.onChange((next) => {
-      snapshot.value = next;
-    });
-    try {
-      const [info, current] = await Promise.all([
-        window.connector.app.getInfo(),
-        window.connector.status.get(),
-      ]);
-      appInfo.value = info;
-      snapshot.value = current;
-    } catch (error) {
-      loadError.value = error.message;
-    }
+  // Safe to call many times (App.vue and the router guard both wait for it).
+  function init() {
+    ready ??= (async () => {
+      window.connector.status.onChange((next) => {
+        snapshot.value = next;
+      });
+      try {
+        const [info, current] = await Promise.all([
+          window.connector.app.getInfo(),
+          window.connector.status.get(),
+        ]);
+        appInfo.value = info;
+        snapshot.value = current;
+      } catch (error) {
+        loadError.value = error.message;
+      }
+    })();
+    return ready;
   }
 
   async function clearErrors() {
@@ -35,7 +38,9 @@ export const useStatusStore = defineStore('status', () => {
     whatsapp.value.accounts.filter((a) => a.status === 'connected' && a.phoneNumber).map((a) => a.phoneNumber),
   );
 
-  return { snapshot, appInfo, loadError, whatsapp, tally, companies, connectedNumbers, init, clearErrors };
+  const license = computed(() => snapshot.value?.license ?? { state: 'checking', usable: false });
+
+  return { snapshot, appInfo, loadError, whatsapp, tally, companies, connectedNumbers, license, init, clearErrors };
 });
 
 // Dev only: an edited store replaces the running one instead of keeping old code.

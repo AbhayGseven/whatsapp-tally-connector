@@ -71,9 +71,13 @@ electron-builder needs `wine64` to write the icon, version info and asar integri
 
 ### Build
 
+Licenses live in the Firebase project **gseventallysync** (Firestore, free Spark plan); its project id and web API key are built in (override with `FIREBASE_PROJECT_ID` / `FIREBASE_API_KEY`). See [firebase/README.md](firebase/README.md).
+
 ```bash
 npm run dist:win
 ```
+
+The full release procedure (version, signing, testing, publishing updates) is in [RELEASE.md](RELEASE.md).
 
 Output (about 2–3 minutes; the first run downloads Electron for Windows and NSIS):
 
@@ -107,6 +111,72 @@ UPDATE_URL=https://updates.example.com/whatsapp-erp-connector npm run dist:win
 To release a new version, bump `"version"` in `package.json`, rebuild, and upload `latest.yml`, `WhatsApp-ERP-Connector-Setup.exe` and `.blockmap` from `release/` to that folder. Installed copies check every 6 hours and download in the background. The update is installed on the next app restart, or right away with **Restart and update** on the Connection Status screen. Only program files are replaced; WhatsApp sessions are kept.
 
 A build made without `UPDATE_URL` has updates turned off, and the status screen says so.
+
+### Licensing
+
+The connector runs only for a Tally serial saved in Firestore (Firebase project `gseventallysync`) with a current plan. Sales adds and renews serials in the Firebase console (see [firebase/README.md](firebase/README.md)).
+
+| | |
+| --- | --- |
+| First start | Only the **License** page opens. The serial is read from **Tally** (never typed); if Firestore has `serials/<serial>` with status Active and today within its plan dates, and a PC place is free (`max_pcs`), the PC is activated |
+| Tally binding | The license belongs to that Tally serial. If the connector reaches a Tally with another serial it stops ("Other Tally"); a closed Tally never stops it |
+| While running | The serial and this PC's place are read again every hour. Linking more WhatsApp numbers than `max_whatsapp_accounts` is refused |
+| Expired / blocked | WhatsApp, Tally and all features stop, and the License page says why with the sales contact (`public/settings`). A new end date unlocks at the next check (or **Check now**) |
+| Offline | Keeps working for 3 days after the last successful check, then asks for a connection |
+| Tamper checks | The confirmed record is encrypted by the OS (DPAPI / `safeStorage`) and bound to this PC's machine id; a copied record, or a clock set back, locks the app. Times come from Google's servers. Firestore rules allow reading one serial, never listing, and creating a PC place only up to `max_pcs` |
+| Development | `npm run dev` without `GWT_FIREBASE_PROJECT_ID` runs unlicensed. Set it (and optionally `GWT_FIREBASE_API_KEY`) to test against a Firebase project |
+
+Changing PC: delete that PC's place (`serials/<serial>/pcs/<n>`) in the Firebase console, then activate on the new PC.
+
+### WhatsApp API (served by the connector)
+
+Your customers' software (website, ERP, CRM) uses the WhatsApp numbers linked in the connector through an
+HTTP API that runs **inside the connector**. The license server only licenses it: the API answers only while
+the subscription is active, includes the API (**WhatsApp API Enabled** on the plan) and was confirmed by the
+license server within the last hour. Every request also needs an API key. Manage it all on the
+**WhatsApp API** page: keys, webhooks, default number, port, public access, recent activity.
+
+| Setting | Default | |
+| --- | --- | --- |
+| Port | 3000 | `http://127.0.0.1:3000/v1` on the PC |
+| Office network | off | allow other computers on the LAN to call it |
+| From the internet | ngrok | built-in ngrok tunnel (paste the authtoken from dashboard.ngrok.com; a reserved domain keeps the address), *My own tunnel* (Cloudflare Tunnel, port forwarding: enter its address), or off |
+
+Authentication: `Authorization: Bearer gwt_…` (or `X-API-Key: gwt_…`). Replies are JSON: `{"ok": true, …}` or
+`{"ok": false, "error": "<code>", "message": "…"}`.
+
+| Method | Path | Body / purpose |
+| --- | --- | --- |
+| GET | `/v1/health` | no key: is the API ready |
+| GET | `/v1/accounts` | linked WhatsApp numbers |
+| POST | `/v1/messages/text` | `{from?, to, text}` |
+| POST | `/v1/messages/media` | `{from?, to, caption?, filename?, mimetype?, url \| base64}` (image, video, audio, PDF, …) |
+| POST | `/v1/numbers/check` | `{from?, phone}` is it on WhatsApp |
+| GET | `/v1/jobs/{job_id}[?wait=10]` | queued → sent / failed, `delivery` (delivered / read), `result`, `error` |
+| GET | `/v1/groups[?from=]`, `/v1/groups/{id}` | groups and members (live) |
+| POST | `/v1/groups` | `{from?, name, members[], description?}` create |
+| PATCH | `/v1/groups/{id}` | `{name?, description?, only_admins_send?, only_admins_edit?, only_admins_add?, join_approval?, disappearing_seconds?}` |
+| POST | `/v1/groups/{id}/members`, `/admins`, `/invite`, `/requests`, `/leave` | `{add, remove}`, `{promote, demote}`, `{reset?}`, `{approve, reject}`, `{}` |
+| POST | `/v1/groups/join` | `{from?, invite}` |
+| GET / POST / DELETE | `/v1/webhooks`, `/v1/webhooks/{id}`, POST `/v1/webhooks/{id}/test` | events pushed to your URL |
+
+```bash
+curl -X POST http://127.0.0.1:3000/v1/messages/text \
+  -H "Authorization: Bearer gwt_…" -H "Content-Type: application/json" \
+  -d '{"to": "919876543210", "text": "Hello from my software"}'
+```
+
+- Changes are jobs (`202` + `job_id`; add `"wait": 10` to get the result in the same reply). They run through the
+  **Action Queue** (speed limit per number, waiting while a number is disconnected, retries).
+- `from` is a phone number, label or account id; without it the default number (set on the page) is used.
+- `Idempotency-Key` header: the same key within 24 hours returns the first job instead of sending again.
+- Limits: requests per minute per key (page setting), the plan's daily message limit, 16 MB per file, 5 new or joined
+  groups per hour, 50 people per group request.
+- Webhook events: `message.received`, `message.status`, `job.completed`, `account.status`, `group.members`,
+  `group.updated`, `group.join_request`, `license.expiring`. Signed with `X-GWT-Signature: sha256=<HMAC of
+  "<X-GWT-Timestamp>.<body>">`, retried for 24 hours.
+- Data stays on the PC: keys as SHA-256, webhook secrets and the ngrok token encrypted with Windows DPAPI, jobs
+  and deliveries deleted after 7 days.
 
 ### Code signing (recommended before distribution)
 

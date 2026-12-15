@@ -2,14 +2,42 @@
 //   Windows NSIS installer:      npm run dist:win    (scripts/build-win.js, needs Wine)
 //   Ubuntu .deb + AppImage:      npm run dist:linux  (scripts/build-linux.js)
 //
+// Licensing (Firebase / Firestore, see firebase/README.md), optional overrides:
+//   FIREBASE_PROJECT_ID  Firebase project with the licenses (default gseventallysync)
+//   FIREBASE_API_KEY     its web API key (default: the gseventallysync web app's key)
+//
 // Optional environment variables at build time:
 //   UPDATE_URL  HTTPS folder where you upload new releases (latest.yml + Setup.exe).
 //               When set, installed copies update themselves automatically.
+
+// What goes into the app: only the main process, the built renderer and package.json
+// (production dependencies are added by electron-builder). Repeated in the win / linux
+// sections, because a platform "files" list replaces this one: a list of exclusions alone
+// would package the whole project folder (dev data with a WhatsApp session, sources, tests).
+const APP_FILES = [
+  'electron/**/*',
+  'dist/**/*',
+  'package.json',
+  // never, whatever the patterns above match
+  '!**/.dev-data/**',
+  '!**/.env*',
+  '!**/*.pem',
+  '!**/*.pfx',
+];
 
 const updateUrl = process.env.UPDATE_URL?.trim() || null;
 if (updateUrl && !updateUrl.startsWith('https://')) {
   throw new Error('UPDATE_URL must start with https://');
 }
+
+// Baked into the packaged package.json (inside app.asar, protected by the asar
+// integrity fuse). The app never reads these from the environment once packaged.
+// The Firebase project that holds the licenses (Firestore: serials/<Tally serial>).
+// Both values are public identifiers (the Firestore rules protect the data).
+const firebaseProjectId = process.env.FIREBASE_PROJECT_ID?.trim() || 'gseventallysync';
+const firebaseApiKey = process.env.FIREBASE_API_KEY?.trim() || 'AIzaSyCQ9mUL70wl7QItuC1V8ycpJ8wpWmAPRS4';
+if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(firebaseProjectId)) throw new Error('FIREBASE_PROJECT_ID is not a valid Firebase project id.');
+if (!/^[A-Za-z0-9_-]{20,60}$/.test(firebaseApiKey)) throw new Error('FIREBASE_API_KEY is not a valid Firebase web API key.');
 
 export default {
   // Never change appId after the first release: Windows uses it to recognise
@@ -25,12 +53,14 @@ export default {
 
   // The renderer is bundled by Vite into dist/, so only the main process,
   // the built renderer and production dependencies are packaged.
-  files: [
-    'electron/**/*',
-    'dist/**/*',
-    'package.json',
-  ],
+  extraMetadata: {
+    gwtLicense: { projectId: firebaseProjectId, apiKey: firebaseApiKey },
+  },
+
+  files: APP_FILES,
   asar: true,
+  // Native modules (the ngrok tunnel of the WhatsApp API) load from outside the archive.
+  asarUnpack: ['**/*.node'],
 
   // Electron fuses are flipped inside the binary at build time and cannot be
   // re-enabled by command-line flags or environment variables.
@@ -46,8 +76,16 @@ export default {
   win: {
     // sharp's Linux binaries come from the Ubuntu dev install and are useless on
     // Windows; sharp falls back to its portable WebAssembly build (@img/sharp-wasm32).
-    files: ['!node_modules/@img/sharp-linux*/**', '!node_modules/@img/sharp-libvips-linux*/**'],
+    files: [
+      ...APP_FILES,
+      '!node_modules/@img/sharp-linux*/**',
+      '!node_modules/@img/sharp-libvips-linux*/**',
+      // the ngrok tunnel's Linux part comes from the Ubuntu build machine; Windows uses ngrok-win32-x64-msvc
+      '!node_modules/@ngrok/ngrok-linux*/**',
+    ],
     target: [{ target: 'nsis', arch: ['x64'] }],
+    // cloudflared for each customer's own Cloudflare tunnel (scripts/fetch-cloudflared.js)
+    extraResources: [{ from: 'build/vendor/cloudflared/win', to: 'cloudflared' }],
     icon: 'build/icon.ico',
     executableName: 'WhatsAppTallyConnector',
     requestedExecutionLevel: 'asInvoker',
@@ -81,6 +119,7 @@ export default {
     ],
     icon: 'build/icon.png',
     executableName: 'whatsapp-tally-connector',
+    extraResources: [{ from: 'build/vendor/cloudflared/linux', to: 'cloudflared' }],
     category: 'Office',
     synopsis: 'Connects WhatsApp to Tally',
     description: 'Connects Tally companies with one or more WhatsApp numbers.',
@@ -95,7 +134,7 @@ export default {
       },
     },
     // Linux build: drop the Windows sharp binaries instead.
-    files: ['!node_modules/@img/sharp-win32*/**'],
+    files: [...APP_FILES, '!node_modules/@img/sharp-win32*/**', '!node_modules/@ngrok/ngrok-win32*/**'],
   },
 
   deb: {

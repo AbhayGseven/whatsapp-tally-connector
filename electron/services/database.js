@@ -853,7 +853,85 @@ const MIGRATIONS = [
   // 48: AI Assistant - a message that came with a photo (a bill to make a voucher from):
   //     the saved (smaller) photo file, shown to the AI again while the chat is about it.
   `ALTER TABLE as_messages ADD COLUMN media_path TEXT`,
+  // 49: WhatsApp API served by this app (electron/services/api). The license server only
+  //     licenses it; keys, jobs and webhooks live here. Keys are stored as SHA-256 only;
+  //     webhook secrets encrypted by Windows (DPAPI). IF NOT EXISTS: PCs that ran a build of
+  //     the whatsapp-api branch already have these tables (there it was number 44; see
+  //     migrate() for those databases). (Number 44 on the whatsapp-api branch;
+  //     after the merge it comes after the AI Assistant migrations 44-48, see migrate().)
+  `CREATE TABLE IF NOT EXISTS api_keys (
+     id           TEXT PRIMARY KEY,
+     label        TEXT NOT NULL,
+     key_hash     TEXT NOT NULL UNIQUE,
+     prefix       TEXT NOT NULL,
+     account      TEXT,
+     enabled      INTEGER NOT NULL DEFAULT 1,
+     created_at   INTEGER NOT NULL,
+     last_used_at INTEGER
+   );
+   CREATE TABLE IF NOT EXISTS api_jobs (
+     id              TEXT PRIMARY KEY,
+     key_id          TEXT,
+     type            TEXT NOT NULL,
+     account_id      TEXT,
+     from_number     TEXT,
+     target          TEXT,
+     payload         TEXT,
+     status          TEXT NOT NULL,                  -- queued | sent | failed
+     queue_job_id    INTEGER,
+     idempotency_key TEXT,
+     result          TEXT,
+     error_code      TEXT,
+     error_message   TEXT,
+     wa_message_id   TEXT,
+     delivery_status TEXT,                           -- delivered | read | played
+     delivered_at    INTEGER,
+     read_at         INTEGER,
+     media_file      TEXT,
+     created_at      INTEGER NOT NULL,
+     finished_at     INTEGER
+   );
+   CREATE INDEX IF NOT EXISTS api_jobs_created ON api_jobs (created_at);
+   CREATE INDEX IF NOT EXISTS api_jobs_idempotency ON api_jobs (idempotency_key, created_at);
+   CREATE INDEX IF NOT EXISTS api_jobs_wa_message ON api_jobs (wa_message_id);
+   CREATE INDEX IF NOT EXISTS api_jobs_status ON api_jobs (status);
+   CREATE TABLE IF NOT EXISTS api_webhooks (
+     id                   TEXT PRIMARY KEY,
+     url                  TEXT NOT NULL,
+     events               TEXT NOT NULL,             -- JSON list; [] = all
+     secret               TEXT NOT NULL,             -- encrypted
+     enabled              INTEGER NOT NULL DEFAULT 1,
+     created_at           INTEGER NOT NULL,
+     last_delivery_at     INTEGER,
+     last_status          TEXT,
+     consecutive_failures INTEGER NOT NULL DEFAULT 0
+   );
+   CREATE TABLE IF NOT EXISTS api_deliveries (
+     id              TEXT PRIMARY KEY,
+     webhook_id      TEXT NOT NULL,
+     event           TEXT NOT NULL,
+     payload         TEXT NOT NULL,
+     status          TEXT NOT NULL,                  -- pending | delivered | failed
+     attempts        INTEGER NOT NULL DEFAULT 0,
+     next_attempt_at INTEGER NOT NULL,
+     response_code   INTEGER,
+     last_error      TEXT,
+     created_at      INTEGER NOT NULL,
+     delivered_at    INTEGER
+   );
+   CREATE INDEX IF NOT EXISTS api_deliveries_due ON api_deliveries (status, next_attempt_at);
+   CREATE INDEX IF NOT EXISTS api_deliveries_created ON api_deliveries (created_at)`,
 ];
+
+// A database made by a build of the whatsapp-api branch (before it was merged): there migration
+// 44 was the WhatsApp API tables (now 49), so it stands at version 44 without the AI Assistant
+// tables. It goes back to 43: the AI Assistant migrations 44-48 run, then 49 (IF NOT EXISTS:
+// the API tables it already has are kept as they are).
+function isApiBranchDb(version) {
+  if (version !== 44) return false;
+  const has = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+  return has('api_keys') && !has('as_people');
+}
 
 let db = null;
 let dbFile = null;
@@ -864,7 +942,8 @@ function requireDb() {
 }
 
 function migrate() {
-  const current = db.prepare('PRAGMA user_version').get().user_version;
+  let current = db.prepare('PRAGMA user_version').get().user_version;
+  if (isApiBranchDb(current)) current = 43;
   if (current > MIGRATIONS.length) {
     throw new Error(
       `Database schema v${current} is newer than this application supports (v${MIGRATIONS.length}). ` +

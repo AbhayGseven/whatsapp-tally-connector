@@ -1,0 +1,279 @@
+{
+  "info": {
+    "name": "WhatsApp Tally Connector API (v1)",
+    "description": "HTTP API for the WhatsApp Tally Connector. Set the collection variables `baseUrl` and `apiKey` (Variables tab). Auth is sent as `Authorization: Bearer {{apiKey}}` on every request except Health. Sending is asynchronous: send endpoints return a `job_id`; poll `GET /v1/jobs/{id}` for the result.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [{ "key": "token", "value": "{{apiKey}}", "type": "string" }]
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://127.0.0.1:8085", "type": "string" },
+    { "key": "apiKey", "value": "PASTE_YOUR_API_KEY", "type": "string" },
+    { "key": "to", "value": "919876543210", "type": "string" },
+    { "key": "groupId", "value": "120363000000000000@g.us", "type": "string" },
+    { "key": "jobId", "value": "job_xxxxxxxx", "type": "string" },
+    { "key": "webhookId", "value": "wh_xxxxxxxx", "type": "string" }
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "item": [
+        {
+          "name": "Health check (no auth)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/v1/health", "host": ["{{baseUrl}}"], "path": ["v1", "health"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Accounts",
+      "item": [
+        {
+          "name": "List linked numbers",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/v1/accounts", "host": ["{{baseUrl}}"], "path": ["v1", "accounts"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Messaging",
+      "item": [
+        {
+          "name": "Send text",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var json = pm.response.json();",
+                  "if (json && json.job_id) { pm.collectionVariables.set('jobId', json.job_id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "demo-{{$guid}}", "description": "Optional: safe retries within 24h" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"to\": \"{{to}}\",\n  \"text\": \"Hello from the connector API\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/v1/messages/text", "host": ["{{baseUrl}}"], "path": ["v1", "messages", "text"] },
+            "description": "Fields: to (required), text (required, max 4096), from (optional), wait (optional seconds, max 10)."
+          }
+        },
+        {
+          "name": "Send media (by URL)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var json = pm.response.json();",
+                  "if (json && json.job_id) { pm.collectionVariables.set('jobId', json.job_id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"to\": \"{{to}}\",\n  \"url\": \"https://www.africau.edu/images/default/sample.pdf\",\n  \"filename\": \"sample.pdf\",\n  \"caption\": \"Your document\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/v1/messages/media", "host": ["{{baseUrl}}"], "path": ["v1", "messages", "media"] },
+            "description": "Give EITHER url OR base64. Fields: to (required), url|base64 (required), mimetype, filename, caption (max 1024), from, wait. Max 16 MB."
+          }
+        },
+        {
+          "name": "Send media (base64)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"to\": \"{{to}}\",\n  \"base64\": \"JVBERi0xLjQKJ...REPLACE_WITH_BASE64...\",\n  \"mimetype\": \"application/pdf\",\n  \"filename\": \"invoice.pdf\",\n  \"caption\": \"Invoice #5521\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/v1/messages/media", "host": ["{{baseUrl}}"], "path": ["v1", "messages", "media"] }
+          }
+        },
+        {
+          "name": "Check number on WhatsApp",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"phone\": \"{{to}}\"\n}" },
+            "url": { "raw": "{{baseUrl}}/v1/numbers/check", "host": ["{{baseUrl}}"], "path": ["v1", "numbers", "check"] }
+          }
+        },
+        {
+          "name": "Get job status",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/v1/jobs/{{jobId}}", "host": ["{{baseUrl}}"], "path": ["v1", "jobs", "{{jobId}}"] },
+            "description": "Poll the job_id returned by a send. status: queued | running | sent | failed."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Groups",
+      "item": [
+        {
+          "name": "List groups",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/v1/groups", "host": ["{{baseUrl}}"], "path": ["v1", "groups"] }
+          }
+        },
+        {
+          "name": "Get group details",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/v1/groups/{{groupId}}", "host": ["{{baseUrl}}"], "path": ["v1", "groups", "{{groupId}}"] }
+          }
+        },
+        {
+          "name": "Create group",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Sales Team\",\n  \"members\": [\"{{to}}\"],\n  \"description\": \"Created via API\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/v1/groups", "host": ["{{baseUrl}}"], "path": ["v1", "groups"] }
+          }
+        },
+        {
+          "name": "Join group (invite)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"invite\": \"https://chat.whatsapp.com/XXXXXXXXXXXXXXX\"\n}" },
+            "url": { "raw": "{{baseUrl}}/v1/groups/join", "host": ["{{baseUrl}}"], "path": ["v1", "groups", "join"] }
+          }
+        },
+        {
+          "name": "Update members (add/remove)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"add\": [\"{{to}}\"],\n  \"remove\": [],\n  \"send_invite_to_failed\": true\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/v1/groups/{{groupId}}/members", "host": ["{{baseUrl}}"], "path": ["v1", "groups", "{{groupId}}", "members"] }
+          }
+        },
+        {
+          "name": "Manage admins (promote/demote)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"promote\": [\"{{to}}\"],\n  \"demote\": []\n}" },
+            "url": { "raw": "{{baseUrl}}/v1/groups/{{groupId}}/admins", "host": ["{{baseUrl}}"], "path": ["v1", "groups", "{{groupId}}", "admins"] }
+          }
+        },
+        {
+          "name": "Invite link (get/reset)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"reset\": false\n}" },
+            "url": { "raw": "{{baseUrl}}/v1/groups/{{groupId}}/invite", "host": ["{{baseUrl}}"], "path": ["v1", "groups", "{{groupId}}", "invite"] }
+          }
+        },
+        {
+          "name": "Join requests (approve/reject)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"approve\": [\"{{to}}\"],\n  \"reject\": []\n}" },
+            "url": { "raw": "{{baseUrl}}/v1/groups/{{groupId}}/requests", "host": ["{{baseUrl}}"], "path": ["v1", "groups", "{{groupId}}", "requests"] }
+          }
+        },
+        {
+          "name": "Leave group",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/v1/groups/{{groupId}}/leave", "host": ["{{baseUrl}}"], "path": ["v1", "groups", "{{groupId}}", "leave"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Webhooks",
+      "item": [
+        {
+          "name": "List webhooks",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/v1/webhooks", "host": ["{{baseUrl}}"], "path": ["v1", "webhooks"] }
+          }
+        },
+        {
+          "name": "Register webhook",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var json = pm.response.json();",
+                  "if (json && json.id) { pm.collectionVariables.set('webhookId', json.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"https://your-server.example.com/webhooks/whatsapp\",\n  \"events\": [\"message.received\", \"job.completed\"]\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/v1/webhooks", "host": ["{{baseUrl}}"], "path": ["v1", "webhooks"] },
+            "description": "Response includes a one-time `secret` (whsec_...). Empty events = all events."
+          }
+        },
+        {
+          "name": "Test webhook (ping)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/v1/webhooks/{{webhookId}}/test", "host": ["{{baseUrl}}"], "path": ["v1", "webhooks", "{{webhookId}}", "test"] }
+          }
+        },
+        {
+          "name": "Delete webhook",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/v1/webhooks/{{webhookId}}", "host": ["{{baseUrl}}"], "path": ["v1", "webhooks", "{{webhookId}}"] }
+          }
+        }
+      ]
+    }
+  ]
+}

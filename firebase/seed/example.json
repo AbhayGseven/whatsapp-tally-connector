@@ -1,0 +1,19 @@
+{
+  "public/settings": {
+    "sales_phone": "01147612345",
+    "sales_whatsapp": "01147612345",
+    "sales_email": "support@gseven.in",
+    "sales_message": "Please contact our sales team to renew."
+  },
+  "serials/784525671": {
+    "status": "Active",
+    "customer_name": "GWT Demo Customer",
+    "plan": "Demo Yearly (API)",
+    "plan_start_date": "2026-12-12",
+    "plan_end_date": "2027-12-11",
+    "max_pcs": 1,
+    "max_whatsapp_accounts": 2,
+    "api_enabled": true,
+    "daily_message_limit": 0
+  }
+}

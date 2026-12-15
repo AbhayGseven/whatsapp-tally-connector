@@ -7,6 +7,7 @@ import path from 'node:path';
 import { build as viteBuild } from 'vite';
 import builder from 'electron-builder';
 import { projectRoot } from './electron-runner.js';
+import { ensureCloudflared } from './fetch-cloudflared.js';
 import config from '../electron-builder.config.js';
 
 const { build, Platform, Arch } = builder;
@@ -20,6 +21,7 @@ async function main() {
   if (process.platform !== 'linux') fail('Build the Linux packages on Linux.');
   delete process.env.ELECTRON_RUN_AS_NODE;
 
+  await ensureCloudflared('linux'); // bundled for customers' own Cloudflare tunnels
   console.log('[build-linux] Building renderer...');
   await viteBuild({ root: projectRoot, logLevel: 'warn' });
 

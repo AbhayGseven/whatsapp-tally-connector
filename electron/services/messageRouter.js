@@ -99,8 +99,29 @@ async function downloadPhoto(raw, socket) {
   return downloadMediaMessage(raw, 'buffer', {}, { logger: SILENT, reuploadRequest: (m) => socket.updateMediaMessage(m) });
 }
 
+// What a message carries besides text: { type, mimetype, filename, caption } or null.
+export function mediaSummary(message) {
+  const m = unwrap(message);
+  const kinds = [
+    ['image', m?.imageMessage],
+    ['video', m?.videoMessage],
+    ['audio', m?.audioMessage],
+    ['document', m?.documentMessage],
+    ['sticker', m?.stickerMessage],
+  ];
+  for (const [type, part] of kinds) {
+    if (part) {
+      return { type, mimetype: part.mimetype ?? null, filename: part.fileName ?? null, caption: part.caption ?? null };
+    }
+  }
+  if (m?.locationMessage) return { type: 'location', latitude: m.locationMessage.degreesLatitude ?? null, longitude: m.locationMessage.degreesLongitude ?? null };
+  if (m?.contactMessage) return { type: 'contact', name: m.contactMessage.displayName ?? null };
+  return null;
+}
+
 export class MessageRouter {
   #handlers = [];
+  #taps = [];
   #download;
 
   // downloadMedia(raw, socket) -> Buffer (tests pass a fake one).
@@ -114,6 +135,14 @@ export class MessageRouter {
     this.#handlers.push({ name, handler });
     return () => {
       this.#handlers = this.#handlers.filter((h) => h.handler !== handler);
+    };
+  }
+
+  // tap(msg) sees every message first and never handles it (e.g. Cloud API webhooks).
+  tap(fn) {
+    this.#taps.push(fn);
+    return () => {
+      this.#taps = this.#taps.filter((t) => t !== fn);
     };
   }
 
@@ -162,7 +191,15 @@ export class MessageRouter {
         reply: (text) => socket.sendMessage(chatId, { text }, { quoted: raw }).catch(() => null),
         image: photo ? { mimetype: photo.mimetype ?? 'image/jpeg', size: Number(photo.fileLength ?? 0) || null } : null,
         downloadImage: photo ? () => this.#download(raw, socket) : null,
+        media: mediaSummary(raw.message),
       };
+      for (const tap of this.#taps) {
+        try {
+          tap(msg);
+        } catch (error) {
+          console.error('[router] tap failed:', error?.message ?? error);
+        }
+      }
       for (const { name, handler } of this.#handlers) {
         try {
           if (await handler(msg)) break;

@@ -15,14 +15,18 @@ const HOST = /^(?=.{1,253}$)[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
 
 // ---------------------------------------------------------------- config
 
+// `secure` (https) is for Tally reached through an HTTPS tunnel such as ngrok,
+// e.g. https://xxxx.ngrok-free.app: the port then comes from the URL (443 default).
 export function normalizeTallyConfig({ host, port } = {}) {
   let cleanHost = typeof host === 'string' ? host.trim() : '';
-  // Accept "http://localhost:9000" pasted into the URL field.
-  const pasted = cleanHost.match(/^https?:\/\/([^/:]+)(?::(\d+))?\/?$/i);
+  // Accept "http://localhost:9000" or "https://tunnel.example.com" pasted into the URL field.
+  const pasted = cleanHost.match(/^(https?):\/\/([^/:]+)(?::(\d+))?\/?$/i);
   let cleanPort = port;
+  const secure = pasted?.[1].toLowerCase() === 'https';
   if (pasted) {
-    cleanHost = pasted[1];
-    if (pasted[2] && (port === '' || port == null)) cleanPort = pasted[2];
+    cleanHost = pasted[2];
+    if (secure) cleanPort = pasted[3] ?? HTTPS_PORT;
+    else if (pasted[3] && (port === '' || port == null)) cleanPort = pasted[3];
   }
   if (!cleanHost) throw new TallyError('Enter the Tally URL, for example localhost.');
   if (!HOST.test(cleanHost)) throw new TallyError('Enter a valid computer name or IP address, for example localhost or 192.168.1.10.');
@@ -31,14 +35,20 @@ export function normalizeTallyConfig({ host, port } = {}) {
   if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) {
     throw new TallyError('Port must be a number between 1 and 65535 (Tally uses 9000 by default).');
   }
-  return { host: cleanHost, port: portNumber };
+  return secure ? { host: cleanHost, port: portNumber, secure: true } : { host: cleanHost, port: portNumber };
 }
 
-export const tallyBaseUrl = ({ host, port }) => `http://${host}:${port}`;
+const HTTPS_PORT = 443;
+
+export const tallyBaseUrl = ({ host, port, secure }) =>
+  secure ? `https://${host}${Number(port) === HTTPS_PORT ? '' : `:${port}`}` : `http://${host}:${port}`;
 
 // Tally listens on IPv4. "localhost" may resolve to IPv6 ::1 first, where other
 // programs (e.g. WSL's port relay) can answer instead of Tally - so use IPv4.
-const requestUrl = ({ host, port }) => `http://${host.toLowerCase() === 'localhost' ? '127.0.0.1' : host}:${port}`;
+const requestUrl = (config) =>
+  config.secure || config.host.toLowerCase() !== 'localhost'
+    ? tallyBaseUrl(config)
+    : `http://127.0.0.1:${config.port}`;
 
 // ---------------------------------------------------------------- XML helpers
 
@@ -109,6 +119,29 @@ export const OPEN_COMPANIES_REQUEST = `<ENVELOPE>
   </BODY>
 </ENVELOPE>`;
 
+// The license (serial number) of the running Tally: a collection of one static TDL object
+// whose formulas read $$LicenseInfo. Needs no open company. (Checked against TallyPrime:
+// a Report/Form export prints nothing over HTTP, a collection does.)
+export const LICENSE_REQUEST = `<ENVELOPE>
+  <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>WATCLicense</ID></HEADER>
+  <BODY><DESC>
+    <STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT></STATICVARIABLES>
+    <TDL><TDLMESSAGE>
+      <COLLECTION NAME="WATCLicense"><OBJECTS>WATCLicenseInfo</OBJECTS><FETCH>SerialNumber, AccountID</FETCH></COLLECTION>
+      <OBJECT NAME="WATCLicenseInfo">
+        <LOCALFORMULA>SerialNumber : $$LicenseInfo:SerialNumber</LOCALFORMULA>
+        <LOCALFORMULA>AccountID : $$LicenseInfo:AccountID</LOCALFORMULA>
+      </OBJECT>
+    </TDLMESSAGE></TDL>
+  </DESC></BODY>
+</ENVELOPE>`;
+
+// The serial number from Tally's answer, or null (educational / unlicensed mode gives 0 or nothing).
+export function parseLicense(xml) {
+  const serial = childText(xml, 'SERIALNUMBER').replace(/[\s,-]/g, '');
+  return { serial: /^\d{6,20}$/.test(serial) && !/^0+$/.test(serial) ? serial : null, accountId: childText(xml, 'ACCOUNTID') || null };
+}
+
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 // Tally exports dates as YYYYMMDD; shown the way Tally shows them (1-Apr-2025).
@@ -172,18 +205,26 @@ export function createTallyClient({ fetch: fetchImpl = globalThis.fetch, timeout
     try {
       response = await fetchImpl(requestUrl(config), {
         method,
-        headers: body ? { 'Content-Type': 'text/xml; charset=utf-8' } : undefined,
+        headers: {
+          ...(body ? { 'Content-Type': 'text/xml; charset=utf-8' } : {}),
+          // ngrok's free tunnels show a warning page instead of forwarding without this.
+          ...(config.secure ? { 'ngrok-skip-browser-warning': 'true' } : {}),
+        },
         body,
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
       const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError';
       throw new TallyError(
-        timedOut
+        timedOut && config.secure
+          ? `Tally did not answer at ${url} within ${Math.round(timeoutMs / 1000)} s. Check the tunnel (e.g. ngrok) and that Tally is open.`
+          : timedOut
           ? `Tally did not answer at ${url} within ${Math.round(timeoutMs / 1000)} s. Another program may be using port ` +
             `${config.port}. Set a free port in TallyPrime (F1 > Settings > Connectivity > Client/Server configuration, ` +
             `e.g. ${config.port === 9000 ? 9001 : 9000}), restart TallyPrime, and enter the same port here.`
-          : `Cannot reach Tally at ${url}. Check that Tally is open and its HTTP server is enabled on port ${config.port}.`,
+          : config.secure
+            ? `Cannot reach Tally at ${url}. Check that the tunnel (e.g. ngrok) is running and Tally is open behind it.`
+            : `Cannot reach Tally at ${url}. Check that Tally is open and its HTTP server is enabled on port ${config.port}.`,
       );
     }
     if (!response.ok) throw new TallyError(`Tally returned HTTP ${response.status} at ${url}.`);
@@ -208,6 +249,14 @@ export function createTallyClient({ fetch: fetchImpl = globalThis.fetch, timeout
         throw new TallyError(`Something answered at ${tallyBaseUrl(config)}, but it is not Tally.`);
       }
       return { product: banner.replace(/\s*server is running\s*/i, '').trim() || 'Tally', latencyMs: Date.now() - started };
+    },
+
+    // { serial, accountId } of the Tally at this address; serial null when Tally has none.
+    async readLicense(config) {
+      const xml = await request(config, { body: LICENSE_REQUEST });
+      const error = tallyErrorIn(xml);
+      if (error) throw new TallyError(error);
+      return parseLicense(xml);
     },
 
     async listOpenCompanies(config) {
