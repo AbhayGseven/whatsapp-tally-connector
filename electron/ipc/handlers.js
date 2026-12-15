@@ -19,6 +19,7 @@ import { VaiError, voucherAiService } from '../services/voucherAi/index.js';
 import { MaiError, masterAiService } from '../services/masterAi/index.js';
 import { CrError, customerRequestsService } from '../services/customerRequests/index.js';
 import { RaiError, reportsAiService } from '../services/reportsAi/index.js';
+import { AsError, assistantService } from '../services/assistant/index.js';
 import { PUBLISHER } from '../services/publisher.js';
 import { QueueError, actionQueue } from '../services/queue/index.js';
 
@@ -45,6 +46,7 @@ function handle(channel, isTrustedSender, fn) {
         error instanceof MaiError ||
         error instanceof CrError ||
         error instanceof RaiError ||
+        error instanceof AsError ||
         error instanceof QueueError) {
         return { ok: false, error: error.message };
       }
@@ -276,6 +278,51 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender }) {
   handle('rai:list-requests', isTrustedSender, (payload) => {
     const { companyId, page, pageSize, status } = requireObject(payload);
     return reportsAiService.listRequests(raiCompany(companyId), { page, pageSize, status });
+  });
+
+  // ---- Feature 11: AI Assistant (settings, API keys, people, chats, log per company).
+  const asCompany = (id) => {
+    if (typeof id !== 'string' || !id) throw new ValidationError('Choose a company.');
+    return id;
+  };
+  const asProvider = (p) => (p === 'openai' ? 'openai' : 'claude');
+  handle('as:get-config', isTrustedSender, (companyId) => assistantService.getConfig(asCompany(companyId)));
+  handle('as:save-settings', isTrustedSender, (payload) => {
+    const { companyId, settings } = requireObject(payload);
+    return assistantService.saveSettings(asCompany(companyId), requireObject(settings));
+  });
+  handle('as:set-api-key', isTrustedSender, (payload) => {
+    const { companyId, provider, apiKey } = requireObject(payload);
+    return assistantService.setApiKey(asCompany(companyId), asProvider(provider), typeof apiKey === 'string' ? apiKey : '');
+  });
+  handle('as:clear-api-key', isTrustedSender, (payload) => {
+    const { companyId, provider } = requireObject(payload);
+    return assistantService.clearApiKey(asCompany(companyId), asProvider(provider));
+  });
+  handle('as:test-api-key', isTrustedSender, (payload) => {
+    const { companyId, provider, apiKey, model } = requireObject(payload);
+    return assistantService.testApiKey(asCompany(companyId), asProvider(provider), typeof apiKey === 'string' ? apiKey : '', typeof model === 'string' ? model : '');
+  });
+  handle('as:save-person', isTrustedSender, (payload) => {
+    const { companyId, person } = requireObject(payload);
+    return assistantService.savePerson(asCompany(companyId), requireObject(person));
+  });
+  handle('as:delete-person', isTrustedSender, (payload) => {
+    const { companyId, personId } = requireObject(payload);
+    if (!Number.isInteger(personId) || personId <= 0) throw new ValidationError('Invalid person.');
+    return assistantService.deletePerson(asCompany(companyId), personId);
+  });
+  handle('as:list-messages', isTrustedSender, (payload) => {
+    const { companyId, number, page, pageSize } = requireObject(payload);
+    return assistantService.listMessages(asCompany(companyId), typeof number === 'string' ? number : '', { page, pageSize });
+  });
+  handle('as:reset-chat', isTrustedSender, (payload) => {
+    const { companyId, number } = requireObject(payload);
+    return assistantService.resetChat(asCompany(companyId), typeof number === 'string' ? number : '');
+  });
+  handle('as:list-log', isTrustedSender, (payload) => {
+    const { companyId, page, pageSize, number } = requireObject(payload);
+    return assistantService.listLog(asCompany(companyId), { page, pageSize, number: typeof number === 'string' ? number : '' });
   });
 
   // ---- Feature 1: Voucher Approval (settings and rules per company).

@@ -726,6 +726,133 @@ const MIGRATIONS = [
   // 43: Reports with AI - option 3 shows the stock of a period (opening / inward / outward /
   //     closing, like Tally's Stock Summary); its default period in months (12).
   `ALTER TABLE rai_settings ADD COLUMN stock_months INTEGER NOT NULL DEFAULT 12`,
+  // 44: AI Assistant - the listed people chat on WhatsApp with an AI (Claude or ChatGPT, the
+  //     assistant's own key) that reads Tally, sends WhatsApp messages and creates / edits
+  //     vouchers (after the person's OK). Its own tables only: nothing of the other features.
+  `CREATE TABLE as_settings (
+     company_id   TEXT PRIMARY KEY,
+     enabled      INTEGER NOT NULL DEFAULT 0,
+     provider     TEXT NOT NULL DEFAULT 'claude' CHECK (provider IN ('claude', 'openai')),
+     claude_model TEXT,
+     openai_model TEXT,
+     instructions TEXT NOT NULL DEFAULT '',
+     create_as    TEXT NOT NULL DEFAULT 'optional' CHECK (create_as IN ('optional', 'regular')),
+     allow_edit   INTEGER NOT NULL DEFAULT 0,
+     daily_limit  INTEGER NOT NULL DEFAULT 200,
+     ledger_months INTEGER NOT NULL DEFAULT 12,
+     memory_hours INTEGER NOT NULL DEFAULT 24,
+     updated_at   INTEGER NOT NULL
+   );
+   CREATE TABLE as_people (
+     id         INTEGER PRIMARY KEY AUTOINCREMENT,
+     company_id TEXT NOT NULL,
+     name       TEXT NOT NULL,
+     number     TEXT NOT NULL,
+     role       TEXT NOT NULL CHECK (role IN ('owner', 'staff')),
+     tools      TEXT NOT NULL,
+     enabled    INTEGER NOT NULL DEFAULT 1,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   );
+   CREATE UNIQUE INDEX as_people_number ON as_people (company_id, number);
+   CREATE TABLE as_messages (
+     id            INTEGER PRIMARY KEY AUTOINCREMENT,
+     company_id    TEXT NOT NULL,
+     number        TEXT NOT NULL,
+     direction     TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+     text          TEXT NOT NULL,
+     wa_message_id TEXT,
+     created_at    INTEGER NOT NULL
+   );
+   CREATE INDEX as_messages_chat ON as_messages (company_id, number, id);
+   CREATE UNIQUE INDEX as_messages_wa ON as_messages (company_id, wa_message_id) WHERE wa_message_id IS NOT NULL;
+   CREATE TABLE as_pending (
+     id         INTEGER PRIMARY KEY AUTOINCREMENT,
+     company_id TEXT NOT NULL,
+     number     TEXT NOT NULL,
+     kind       TEXT NOT NULL CHECK (kind IN ('send', 'create', 'edit')),
+     payload    TEXT NOT NULL,
+     summary    TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     expires_at INTEGER NOT NULL
+   );
+   CREATE UNIQUE INDEX as_pending_chat ON as_pending (company_id, number);
+   CREATE TABLE as_log (
+     id         INTEGER PRIMARY KEY AUTOINCREMENT,
+     company_id TEXT NOT NULL,
+     number     TEXT,
+     kind       TEXT NOT NULL,
+     title      TEXT NOT NULL,
+     detail     TEXT,
+     created_at INTEGER NOT NULL
+   );
+   CREATE INDEX as_log_company ON as_log (company_id, id);
+   CREATE TABLE as_usage (
+     company_id    TEXT NOT NULL,
+     day           TEXT NOT NULL,
+     messages      INTEGER NOT NULL DEFAULT 0,
+     ai_calls      INTEGER NOT NULL DEFAULT 0,
+     input_tokens  INTEGER NOT NULL DEFAULT 0,
+     output_tokens INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (company_id, day)
+   );
+   CREATE TABLE as_vouchers (
+     id           INTEGER PRIMARY KEY AUTOINCREMENT,
+     company_id   TEXT NOT NULL,
+     number       TEXT NOT NULL,
+     code         TEXT NOT NULL,
+     guid         TEXT,
+     master_id    INTEGER,
+     voucher_no   TEXT,
+     voucher_type TEXT NOT NULL,
+     date         TEXT NOT NULL,
+     data         TEXT NOT NULL,
+     created_at   INTEGER NOT NULL,
+     updated_at   INTEGER NOT NULL
+   );
+   CREATE INDEX as_vouchers_company ON as_vouchers (company_id, id)`,
+
+  // 45: AI Assistant - masters it created in Tally (after the person's OK), for its screen.
+  `CREATE TABLE as_masters (
+     id          INTEGER PRIMARY KEY AUTOINCREMENT,
+     company_id  TEXT NOT NULL,
+     number      TEXT NOT NULL,
+     type        TEXT NOT NULL,
+     name        TEXT NOT NULL,
+     group_name  TEXT,
+     data        TEXT NOT NULL,
+     created_at  INTEGER NOT NULL
+   );
+   CREATE INDEX as_masters_company ON as_masters (company_id, id)`,
+
+  // 46: AI Assistant - an action waiting for OK may also be 'master' (create a master).
+  //     as_pending is made again (SQLite cannot change a CHECK), keeping its rows AND its id
+  //     counter: the ids make the AIA- codes of the vouchers, which must never repeat.
+  `CREATE TABLE as_pending_new (
+     id         INTEGER PRIMARY KEY AUTOINCREMENT,
+     company_id TEXT NOT NULL,
+     number     TEXT NOT NULL,
+     kind       TEXT NOT NULL CHECK (kind IN ('send', 'create', 'edit', 'master')),
+     payload    TEXT NOT NULL,
+     summary    TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     expires_at INTEGER NOT NULL
+   );
+   INSERT INTO as_pending_new (id, company_id, number, kind, payload, summary, created_at, expires_at)
+     SELECT id, company_id, number, kind, payload, summary, created_at, expires_at FROM as_pending;
+   INSERT INTO sqlite_sequence (name, seq)
+     SELECT 'as_pending_new', seq FROM sqlite_sequence WHERE name = 'as_pending'
+       AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'as_pending_new');
+   UPDATE sqlite_sequence SET seq = MAX(seq, IFNULL((SELECT seq FROM sqlite_sequence WHERE name = 'as_pending'), 0)) WHERE name = 'as_pending_new';
+   DROP TABLE as_pending;
+   ALTER TABLE as_pending_new RENAME TO as_pending;
+   CREATE UNIQUE INDEX as_pending_chat ON as_pending (company_id, number)`,
+  // 47: Reports with AI - option 5 "Customer ledger" (a party's ledger statement by name);
+  //     its default period in months (12).
+  `ALTER TABLE rai_settings ADD COLUMN ledger_months INTEGER NOT NULL DEFAULT 12`,
+  // 48: AI Assistant - a message that came with a photo (a bill to make a voucher from):
+  //     the saved (smaller) photo file, shown to the AI again while the chat is about it.
+  `ALTER TABLE as_messages ADD COLUMN media_path TEXT`,
 ];
 
 let db = null;

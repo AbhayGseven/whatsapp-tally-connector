@@ -108,10 +108,17 @@ export function parsePartyVouchers(xml, ledger) {
     const ledgerEntries = listBlocks(body, 'ALLLEDGERENTRIES');
     const entries = ledgerEntries.length ? ledgerEntries : listBlocks(body, 'LEDGERENTRIES');
     let net = 0;
+    const others = [];
     for (const entry of entries) {
       const own = ownFields(entry);
-      if (childText(own, 'LEDGERNAME').trim().toLowerCase() === target) net += amountOf(childText(own, 'AMOUNT'));
+      const name = childText(own, 'LEDGERNAME').trim();
+      const value = amountOf(childText(own, 'AMOUNT'));
+      if (name.toLowerCase() === target) net += value;
+      else if (name && value) others.push({ name, value });
     }
+    // Tally's "Particulars" in the ledger: the other side of the voucher (its first ledger on
+    // the opposite side).
+    const particulars = (others.find((o) => Math.sign(o.value) === -Math.sign(net)) ?? others[0])?.name ?? '';
     out.push({
       masterId: Number(childText(top, 'MASTERID')) || null,
       voucherType: childText(top, 'VOUCHERTYPENAME') || attr(openTag, 'VCHTYPE') || '',
@@ -120,6 +127,7 @@ export function parsePartyVouchers(xml, ledger) {
       partyLedger: childText(top, 'PARTYLEDGERNAME'),
       amount: Math.abs(amountOf(childText(top, 'AMOUNT'))),
       net: Math.round(net * 100) / 100,
+      particulars,
       optional: yes(childText(top, 'ISOPTIONAL')),
       cancelled: yes(childText(top, 'ISCANCELLED')),
     });
@@ -204,6 +212,7 @@ export function buildStatement({ opening = 0, vouchers, from, to, types = [] }) 
       date: v.date,
       voucherType: v.voucherType,
       voucherNo: v.voucherNo,
+      particulars: v.particulars ?? '',
       debit: v.net < 0 ? -v.net : 0,
       credit: v.net > 0 ? v.net : 0,
       balance: Math.round(balance * 100) / 100,

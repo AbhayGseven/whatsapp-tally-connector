@@ -11,6 +11,7 @@
 // Tally's "Voucher" report is never requested.
 import { TallyError, attr, childText, tallyErrorIn } from '../tallyApi.js';
 import { amountOf } from '../outstanding/tallyBills.js';
+import { parseStockSummary, parseTallyLines, tallyLookRequest } from '../tallyLook.js';
 
 const escapeXml = (value) =>
   String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
@@ -333,6 +334,14 @@ export function createReportsSource(client) {
   return {
     async report(config, company, report, from, to) {
       return parseReportLines(await client.postXml(config, reportRequest(company, report, from, to)));
+    },
+    // For the PDF: Tally's report with its sub-groups / ledgers (Balance Sheet, P&L).
+    async tallyLines(config, company, report, from, to) {
+      return parseTallyLines(await client.postXml(config, tallyLookRequest(company, report, from, to)), report);
+    },
+    // For the PDF: Tally's Stock Summary (opening / inwards / outwards / closing).
+    async stockSummary(config, company, from, to) {
+      return parseStockSummary(await client.postXml(config, tallyLookRequest(company, 'stock', from, to)));
     },
     async stockItems(config, company, from, to) {
       return parseStockItems(await client.postXml(config, stockItemsRequest(company, from, to)));

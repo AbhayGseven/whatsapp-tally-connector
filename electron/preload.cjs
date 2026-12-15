@@ -266,7 +266,7 @@ contextBridge.exposeInMainWorld(
         for (const key of ['enabled', 'useAi']) {
           if (s && key in s) settings[key] = s[key] === true;
         }
-        for (const key of ['plMonths', 'stockMonths', 'billMonths']) {
+        for (const key of ['plMonths', 'stockMonths', 'billMonths', 'ledgerMonths']) {
           if (s && key in s) settings[key] = Number(s[key]);
         }
         return invoke('rai:save-settings', { companyId: asString(companyId), settings });
@@ -279,7 +279,7 @@ contextBridge.exposeInMainWorld(
             name: asString(u?.name),
             number: asString(u?.number),
             role: u?.role === 'owner' ? 'owner' : 'sales',
-            reports: Array.isArray(u?.reports) ? u.reports.filter((k) => ['pl', 'bs', 'stock', 'bill'].includes(k)) : [],
+            reports: Array.isArray(u?.reports) ? u.reports.filter((k) => ['pl', 'bs', 'stock', 'bill', 'ledger'].includes(k)) : [],
             showValue: u?.showValue === true,
             enabled: u?.enabled !== false,
           },
@@ -287,6 +287,39 @@ contextBridge.exposeInMainWorld(
       deleteUser: (companyId, userId) => invoke('rai:delete-user', { companyId: asString(companyId), userId: Number(userId) }),
       listRequests: (companyId, o) =>
         invoke('rai:list-requests', { companyId: asString(companyId), page: Number(o?.page) || 1, pageSize: Number(o?.pageSize) || 20, status: asString(o?.status) }),
+    }),
+    assistant: Object.freeze({
+      getConfig: (companyId) => invoke('as:get-config', asString(companyId)),
+      saveSettings: (companyId, s) => {
+        const settings = {};
+        for (const key of ['enabled', 'allowEdit']) if (s && key in s) settings[key] = s[key] === true;
+        if (s && 'provider' in s) settings.provider = s.provider === 'openai' ? 'openai' : 'claude';
+        if (s && 'createAs' in s) settings.createAs = s.createAs === 'regular' ? 'regular' : 'optional';
+        for (const key of ['claudeModel', 'openaiModel', 'instructions']) if (s && key in s) settings[key] = asString(s[key]);
+        for (const key of ['dailyLimit', 'memoryHours']) if (s && key in s) settings[key] = Number(s[key]);
+        return invoke('as:save-settings', { companyId: asString(companyId), settings });
+      },
+      setApiKey: (companyId, provider, apiKey) => invoke('as:set-api-key', { companyId: asString(companyId), provider: provider === 'openai' ? 'openai' : 'claude', apiKey: asString(apiKey) }),
+      clearApiKey: (companyId, provider) => invoke('as:clear-api-key', { companyId: asString(companyId), provider: provider === 'openai' ? 'openai' : 'claude' }),
+      testApiKey: (companyId, provider, apiKey, model) =>
+        invoke('as:test-api-key', { companyId: asString(companyId), provider: provider === 'openai' ? 'openai' : 'claude', apiKey: asString(apiKey), model: asString(model) }),
+      savePerson: (companyId, p) =>
+        invoke('as:save-person', {
+          companyId: asString(companyId),
+          person: {
+            id: Number.isInteger(Number(p?.id)) && Number(p?.id) > 0 ? Number(p.id) : null,
+            name: asString(p?.name),
+            number: asString(p?.number),
+            tools: Array.isArray(p?.tools) ? p.tools.filter((k) => typeof k === 'string' && /^[a-z]{1,20}$/.test(k)) : [],
+            enabled: p?.enabled !== false,
+          },
+        }),
+      deletePerson: (companyId, personId) => invoke('as:delete-person', { companyId: asString(companyId), personId: Number(personId) }),
+      listMessages: (companyId, number, o) =>
+        invoke('as:list-messages', { companyId: asString(companyId), number: asString(number), page: Number(o?.page) || 1, pageSize: Number(o?.pageSize) || 50 }),
+      resetChat: (companyId, number) => invoke('as:reset-chat', { companyId: asString(companyId), number: asString(number) }),
+      listLog: (companyId, o) =>
+        invoke('as:list-log', { companyId: asString(companyId), page: Number(o?.page) || 1, pageSize: Number(o?.pageSize) || 50, number: asString(o?.number) }),
     }),
     settings: Object.freeze({
       get: (companyId) => invoke('settings:get', asString(companyId)),
