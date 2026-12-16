@@ -141,3 +141,16 @@ test('removing a company deletes its config, keeps approval history', () => {
   assert.equal(store.listRules('c2').length, 0);
   assert.equal(store.listApprovals('c2').length, 2, 'history kept');
 });
+
+test('listCompanyLog: the activity of all approvals of one company, newest first, with the voucher', () => {
+  const a = store.insertApproval({ companyId: 'c1', guid: 'guid-log-1', alterId: 900, status: S.PENDING_CHECKER, voucherType: 'Sales', voucherNo: 'S-9', party: 'Raj Traders', amount: 1180 });
+  store.addLog(a.id, { level: 'checker', action: 'SENT', chatId: '919800000000@s.whatsapp.net', rawText: 'Approval needed' });
+  store.addLog(a.id, { level: 'checker', action: 'YES', actorNumber: '919800000000', rawText: 'yes' });
+  const log = store.listCompanyLog('c1');
+  assert.equal(log[0].action, 'YES', 'newest first');
+  assert.equal(log[1].action, 'SENT');
+  assert.equal(log[0].code, a.code);
+  assert.equal(log[0].voucherNo, 'S-9');
+  assert.equal(log[0].party, 'Raj Traders');
+  assert.equal(store.listCompanyLog('no-such-company').length, 0);
+});

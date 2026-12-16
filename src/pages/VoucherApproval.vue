@@ -1,5 +1,5 @@
 <script setup>
-import { computed, reactive, ref, toRef, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, toRef, watch } from 'vue';
 import { useStatusStore } from '../stores/status.js';
 import { useSelectionStore } from '../stores/selection.js';
 
@@ -31,6 +31,10 @@ const settings = reactive({
   enabled: false,
   syncIntervalMin: 5,
 });
+// The vouchers' dates read from Tally: always the current financial year (from the app,
+// YYYYMMDD) - shown only, it moves on by itself on 1 April.
+const defaultRange = ref({ dateFrom: null, dateTo: null });
+const showDate = (ymd) => (/^\d{8}$/.test(ymd ?? '') ? `${ymd.slice(6, 8)}-${ymd.slice(4, 6)}-${ymd.slice(0, 4)}` : '—');
 const syncState = ref(null);
 // Scan progress per voucher type of the current rules: [{ voucherType, lastAlterId, lastSyncAt, lastFound, lastError }]
 const typeSync = ref([]);
@@ -52,11 +56,15 @@ async function resumePosting() {
 const settingsMsg = ref(null);
 const savingSettings = ref(false);
 
+// The settings as last saved (the ON/OFF switch saves only ON/OFF, not unsaved edits).
+let savedSettings = null;
 function applySettings(s) {
+  savedSettings = s;
   Object.assign(settings, {
     enabled: s.enabled,
     syncIntervalMin: s.syncIntervalMin,
   });
+  if (s.defaultRange) defaultRange.value = s.defaultRange;
   postingPaused.value = s.postingPaused ? s.postingPausedReason || 'Posting to Tally is paused.' : null;
   syncState.value = s.syncState;
   typeSync.value = s.typeSync ?? [];
@@ -71,19 +79,182 @@ async function loadSettings() {
   }
 }
 
+// Saved by itself as soon as a setting is changed (no Save button).
+const saveState = ref(''); // '' | 'saving' | 'saved'
+let savedTimer = null;
 async function saveSettings() {
+  const n = Number(settings.syncIntervalMin);
+  if (!Number.isInteger(n) || n < 1 || n > 1440) {
+    settingsMsg.value = { tone: 'bad', text: 'Scan interval must be a whole number of minutes from 1 to 1440.' };
+    return;
+  }
   savingSettings.value = true;
+  saveState.value = 'saving';
   settingsMsg.value = null;
+  clearTimeout(savedTimer);
   try {
-    // Plain copy: reactive objects cannot cross the Electron bridge.
-    applySettings(await api().saveSettings(companyId.value, { ...settings }));
-    settingsMsg.value = { tone: 'ok', text: 'Settings saved.' };
+    // Plain copy: reactive objects cannot cross the Electron bridge. No dates are saved
+    // (always the current financial year); an old saved range is cleared.
+    applySettings(await api().saveSettings(companyId.value, { ...settings, dateFrom: '', dateTo: '' }));
+    saveState.value = 'saved';
+    savedTimer = setTimeout(() => (saveState.value = ''), 2500);
   } catch (error) {
+    saveState.value = '';
     settingsMsg.value = { tone: 'bad', text: error.message };
   } finally {
     savingSettings.value = false;
   }
 }
+
+// ON / OFF for this company: saved at once (like Master with AI).
+const toggling = ref(false);
+async function toggleEnabled() {
+  const on = !settings.enabled;
+  if (!on && !window.confirm(`Turn Voucher Approval OFF for ${company.value?.name ?? 'this company'}? Tally will not be scanned and no approval is sent until it is on again.`)) return;
+  toggling.value = true;
+  settingsMsg.value = null;
+  try {
+    // Only ON/OFF changes: the other settings are sent as last saved.
+    const saved = savedSettings
+      ? { syncIntervalMin: savedSettings.syncIntervalMin, dateFrom: '', dateTo: '' }
+      : { syncIntervalMin: settings.syncIntervalMin, dateFrom: '', dateTo: '' };
+    applySettings(await api().saveSettings(companyId.value, { ...saved, enabled: on }));
+    settingsMsg.value = { tone: 'ok', text: on ? 'Voucher Approval is ON for this company.' : 'Voucher Approval is OFF for this company.' };
+  } catch (error) {
+    settingsMsg.value = { tone: 'bad', text: error.message };
+  } finally {
+    toggling.value = false;
+  }
+}
+
+// ---------------------------------------------------------------- activity log
+// One timeline of everything Voucher Approval did: its requests to Tally (kept in memory by
+// the app) and each approval's activity - sent on WhatsApp, reminders, YES / NO replies,
+// posted to Tally, cancelled ... (saved in the database). Newest first.
+const logOpen = ref(false);
+const tallyLog = ref([]);
+const activity = ref([]);
+const logFilter = ref('all'); // all | tally | whatsapp | posting | approval
+const logDetail = ref(null); // the opened row (Tally: with its request / response XML)
+const logError = ref(null);
+let logTimer = null;
+async function loadTallyLog() {
+  if (!companyId.value) return;
+  try {
+    const [t, a] = await Promise.all([api().tallyLog(companyId.value), api().activityLog(companyId.value)]);
+    tallyLog.value = t;
+    activity.value = a;
+    logError.value = null;
+  } catch (error) {
+    logError.value = error.message;
+  }
+}
+function stopLogTimer() {
+  clearInterval(logTimer);
+  logTimer = null;
+}
+function toggleLog() {
+  logOpen.value = !logOpen.value;
+  stopLogTimer();
+  if (logOpen.value) {
+    readClearedAt();
+    loadTallyLog();
+    logTimer = setInterval(loadTallyLog, 2000); // live while the log is open
+  }
+}
+// What each approval activity means: title, group (for the filter) and result tone.
+const ACTIVITY = {
+  SENT: { title: 'WhatsApp: approval sent', group: 'whatsapp', tone: 'ok', label: 'Sent' },
+  REMINDER: { title: 'WhatsApp: reminder sent', group: 'whatsapp', tone: 'ok', label: 'Sent' },
+  YES: { title: 'WhatsApp reply: YES (approved)', group: 'whatsapp', tone: 'ok', label: 'Approved' },
+  NO: { title: 'WhatsApp reply: NO (rejected)', group: 'whatsapp', tone: 'bad', label: 'Rejected' },
+  IGNORED_REPLY: { title: 'WhatsApp reply not used', group: 'whatsapp', tone: 'idle', label: 'Ignored' },
+  POSTED: { title: 'Tally: voucher made Regular', group: 'posting', tone: 'ok', label: 'Posted' },
+  POST_FAILED: { title: 'Tally: could not make the voucher Regular', group: 'posting', tone: 'bad', label: 'Failed' },
+  NARRATION: { title: 'Tally: narration written', group: 'posting', tone: 'ok', label: 'Done' },
+  PDF: { title: 'Voucher print made (PDF)', group: 'approval', tone: 'ok', label: 'Done' },
+  NO_RULE: { title: 'No rule for this voucher - not sent', group: 'approval', tone: 'bad', label: 'No rule' },
+  CANCELLED: { title: 'Approval cancelled', group: 'approval', tone: 'idle', label: 'Cancelled' },
+  DRY_RUN: { title: 'Dry run', group: 'approval', tone: 'idle', label: 'Dry run' },
+};
+const LEVEL = { checker: 'Checker', approver: 'Approver', system: '' };
+const plusNo = (n) => (n ? `+${String(n).replace(/^\+/, '')}` : '');
+// "Clear logs": the log starts empty again from now. Tally requests are removed from memory;
+// the approvals' activity is only hidden from this screen (the app still needs it to match
+// replies and send reminders), so nothing about the approvals changes. Remembered per company.
+const CLEARED_KEY = (id) => `wtc.va.logClearedAt.${id}`;
+const clearedAt = ref(0);
+function readClearedAt() {
+  try {
+    clearedAt.value = Number(localStorage.getItem(CLEARED_KEY(companyId.value))) || 0;
+  } catch {
+    clearedAt.value = 0;
+  }
+}
+async function clearLogs() {
+  if (!window.confirm('Clear the activity log? It starts empty from now. Approvals are not changed.')) return;
+  try {
+    await api().clearTallyLog();
+    clearedAt.value = Date.now();
+    try {
+      localStorage.setItem(CLEARED_KEY(companyId.value), String(clearedAt.value));
+    } catch {
+      // storage not available: cleared for this session only
+    }
+    logDetail.value = null;
+    loadTallyLog();
+  } catch (error) {
+    logError.value = error.message;
+  }
+}
+// Both kinds in one list, newest first.
+const timeline = computed(() => {
+  const rows = [
+    ...tallyLog.value.map((e) => ({ key: `t${e.id}`, kind: 'tally', group: 'tally', at: e.at, entry: e })),
+    ...activity.value.map((e) => {
+      const info = ACTIVITY[e.action] ?? { title: e.action, group: 'approval', tone: 'idle', label: e.action };
+      return { key: `a${e.id}`, kind: 'activity', group: info.group, at: e.createdAt, entry: e, info };
+    }),
+  ];
+  return rows.filter((r) => r.at >= clearedAt.value).sort((a, b) => b.at - a.at);
+});
+const shownLog = computed(() => (logFilter.value === 'all' ? timeline.value : timeline.value.filter((r) => r.group === logFilter.value)));
+const LOG_FILTERS = [
+  { value: 'all', label: 'All' },
+  { value: 'tally', label: 'Tally requests' },
+  { value: 'whatsapp', label: 'WhatsApp' },
+  { value: 'posting', label: 'Posting to Tally' },
+  { value: 'approval', label: 'Approvals' },
+];
+async function openLogEntry(row) {
+  if (logDetail.value?.key === row.key) {
+    logDetail.value = null;
+    return;
+  }
+  if (row.kind === 'activity') {
+    logDetail.value = { key: row.key, ...row.entry };
+    return;
+  }
+  try {
+    const full = (await api().tallyLogEntry(row.entry.id)) ?? { ...row.entry, request: '', response: '(no longer kept)' };
+    logDetail.value = { key: row.key, ...full };
+  } catch (error) {
+    logError.value = error.message;
+  }
+}
+function copyText(text) {
+  navigator.clipboard?.writeText(text ?? '');
+}
+const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const took = (ms) => (ms === null || ms === undefined ? '…' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
+const size = (bytes) => (bytes === null || bytes === undefined ? '' : bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(1)} MB`);
+const RESULT = { ok: 'OK', running: 'Waiting…', timeout: 'Timed out', error: 'Failed', 'tally-error': 'Tally error' };
+watch(companyId, () => {
+  logDetail.value = null;
+  readClearedAt();
+  if (logOpen.value) loadTallyLog();
+});
+onBeforeUnmount(stopLogTimer);
 
 const DEFAULT_MESSAGE = 'Approval needed ({level})\nID: {id}\nPlease reply with YES or NO for approval.';
 // "Sent from" of a rule.
@@ -108,11 +279,15 @@ const rulesMsg = ref(null);
 const editing = ref(false);
 const savingRule = ref(false);
 
+// Max amount 0 = no upper limit (the app saves it as a very large amount).
+const NO_LIMIT = 1_000_000_000_000;
+const isNoLimit = (v) => Number(v) >= NO_LIMIT;
+
 const emptyRule = () => ({
   id: '',
   voucherType: '',
   minAmount: '0',
-  amountLimit: '',
+  amountLimit: '0', // 0 = every amount
   checkerType: 'none',
   checkerValue: '',
   checkerName: '',
@@ -257,7 +432,7 @@ function editRule(r) {
     id: r.id,
     voucherType: r.voucherType,
     minAmount: String(r.minAmount ?? 0),
-    amountLimit: String(r.amountLimit),
+    amountLimit: isNoLimit(r.amountLimit) ? '0' : String(r.amountLimit),
     checkerType: r.checkerType ?? 'none',
     checkerValue: r.checkerValue ?? '',
     checkerName: r.checkerName ?? '',
@@ -303,7 +478,11 @@ async function deleteRule(r) {
 }
 
 const money = (v) => `₹${Number(v || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
-const range = (r) => `${money(r.minAmount ?? r.rangeFrom ?? 0)} – ${money(r.amountLimit)}`;
+const range = (r) => {
+  const min = r.minAmount ?? r.rangeFrom ?? 0;
+  if (!isNoLimit(r.amountLimit)) return `${money(min)} – ${money(r.amountLimit)}`;
+  return Number(min) > 0 ? `${money(min)} and above` : 'Any amount';
+};
 const groupName = (id) => groups.value?.find((g) => g.id === id)?.name;
 function contact(type, value, name) {
   if (!type) return null;
@@ -571,43 +750,55 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
 
     <!-- ============================== SETTINGS ============================== -->
     <section class="card">
-      <h2>Settings · {{ company?.name }}</h2>
+      <header class="settings-bar">
+        <h2>Settings · {{ company?.name }}</h2>
+        <button
+          type="button"
+          class="switch"
+          :class="{ on: settings.enabled }"
+          role="switch"
+          :aria-checked="settings.enabled"
+          :disabled="toggling"
+          @click="toggleEnabled"
+        >
+          <span class="switch__knob" />
+          <span class="switch__text">{{ settings.enabled ? 'Company ON' : 'Company OFF' }}</span>
+        </button>
+      </header>
       <p v-if="settingsMsg" class="alert" :class="`alert--${settingsMsg.tone}`">{{ settingsMsg.text }}</p>
+      <p v-if="!settings.enabled" class="note">OFF: Tally is not scanned and no approval is sent for this company.</p>
 
       <form class="settings" @submit.prevent="saveSettings">
-        <label class="enable" :class="{ on: settings.enabled }">
-          <input v-model="settings.enabled" type="checkbox" />
-          <span>
-            <strong>Enable Voucher Approval</strong> for this company
-            <span class="help block">{{ settings.enabled ? 'On — Optional vouchers in Tally are sent for approval automatically.' : 'Off — Tally is not scanned for this company.' }}</span>
-          </span>
-        </label>
 
         <fieldset class="group">
           <legend>Scanning</legend>
-          <div class="cols">
+          <div class="scan-row">
             <label class="field">
-              <span class="label">Scan Tally for new vouchers every</span>
+              <span class="label">Scan every</span>
               <span class="unit-row">
-                <input v-model.number="settings.syncIntervalMin" type="number" min="1" max="1440" class="num" required />
+                <input v-model.number="settings.syncIntervalMin" type="number" min="1" max="1440" class="num" required title="Default 5 minutes" @change="saveSettings" />
                 <span>minutes</span>
               </span>
-              <span class="help">Default 5 minutes.</span>
             </label>
+            <div class="field">
+              <span class="label">Vouchers dated from</span>
+              <span class="fixed-date" title="Always the current financial year">{{ showDate(defaultRange.dateFrom) }}</span>
+            </div>
+            <div class="field">
+              <span class="label">to</span>
+              <span class="fixed-date" title="Always the current financial year">{{ showDate(defaultRange.dateTo) }}</span>
+            </div>
           </div>
-          <p class="help">Approvals are sent from this company's WhatsApp number (one number per company). Message text and reminder are set in each approval rule below.</p>
         </fieldset>
 
         <div class="footer">
-          <button type="submit" class="btn btn--primary" :disabled="savingSettings">
-            {{ savingSettings ? 'Saving…' : 'Save settings' }}
-          </button>
-          <button type="button" class="btn" :disabled="scanning || !settings.enabled" :title="settings.enabled ? '' : 'Enable and save first'" @click="scanNow">
+          <button type="button" class="btn" :disabled="scanning || !settings.enabled" :title="settings.enabled ? '' : 'Turn Voucher Approval ON first'" @click="scanNow">
             {{ scanning ? 'Scanning Tally…' : 'Scan now' }}
           </button>
           <span class="muted small">
             Last scan: {{ time(syncState?.lastSyncAt) }} · Last AlterID: <span class="mono">{{ syncState?.lastAlterId ?? 0 }}</span>
           </span>
+          <span v-if="saveState" class="save-state" :class="saveState">{{ saveState === 'saving' ? 'Saving…' : '✓ Saved' }}</span>
         </div>
         <p v-if="syncState?.lastError" class="alert alert--bad">Last scan problem: {{ syncState.lastError }}</p>
 
@@ -652,17 +843,13 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
         <h2>Approval rules · {{ company?.name }}</h2>
         <button v-if="!editing" type="button" class="btn btn--primary" @click="newRule">+ Add rule</button>
       </div>
-      <p class="muted small">
-        A rule works when the voucher amount is <strong>between its Min and Max amount</strong> (both included).
-        Example: Sales ₹0 – ₹1,000 → Checker Ramesh, Approver Accounts Group; Sales ₹1,000.01 – ₹1,00,000 → Checker Suresh,
-        Approver Owner. A voucher that no rule covers is logged as "No rule" and not sent.
-        If two rules cover the same amount, the one with the lower Max is used.
-      </p>
       <p v-if="rulesMsg" class="alert" :class="`alert--${rulesMsg.tone}`">{{ rulesMsg.text }}</p>
 
       <!-- Add / edit form -->
       <form v-if="editing" class="rule-form" @submit.prevent="saveRule">
-        <div class="grid">
+        <div class="rule-cols">
+          <!-- Left: who and which vouchers -->
+          <div class="rule-col">
           <label class="field">
             <span class="label">Voucher type</span>
             <select v-if="voucherTypes.length" v-model="form.voucherType" required>
@@ -675,18 +862,6 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
             <span v-if="typesError" class="help warn">Could not load types from Tally ({{ typesError }}). Type it in.</span>
           </label>
 
-          <div class="field">
-            <span class="label">Amount range (₹)</span>
-            <span class="unit-row">
-              <input v-model="form.minAmount" inputmode="decimal" placeholder="Min, e.g. 0" aria-label="Min amount" />
-              <span>to</span>
-              <input v-model="form.amountLimit" inputmode="decimal" placeholder="Max, e.g. 100000" aria-label="Max amount" required />
-            </span>
-            <span class="help">Min – Max: vouchers with an amount in this range use this rule (Min and Max included).</span>
-          </div>
-        </div>
-
-        <div class="grid">
           <fieldset class="contact">
             <legend>Checker <span class="muted">(optional)</span></legend>
             <select v-model="form.checkerType" @change="switchType('checker')">
@@ -733,39 +908,40 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
           <datalist id="va-contacts">
             <option v-for="c in contacts" :key="c.phone" :value="c.name">{{ c.phone }}</option>
           </datalist>
-        </div>
+          </div>
 
-        <div class="grid">
+          <!-- Right: amount, reminder, message -->
+          <div class="rule-col">
+          <div class="amount-pair">
+            <label class="field">
+              <span class="label">Min amount (₹)</span>
+              <input v-model="form.minAmount" inputmode="decimal" placeholder="0" />
+            </label>
+            <label class="field">
+              <span class="label">Max amount (₹) <span class="muted">0 = no limit</span></span>
+              <input v-model="form.amountLimit" inputmode="decimal" placeholder="0" />
+            </label>
+          </div>
           <label class="field">
-            <span class="label">Send approvals from</span>
-            <input :value="companyNumber ? numberLabel(companyNumber) : 'No WhatsApp number'" readonly disabled />
-            <span v-if="!companyNumber" class="help warn">
-              No WhatsApp number linked to this company. <router-link to="/whatsapp">Connect WhatsApp</router-link>
-            </span>
-            <span class="help">Automatic: this company's WhatsApp number (one number per company). Replies come back to it.</span>
-          </label>
-
-          <label class="field">
-            <span class="label">Reminder if no reply after</span>
+            <span class="label">Reminder after</span>
             <span class="unit-row">
-              <input v-model.number="form.reminderHours" type="number" min="0" max="168" step="0.5" class="num" />
+              <input v-model.number="form.reminderHours" type="number" min="0" max="168" step="0.5" class="num" title="0 = no reminder" />
               <span>hours</span>
             </span>
-            <span class="help">0 = no reminders.</span>
           </label>
-
           <label class="field">
-            <span class="label">Message text (optional)</span>
+            <span class="label">Message text <span class="muted">(optional)</span></span>
             <textarea
               v-model="form.messageTemplate"
               rows="3"
               maxlength="1000"
               :placeholder="DEFAULT_MESSAGE"
               :class="{ invalid: templateError }"
+              title="Placeholders: {level} {id} {voucher_id} {type} {number} {date} {party} {amount}"
             ></textarea>
             <span v-if="templateError" class="help bad">{{ templateError }}</span>
-            <span class="help">Empty = the standard message. Must contain {id}. Placeholders: {level} {id} {voucher_id} {type} {number} {date} {party} {amount}</span>
           </label>
+          </div>
         </div>
 
         <p v-if="usesGroup && missingGroups.length && !groupsError" class="alert alert--warn">
@@ -785,6 +961,10 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
             {{ savingRule ? 'Saving…' : form.id ? 'Save rule' : 'Add rule' }}
           </button>
           <button type="button" class="btn" @click="editing = false">Cancel</button>
+          <span v-if="companyNumber" class="muted small send-from">Sent from {{ numberLabel(companyNumber) }}</span>
+          <span v-else class="help warn send-from">
+            No WhatsApp number linked to this company. <router-link to="/whatsapp">Connect WhatsApp</router-link>
+          </span>
         </div>
       </form>
 
@@ -989,6 +1169,136 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
         </div>
       </nav>
     </section>
+
+    <!-- ============================== ACTIVITY LOG ============================== -->
+    <section class="card">
+      <div class="head">
+        <button type="button" class="log-toggle" :aria-expanded="logOpen" @click="toggleLog">
+          <svg class="log-toggle__chevron" :class="{ open: logOpen }" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
+          <h2>Activity log · {{ company?.name }}</h2>
+        </button>
+        <span v-if="logOpen" class="log-actions">
+          <span class="muted small">Live · {{ shownLog.length }} entr{{ shownLog.length === 1 ? 'y' : 'ies' }}</span>
+          <button type="button" class="btn btn--sm btn--danger-line" :disabled="!timeline.length" @click="clearLogs">Clear logs</button>
+        </span>
+      </div>
+      <p class="muted small">
+        Everything Voucher Approval does, by time: requests to Tally, approvals sent on WhatsApp, reminders, YES / NO replies
+        and vouchers made Regular in Tally. Click a row for details.
+      </p>
+
+      <template v-if="logOpen">
+        <div class="log-filters">
+          <button
+            v-for="f in LOG_FILTERS"
+            :key="f.value"
+            type="button"
+            class="log-chip"
+            :class="{ on: logFilter === f.value }"
+            @click="logFilter = f.value"
+          >
+            {{ f.label }}
+          </button>
+        </div>
+        <p v-if="logError" class="alert alert--bad">{{ logError }}</p>
+        <p v-if="!shownLog.length" class="muted small">Nothing yet. Press <em>Scan now</em> above to see Tally requests.</p>
+        <div v-else class="table-wrap">
+          <table class="table log-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>What happened</th>
+                <th>Voucher</th>
+                <th>Took</th>
+                <th>Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="row in shownLog" :key="row.key">
+                <!-- a request to Tally -->
+                <tr v-if="row.kind === 'tally'" class="log-row" :class="{ open: logDetail?.key === row.key }" @click="openLogEntry(row)">
+                  <td class="mono">{{ clock(row.at) }}</td>
+                  <td>
+                    <span class="log-src log-src--tally">Tally</span>
+                    <strong>{{ row.entry.name }}</strong>
+                    <div class="muted small mono">{{ row.entry.kind }}<template v-if="row.entry.requestId"> · {{ row.entry.requestId }}</template></div>
+                  </td>
+                  <td>
+                    {{ row.entry.voucherType || '—' }}
+                    <div v-if="row.entry.dates" class="muted small">{{ row.entry.dates }}</div>
+                  </td>
+                  <td class="mono" :class="{ slow: row.entry.ms >= 10000 }">{{ took(row.entry.ms) }}</td>
+                  <td>
+                    <span class="log-badge" :class="`log-badge--${row.entry.status}`">{{ RESULT[row.entry.status] ?? row.entry.status }}</span>
+                    <div class="muted small">{{ row.entry.error || row.entry.summary }}<template v-if="row.entry.bytes !== null"> · {{ size(row.entry.bytes) }}</template></div>
+                  </td>
+                </tr>
+                <!-- an approval's activity (WhatsApp / posting / approval) -->
+                <tr v-else class="log-row" :class="{ open: logDetail?.key === row.key }" @click="openLogEntry(row)">
+                  <td class="mono">{{ clock(row.at) }}<div class="muted small">{{ new Date(row.at).toLocaleDateString() }}</div></td>
+                  <td>
+                    <span class="log-src" :class="`log-src--${row.group}`">{{ row.group === 'whatsapp' ? 'WhatsApp' : row.group === 'posting' ? 'Tally' : 'Approval' }}</span>
+                    <strong>{{ row.info.title }}</strong>
+                    <div class="muted small">
+                      <template v-if="LEVEL[row.entry.level]">{{ LEVEL[row.entry.level] }}</template>
+                      <template v-if="row.entry.actorNumber || row.entry.senderNumber"> · {{ plusNo(row.entry.actorNumber || row.entry.senderNumber) }}</template>
+                    </div>
+                  </td>
+                  <td>
+                    <span class="mono">{{ row.entry.code }}</span>
+                    <div class="muted small">{{ row.entry.voucherType }} {{ row.entry.voucherNo }}<template v-if="row.entry.party"> · {{ row.entry.party }}</template><template v-if="row.entry.amount !== null"> · {{ money(row.entry.amount) }}</template></div>
+                  </td>
+                  <td class="muted">—</td>
+                  <td><span class="log-badge" :class="`log-badge--${row.info.tone === 'bad' ? 'error' : row.info.tone === 'ok' ? 'ok' : 'idle'}`">{{ row.info.label }}</span></td>
+                </tr>
+
+                <!-- details -->
+                <tr v-if="logDetail?.key === row.key" class="log-detail">
+                  <td colspan="5">
+                    <template v-if="row.kind === 'tally'">
+                      <div class="log-meta">
+                        <span><span class="muted">Address:</span> <span class="mono">{{ logDetail.url }}</span></span>
+                        <span v-if="logDetail.company"><span class="muted">Company:</span> {{ logDetail.company }}</span>
+                        <span v-if="logDetail.filter"><span class="muted">Filter:</span> <span class="mono">{{ logDetail.filter }}</span></span>
+                      </div>
+                      <div class="log-xml">
+                        <div>
+                          <div class="log-xml__head">
+                            <strong>Request sent to Tally</strong>
+                            <button type="button" class="btn btn--sm btn--link" @click.stop="copyText(logDetail.request)">Copy</button>
+                          </div>
+                          <pre>{{ logDetail.request || '(no body: a plain check that Tally is running)' }}</pre>
+                        </div>
+                        <div>
+                          <div class="log-xml__head">
+                            <strong>Tally's answer</strong>
+                            <button type="button" class="btn btn--sm btn--link" @click.stop="copyText(logDetail.response)">Copy</button>
+                          </div>
+                          <pre>{{ logDetail.response || (logDetail.status === 'running' ? 'Waiting for Tally…' : logDetail.error || '(nothing)') }}</pre>
+                        </div>
+                      </div>
+                    </template>
+                    <template v-else>
+                      <div class="log-meta">
+                        <span><span class="muted">When:</span> {{ new Date(logDetail.createdAt).toLocaleString() }}</span>
+                        <span><span class="muted">Approval:</span> <span class="mono">{{ logDetail.code }}</span></span>
+                        <span v-if="logDetail.level !== 'system'"><span class="muted">Level:</span> {{ LEVEL[logDetail.level] }}</span>
+                        <span v-if="logDetail.actorNumber"><span class="muted">From:</span> {{ plusNo(logDetail.actorNumber) }}</span>
+                        <span v-if="logDetail.senderNumber"><span class="muted">Sent by:</span> {{ plusNo(logDetail.senderNumber) }}</span>
+                        <span v-if="logDetail.chatId"><span class="muted">Chat:</span> <span class="mono">{{ logDetail.chatId }}</span></span>
+                        <span v-if="logDetail.waMessageId"><span class="muted">Message ID:</span> <span class="mono">{{ logDetail.waMessageId }}</span></span>
+                      </div>
+                      <pre v-if="logDetail.rawText" class="log-text">{{ logDetail.rawText }}</pre>
+                      <p v-else class="muted small">No text.</p>
+                    </template>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+      </template>
+    </section>
   </template>
 </template>
 
@@ -1016,6 +1326,214 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
   display: grid;
   gap: 16px;
   margin-top: 6px;
+}
+/* ---- Tally request log */
+.log-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+.log-toggle h2 {
+  margin: 0;
+}
+.log-toggle__chevron {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  transition: transform 0.15s;
+}
+.log-toggle__chevron.open {
+  transform: rotate(90deg);
+}
+.log-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.btn--danger-line {
+  border-color: var(--bad);
+  color: var(--bad);
+  background: transparent;
+}
+.btn--danger-line:not(:disabled):hover {
+  background: var(--bad-bg, #fdecec);
+}
+.log-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 10px;
+}
+.log-chip {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.log-chip.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.log-src {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  background: var(--idle-bg);
+  color: var(--muted);
+  vertical-align: 1px;
+}
+.log-src--tally,
+.log-src--posting {
+  background: #e8effa;
+  color: #2a67b1;
+}
+.log-src--whatsapp {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.log-text {
+  margin: 0;
+  padding: 10px;
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.log-row {
+  cursor: pointer;
+}
+.log-row:hover td,
+.log-row.open td {
+  background: var(--idle-bg);
+}
+.log-table .slow {
+  color: var(--bad);
+  font-weight: 700;
+}
+.log-badge {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--idle-bg);
+  color: var(--muted);
+}
+.log-badge--ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.log-badge--error,
+.log-badge--timeout,
+.log-badge--tally-error {
+  background: var(--bad-bg, #fdecec);
+  color: var(--bad);
+}
+.log-detail td {
+  background: var(--bg);
+}
+.log-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  font-size: 12.5px;
+  margin-bottom: 8px;
+}
+.log-xml {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.log-xml__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  margin-bottom: 4px;
+}
+.log-xml pre {
+  margin: 0;
+  max-height: 320px;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.settings-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+.settings-bar h2 {
+  margin: 0;
+}
+.note {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--idle-bg);
+  color: var(--muted);
+  font-size: 13px;
+}
+/* ON / OFF switch (as in Master with AI) */
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--line);
+  background: var(--idle-bg);
+  border-radius: 999px;
+  padding: 3px 12px 3px 3px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.switch:disabled {
+  opacity: 0.7;
+  cursor: wait;
+}
+.switch__knob {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+.switch.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
 }
 .enable {
   display: flex;
@@ -1063,6 +1581,87 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
   grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
   gap: 16px 24px;
   align-items: start;
+}
+.scan-row {
+  display: grid;
+  grid-template-columns: auto minmax(160px, 1fr) minmax(160px, 1fr);
+  gap: 16px;
+  align-items: end;
+}
+.scan-row .field {
+  margin: 0;
+}
+.fixed-date {
+  display: block;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--idle-bg);
+  color: var(--muted);
+  font-size: 14px;
+  cursor: default;
+}
+.scan-row .num {
+  width: 90px;
+}
+@media (max-width: 720px) {
+  .scan-row {
+    grid-template-columns: 1fr;
+  }
+}
+.save-state {
+  margin-left: auto;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.save-state.saved {
+  color: var(--ok);
+  font-weight: 600;
+}
+.range-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 6px;
+}
+.type-view,
+.type-edit,
+.type-edit__dates,
+.type-edit__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.type-edit {
+  gap: 6px 10px;
+}
+.type-view__own {
+  font-weight: 600;
+}
+.type-dates input {
+  width: 132px;
+  padding: 4px 8px;
+}
+.btn--sm {
+  padding: 5px 12px;
+  font-size: 12.5px;
+}
+.btn--link {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  padding-left: 6px;
+  padding-right: 6px;
+}
+.btn--link:not(:disabled):hover {
+  color: var(--fg);
+  text-decoration: underline;
+}
+.btn--link:disabled {
+  background: transparent;
+  border-color: transparent;
 }
 .type-scan {
   margin-top: 18px;
@@ -1309,6 +1908,35 @@ textarea:focus {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+.rule-cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+  align-items: start;
+}
+.rule-col {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+  min-width: 0;
+}
+.amount-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.rule-col textarea {
+  width: 100%;
+  box-sizing: border-box;
+}
+.send-from {
+  margin-left: auto;
+}
+@media (max-width: 720px) {
+  .rule-cols {
+    grid-template-columns: 1fr;
+  }
 }
 .rule-form {
   display: grid;

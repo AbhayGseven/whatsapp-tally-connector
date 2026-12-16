@@ -2,7 +2,7 @@ import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { openTempDb, addCompany } from '../helpers/tempDb.js';
 import { getDb, insertAccount, deleteCompany } from '../../electron/services/database.js';
-import { VoucherApprovalService, VaError } from '../../electron/services/voucherApproval/index.js';
+import { VoucherApprovalService, VaError, currentFinancialYear } from '../../electron/services/voucherApproval/index.js';
 import { withRanges } from '../../electron/services/voucherApproval/rules.js';
 import * as store from '../../electron/services/voucherApproval/store.js';
 
@@ -136,4 +136,24 @@ test('removing a company turns approval off but keeps its settings and rules', (
   assert.equal(store.getSettings('c2').enabled, false);
   assert.equal(store.listRules('c2').length, 1);
   assert.equal(store.listRules('c1').length, 1, 'other company untouched');
+});
+
+test('settings: date range of the vouchers asked from Tally', () => {
+  assert.equal(svc.getSettings('c1').dateFrom, null, 'no range by default');
+  const saved = svc.saveSettings('c1', { dateFrom: '2026-04-01', dateTo: '2027-03-31' });
+  assert.equal(saved.dateFrom, '20260401');
+  assert.equal(saved.dateTo, '20270331');
+  assert.equal(svc.saveSettings('c1', { dateTo: '' }).dateTo, null, 'empty = no limit');
+  assert.equal(svc.getSettings('c1').dateFrom, '20260401', 'the other side is kept');
+  assert.throws(() => svc.saveSettings('c1', { dateFrom: '2026-02-30' }), /"From" is not a valid date/);
+  assert.throws(() => svc.saveSettings('c1', { dateFrom: '2027-04-01', dateTo: '2027-03-31' }), /on or before/);
+  assert.equal(svc.saveSettings('c1', { dateFrom: '', dateTo: '' }).dateFrom, null);
+});
+
+test('default date range of every voucher type: the current financial year (moves on on 1 April)', () => {
+  assert.deepEqual(currentFinancialYear(new Date(2026, 11, 16)), { from: '20260401', to: '20270331' });
+  assert.deepEqual(currentFinancialYear(new Date(2027, 2, 31)), { from: '20260401', to: '20270331' });
+  assert.deepEqual(currentFinancialYear(new Date(2027, 3, 1)), { from: '20270401', to: '20280331' });
+  const s = svc.getSettings('c1');
+  assert.deepEqual(s.defaultRange, { dateFrom: currentFinancialYear().from, dateTo: currentFinancialYear().to });
 });

@@ -919,6 +919,13 @@ const MIGRATIONS = [
    );
    CREATE INDEX IF NOT EXISTS api_deliveries_due ON api_deliveries (status, next_attempt_at);
    CREATE INDEX IF NOT EXISTS api_deliveries_created ON api_deliveries (created_at)`,
+  // 50: Voucher Approval - the date range of the vouchers asked from Tally (YYYYMMDD,
+  //     null = no limit). A smaller range keeps Tally's work small on a large company.
+  `ALTER TABLE va_settings ADD COLUMN date_from TEXT;
+   ALTER TABLE va_settings ADD COLUMN date_to TEXT;`,
+  // 51: Voucher Approval - a date range per voucher type (YYYYMMDD, null = the company's range).
+  `ALTER TABLE va_type_sync ADD COLUMN date_from TEXT;
+   ALTER TABLE va_type_sync ADD COLUMN date_to TEXT;`,
 ];
 
 let db = null;

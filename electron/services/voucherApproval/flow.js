@@ -266,7 +266,7 @@ export class ApprovalFlow {
 
   async #ensurePdf(approval, company) {
     if (this.#hasTallyPdf(approval)) return approval.pdfPath;
-    const voucher = await this.ctx.source.full(this.#config(), company.name, approval.guid);
+    const voucher = await this.ctx.source.full(this.#config(), company.name, approval.guid, { voucherType: approval.voucherType });
     if (!voucher) throw new Error('The voucher no longer exists in Tally.');
     return this.#makePdf(approval, company, voucher);
   }
@@ -571,7 +571,7 @@ export class ApprovalFlow {
     const company = getCompany(approval.companyId);
     if (!company) return note('Narration not written: company not found.');
     const config = this.#config();
-    const voucher = await this.ctx.source.full(config, company.name, approval.guid);
+    const voucher = await this.ctx.source.full(config, company.name, approval.guid, { voucherType: approval.voucherType });
     if (!voucher) return note('Narration not written: the voucher was deleted in Tally.');
     if (voucher.isCancelled) return note('Narration not written: the voucher was cancelled in Tally.');
     if (!voucher.isOptional) return note('Narration not written: the voucher is no longer Optional in Tally.');
@@ -587,7 +587,7 @@ export class ApprovalFlow {
       if (error.notSent) return note(`Narration not written: ${errorText(error)}`);
       sendError = error; // no answer: Tally may have changed it - read it back
     }
-    const after = await this.ctx.source.full(config, company.name, approval.guid).catch(() => null);
+    const after = await this.ctx.source.full(config, company.name, approval.guid, { voucherType: approval.voucherType }).catch(() => null);
     if (after && hasApprovalLines(after.narration, approval, store.listLog(approval.id))) {
       store.setAlterId(approval.id, after.alterId);
       return note(`Rejection written in the Tally narration (the voucher stays Optional).`);
@@ -648,7 +648,7 @@ export class ApprovalFlow {
     let voucher;
     try {
       config = this.#config();
-      voucher = await this.ctx.source.full(config, company.name, approval.guid);
+      voucher = await this.ctx.source.full(config, company.name, approval.guid, { voucherType: approval.voucherType });
     } catch (error) {
       return fail(errorText(error), { retry: true }); // could not read: nothing was sent to Tally
     }
@@ -686,7 +686,7 @@ export class ApprovalFlow {
     }
 
     // Read it back: the same voucher must now be Regular, with the same amount and lines.
-    const after = await this.ctx.source.full(config, company.name, approval.guid).catch(() => null);
+    const after = await this.ctx.source.full(config, company.name, approval.guid, { voucherType: approval.voucherType }).catch(() => null);
     if (!after || after.isOptional) return fail('Tally answered OK but the voucher is still Optional.', { blocked: true });
     transition(approval.id, approval.status, S.POSTED);
     store.setPostFlags(approval.id, { autoRetry: false, blocked: false });

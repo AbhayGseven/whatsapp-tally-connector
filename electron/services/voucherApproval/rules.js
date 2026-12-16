@@ -27,6 +27,11 @@ export function templateProblem(text) {
   return null;
 }
 
+// Max amount 0 (or empty) on the screen = no upper limit: every amount from the Min up.
+// Saved as this very large amount (the database needs a Max above 0), shown as "No limit".
+export const NO_LIMIT = 1_000_000_000_000;
+export const isNoLimit = (amountLimit) => Number(amountLimit) >= NO_LIMIT;
+
 const sameType = (a, b) => String(a ?? '').trim().toLowerCase() === String(b ?? '').trim().toLowerCase();
 // Compare in paise so 1000.00 vs 999.999999 rounding cannot change the result.
 const paise = (value) => Math.round(Number(value) * 100);
@@ -73,8 +78,10 @@ export function validateRule(input, existing = []) {
   const voucherType = typeof input?.voucherType === 'string' ? input.voucherType.trim() : '';
   if (!voucherType) throw new RuleError('Choose a voucher type.');
 
-  const amountLimit = Number(String(input.amountLimit ?? '').replace(/,/g, '').trim());
-  if (!Number.isFinite(amountLimit) || amountLimit <= 0) throw new RuleError('Max amount must be a number greater than 0.');
+  const maxText = String(input.amountLimit ?? '').replace(/,/g, '').trim();
+  const maxNumber = maxText === '' ? 0 : Number(maxText);
+  if (!Number.isFinite(maxNumber) || maxNumber < 0) throw new RuleError('Max amount must be 0 (no limit) or more.');
+  const amountLimit = maxNumber === 0 || maxNumber >= NO_LIMIT ? NO_LIMIT : maxNumber;
   const minText = String(input.minAmount ?? '').replace(/,/g, '').trim();
   const minAmount = minText === '' ? 0 : Number(minText);
   if (!Number.isFinite(minAmount) || minAmount < 0) throw new RuleError('Min amount must be 0 or more.');

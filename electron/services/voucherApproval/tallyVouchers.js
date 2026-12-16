@@ -13,23 +13,45 @@ const escapeXml = (text) =>
 // Inside a TDL formula string double quotes cannot be escaped; GUIDs never contain them.
 const tdlString = (text) => escapeXml(String(text ?? '').replace(/"/g, ''));
 
-// Vouchers are period-bound in Tally; ask for the widest range so no date is missed.
+// Vouchers are period-bound in Tally. Without a range set on the screen the widest range
+// is asked for so no date is missed; a range set on the screen (range: { from, to },
+// YYYYMMDD, either may be null) keeps Tally's work small on a large company.
 // TYPE="Date" is needed: without it Tally ignores the dates and uses its own period (up to
 // its current date), so a voucher dated after that date was never found by the scan.
-const ALL_DATES = '<SVFROMDATE TYPE="Date">19000101</SVFROMDATE><SVTODATE TYPE="Date">20991231</SVTODATE>';
+export const FIRST_DATE = '19000101';
+export const LAST_DATE = '20991231';
+const isYmd = (text) => /^\d{8}$/.test(String(text ?? ''));
+export function dateVars(range) {
+  const from = isYmd(range?.from) ? range.from : FIRST_DATE;
+  const to = isYmd(range?.to) ? range.to : LAST_DATE;
+  return `<SVFROMDATE TYPE="Date">${from}</SVFROMDATE><SVTODATE TYPE="Date">${to}</SVTODATE>`;
+}
+const hasRange = (range) => isYmd(range?.from) || isYmd(range?.to);
 const FIELDS =
   'GUID, MASTERID, ALTERID, VOUCHERNUMBER, VOUCHERTYPENAME, DATE, PARTYLEDGERNAME, AMOUNT, ISOPTIONAL, ISCANCELLED, ISDELETED, NARRATION, ENTEREDBY';
 
-function collection({ company, id, body, formulas = '' }) {
+// The vouchers to read: of ONE voucher type when it is known, else of the whole company.
+//   <TYPE>Vouchers : VoucherType</TYPE><CHILDOF>"Sales"</CHILDOF>
+// makes Tally walk only that type's own list of vouchers (as its Voucher Register does),
+// not every voucher of the company with a "$VoucherTypeName = ..." test on each one: on a
+// large company that is far less work and memory for Tally.
+export function voucherSource(voucherType) {
+  const type = String(voucherType ?? '').trim();
+  return type
+    ? `<TYPE>Vouchers : VoucherType</TYPE><CHILDOF>"${tdlString(type)}"</CHILDOF>`
+    : '<TYPE>Voucher</TYPE>';
+}
+
+function collection({ company, id, body, formulas = '', range = null, voucherType = null }) {
   return `<ENVELOPE>
   <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>${id}</ID></HEADER>
   <BODY><DESC>
     <STATICVARIABLES>
       <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-      <SVCURRENTCOMPANY>${escapeXml(company)}</SVCURRENTCOMPANY>${ALL_DATES}
+      <SVCURRENTCOMPANY>${escapeXml(company)}</SVCURRENTCOMPANY>${dateVars(range)}
     </STATICVARIABLES>
     <TDL><TDLMESSAGE>
-      <COLLECTION NAME="${id}" ISMODIFY="No"><TYPE>Voucher</TYPE>${body}</COLLECTION>${formulas}
+      <COLLECTION NAME="${id}" ISMODIFY="No">${voucherSource(voucherType)}${body}</COLLECTION>${formulas}
     </TDLMESSAGE></TDL>
   </DESC></BODY>
 </ENVELOPE>`;
@@ -38,46 +60,50 @@ function collection({ company, id, body, formulas = '' }) {
 // Every voucher created or altered after `afterAlterId` (optional or not, so a
 // pending voucher that was made regular or cancelled in Tally is noticed too).
 // optionalOnly: the first scan (of a company / a voucher type) reads only Optional vouchers.
-// voucherType: only vouchers of this type (the scan asks once per type of the rules).
-export function changedVouchersRequest(company, afterAlterId, { optionalOnly = false, voucherType = null } = {}) {
+// voucherType: only vouchers of this type (Child Of the type - the scan asks once per type).
+// range: the date range set on the screen (null = all dates).
+export function changedVouchersRequest(company, afterAlterId, { optionalOnly = false, voucherType = null, range = null } = {}) {
   const after = Math.max(0, Math.floor(Number(afterAlterId) || 0));
-  const type = voucherType ? ` AND $VoucherTypeName = "${tdlString(voucherType)}"` : '';
   return collection({
     company,
     id: 'WATCVaChanged',
+    range,
+    voucherType,
     body: `<FETCH>${FIELDS}</FETCH><FILTER>WATCVaFilter</FILTER>`,
-    formulas: `<SYSTEM TYPE="Formulae" NAME="WATCVaFilter">$AlterID &gt; ${after}${optionalOnly ? ' AND $IsOptional' : ''}${type}</SYSTEM>`,
+    formulas: `<SYSTEM TYPE="Formulae" NAME="WATCVaFilter">$AlterID &gt; ${after}${optionalOnly ? ' AND $IsOptional' : ''}</SYSTEM>`,
   });
 }
 
-// The highest AlterID of any voucher (start point after the first scan).
-export function maxAlterIdRequest(company) {
-  return collection({ company, id: 'WATCVaAlterIds', body: '<FETCH>ALTERID</FETCH>' });
+// The highest AlterID (start point after the first scan) - of one voucher type when given:
+// AlterIDs only grow, so a later change of that type always has a higher one.
+export function maxAlterIdRequest(company, { range = null, voucherType = null } = {}) {
+  return collection({ company, id: 'WATCVaAlterIds', body: '<FETCH>ALTERID</FETCH>', range, voucherType });
 }
 
 // Several vouchers by GUID, light fields only (to notice deleted vouchers).
-export function vouchersByGuidRequest(company, guids) {
+export function vouchersByGuidRequest(company, guids, { range = null, voucherType = null } = {}) {
   const condition = guids.map((g) => `$GUID = "${tdlString(g)}"`).join(' OR ');
   return collection({
     company,
     id: 'WATCVaByGuid',
+    range,
+    voucherType,
     body: '<FETCH>GUID, ALTERID, ISOPTIONAL, ISCANCELLED</FETCH><FILTER>WATCVaGuids</FILTER>',
     formulas: `<SYSTEM TYPE="Formulae" NAME="WATCVaGuids">${condition}</SYSTEM>`,
   });
 }
 
-// One voucher with every native field and its entry lists, exactly as Tally
-// stores it: used to send it back unchanged except ISOPTIONAL.
-// NATIVEMETHOD * alone returns the entry lists EMPTY (checked on TallyPrime), so
-// the ledger / inventory entries are fetched explicitly as well.
-export function fullVoucherRequest(company, guid) {
+// One voucher with what the app reads from it: its own fields and its ledger / item
+// lines. Only these are asked for - not every native field (NATIVEMETHOD *), which
+// made Tally build each voucher completely and needed far more memory. Approving
+// sends only ISOPTIONAL / NARRATION by MasterID, so nothing else is needed.
+export function fullVoucherRequest(company, guid, { range = null, voucherType = null } = {}) {
   return collection({
     company,
     id: 'WATCVaFull',
-    body:
-      '<NATIVEMETHOD>*</NATIVEMETHOD>' +
-      '<FETCH>ALLLEDGERENTRIES, ALLINVENTORYENTRIES, LEDGERENTRIES, INVENTORYENTRIES</FETCH>' +
-      '<FILTER>WATCVaOne</FILTER>',
+    range,
+    voucherType,
+    body: `<FETCH>${FIELDS}, ALLLEDGERENTRIES, ALLINVENTORYENTRIES, LEDGERENTRIES, INVENTORYENTRIES</FETCH><FILTER>WATCVaOne</FILTER>`,
     formulas: `<SYSTEM TYPE="Formulae" NAME="WATCVaOne">$GUID = "${tdlString(guid)}"</SYSTEM>`,
   });
 }
@@ -232,7 +258,19 @@ export function parseImportResult(xml) {
 
 // client: createTallyClient() (needs postXml). All methods throw TallyError when
 // Tally is closed or answers with an error.
-export function createVoucherSource(client) {
+// rangeFor(companyName, voucherType): the date range set on the screen ({ from, to },
+// YYYYMMDD or null): the voucher type's own range, else the company's - every voucher
+// request asks only for those dates. voucherType may be null (then the company's range).
+// With a voucher type the requests read only that type's vouchers (Child Of). A voucher
+// not found that way (outside the range, or its type was changed in Tally) is looked for
+// once more over the whole company, so it is never taken for deleted. A voucher already
+// waiting for approval that is not found inside the range is looked for once more over
+// all dates, so a voucher outside the range is never taken for deleted.
+export function createVoucherSource(client, { rangeFor = () => null } = {}) {
+  const rangeOf = (company, voucherType = null) => {
+    const range = rangeFor(company, voucherType || null);
+    return hasRange(range) ? range : null;
+  };
   async function exportXml(config, body) {
     const xml = await client.postXml(config, body);
     const error = tallyErrorIn(xml);
@@ -240,11 +278,12 @@ export function createVoucherSource(client) {
     return xml;
   }
   return {
-    async changedSince(config, company, afterAlterId, options) {
-      return parseVouchers(await exportXml(config, changedVouchersRequest(company, afterAlterId, options))).map(({ raw, ...v }) => v);
+    async changedSince(config, company, afterAlterId, options = {}) {
+      const request = changedVouchersRequest(company, afterAlterId, { ...options, range: rangeOf(company, options.voucherType) });
+      return parseVouchers(await exportXml(config, request)).map(({ raw, ...v }) => v);
     },
-    async maxAlterId(config, company) {
-      const xml = await exportXml(config, maxAlterIdRequest(company));
+    async maxAlterId(config, company, { voucherType = null } = {}) {
+      const xml = await exportXml(config, maxAlterIdRequest(company, { range: rangeOf(company, voucherType), voucherType }));
       let max = 0;
       for (const m of xml.slice(Math.max(0, xml.indexOf('<DATA>'))).matchAll(/<ALTERID(?:\s[^>]*)?>\s*(\d+)\s*<\/ALTERID>/gi)) {
         max = Math.max(max, Number(m[1]));
@@ -252,17 +291,24 @@ export function createVoucherSource(client) {
       return max;
     },
     // GUIDs that still exist in Tally (with their state), in batches of 40.
-    async existing(config, company, guids) {
+    // Only this voucher type and the date range are read - never the whole company or all
+    // dates again: a voucher not found there counts as gone (deleted, or moved to another
+    // type / out of the year), so a large company is never scanned in full.
+    async existing(config, company, guids, { voucherType = null } = {}) {
       const found = new Map();
+      const range = rangeOf(company, voucherType);
       for (let i = 0; i < guids.length; i += 40) {
-        const xml = await exportXml(config, vouchersByGuidRequest(company, guids.slice(i, i + 40)));
+        const xml = await exportXml(config, vouchersByGuidRequest(company, guids.slice(i, i + 40), { range, voucherType }));
         for (const v of parseVouchers(xml)) found.set(v.guid, v);
       }
       return found;
     },
-    // Full voucher (with `raw` XML), or null if it no longer exists.
-    async full(config, company, guid) {
-      return parseVouchers(await exportXml(config, fullVoucherRequest(company, guid))).find((v) => v.guid === guid) ?? null;
+    // The voucher with its lines (and `raw` XML), or null if it is not in this voucher type
+    // and date range (no second read of the whole company).
+    async full(config, company, guid, { voucherType = null } = {}) {
+      const range = rangeOf(company, voucherType);
+      const xml = await exportXml(config, fullVoucherRequest(company, guid, { range, voucherType }));
+      return parseVouchers(xml).find((v) => v.guid === guid) ?? null;
     },
     // Optional -> Regular for one voucher (see approveXml). A problem found
     // before anything is sent is marked notSent (safe to report, nothing changed).

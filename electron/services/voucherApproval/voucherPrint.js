@@ -17,6 +17,7 @@
 //   Amount (in words) :  INR Twelve Thousand Only     ₹ 12,000.00
 //   Receiver's Signature                     Authorised Signatory
 import { attr, childText, tallyErrorIn, TallyError } from '../tallyApi.js';
+import { dateVars, voucherSource } from './tallyVouchers.js';
 
 const escapeXml = (text) =>
   String(text ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
@@ -35,17 +36,19 @@ function collection(company, id, body, formulas = '', vars = '') {
 }
 
 // One voucher by its MasterID, with its ledger lines (and items, only to see if it has any).
-export function voucherForPrintRequest(company, masterId) {
+// voucherType: read only that type's vouchers (Child Of), not the whole company's.
+// range: { from, to } YYYYMMDD (the current financial year); null = all dates.
+export function voucherForPrintRequest(company, masterId, voucherType = null, range = null) {
   const id = Math.floor(Number(masterId));
   if (!Number.isFinite(id) || id <= 0) throw new TallyError('The voucher has no MasterID in Tally.');
   return collection(
     company,
     'WATCPrintVoucher',
-    `<COLLECTION NAME="WATCPrintVoucher" ISMODIFY="No"><TYPE>Voucher</TYPE>
+    `<COLLECTION NAME="WATCPrintVoucher" ISMODIFY="No">${voucherSource(voucherType)}
       <FETCH>DATE, MASTERID, VOUCHERTYPENAME, VOUCHERNUMBER, NARRATION, ALLLEDGERENTRIES, LEDGERENTRIES, ALLINVENTORYENTRIES, INVENTORYENTRIES</FETCH>
       <FILTER>WATCPrintThis</FILTER></COLLECTION>`,
     `<SYSTEM TYPE="Formulae" NAME="WATCPrintThis">$MasterID = ${id}</SYSTEM>`,
-    ALL_DATES,
+    range ? dateVars(range) : ALL_DATES,
   );
 }
 

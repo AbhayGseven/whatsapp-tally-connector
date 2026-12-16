@@ -74,7 +74,7 @@ export function attr(openTag, name) {
 }
 
 // Tally answers in UTF-8 or UTF-16 (with a BOM) depending on version and settings.
-function decodeBody(buffer) {
+export function decodeBody(buffer) {
   const bytes = new Uint8Array(buffer);
   if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes.subarray(2));
   if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes.subarray(2));
@@ -221,6 +221,7 @@ export function createTallyClient({ fetch: fetchImpl = globalThis.fetch, timeout
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
+      if (error instanceof TallyError) throw error; // already in plain words (e.g. from a TallyGuard)
       const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError';
       throw new TallyError(
         timedOut && config.secure

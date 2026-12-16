@@ -21,6 +21,8 @@ const SETTINGS_DEFAULTS = {
   messageTemplate: null,
   postingPaused: false,
   postingPausedReason: null,
+  dateFrom: null, // YYYYMMDD: vouchers from this date (null = no limit)
+  dateTo: null, // YYYYMMDD: vouchers up to this date (null = no limit)
 };
 
 export function getSettings(companyId) {
@@ -35,6 +37,8 @@ export function getSettings(companyId) {
     messageTemplate: row.message_template,
     postingPaused: row.posting_paused === 1,
     postingPausedReason: row.posting_paused_reason ?? null,
+    dateFrom: row.date_from ?? null,
+    dateTo: row.date_to ?? null,
   };
 }
 
@@ -43,13 +47,13 @@ export function saveSettings(companyId, patch) {
   db()
     .prepare(
       `INSERT INTO va_settings (company_id, enabled, sync_interval_min, sender_session_id, reminder_hours, message_template, dry_run, pdf_source,
-         posting_paused, posting_paused_reason, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         posting_paused, posting_paused_reason, date_from, date_to, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(company_id) DO UPDATE SET enabled = excluded.enabled, sync_interval_min = excluded.sync_interval_min,
          sender_session_id = excluded.sender_session_id, reminder_hours = excluded.reminder_hours,
          message_template = excluded.message_template, dry_run = excluded.dry_run, pdf_source = excluded.pdf_source,
          posting_paused = excluded.posting_paused, posting_paused_reason = excluded.posting_paused_reason,
-         updated_at = excluded.updated_at`,
+         date_from = excluded.date_from, date_to = excluded.date_to, updated_at = excluded.updated_at`,
     )
     .run(
       companyId,
@@ -62,6 +66,8 @@ export function saveSettings(companyId, patch) {
       'tally', // pdf_source (migration 15): only Tally's original print is used
       next.postingPaused ? 1 : 0,
       next.postingPaused ? next.postingPausedReason ?? null : null,
+      next.dateFrom ?? null,
+      next.dateTo ?? null,
       Date.now(),
     );
   return getSettings(companyId);
@@ -118,6 +124,8 @@ const mapTypeSync = (row) =>
         lastSyncAt: row.last_sync_at ?? null,
         lastFound: row.last_found ?? 0,
         lastError: row.last_error ?? null,
+        dateFrom: row.date_from ?? null, // this type's own date range (null = the company's)
+        dateTo: row.date_to ?? null,
       }
     : null;
 
@@ -128,15 +136,20 @@ export const listTypeSync = (companyId) =>
   db().prepare('SELECT * FROM va_type_sync WHERE company_id = ? ORDER BY voucher_type COLLATE NOCASE').all(companyId).map(mapTypeSync);
 
 export function saveTypeSync(companyId, voucherType, patch) {
-  const next = { lastAlterId: 0, lastSyncAt: null, lastFound: 0, lastError: null, ...getTypeSync(companyId, voucherType), ...patch };
+  const next = {
+    lastAlterId: 0, lastSyncAt: null, lastFound: 0, lastError: null, dateFrom: null, dateTo: null,
+    ...getTypeSync(companyId, voucherType), ...patch,
+  };
   db()
     .prepare(
-      `INSERT INTO va_type_sync (company_id, type_key, voucher_type, last_alter_id, last_sync_at, last_found, last_error)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO va_type_sync (company_id, type_key, voucher_type, last_alter_id, last_sync_at, last_found, last_error, date_from, date_to)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (company_id, type_key) DO UPDATE SET voucher_type = excluded.voucher_type, last_alter_id = excluded.last_alter_id,
-         last_sync_at = excluded.last_sync_at, last_found = excluded.last_found, last_error = excluded.last_error`,
+         last_sync_at = excluded.last_sync_at, last_found = excluded.last_found, last_error = excluded.last_error,
+         date_from = excluded.date_from, date_to = excluded.date_to`,
     )
-    .run(companyId, typeKey(voucherType), String(voucherType).trim(), next.lastAlterId, next.lastSyncAt, next.lastFound, next.lastError);
+    .run(companyId, typeKey(voucherType), String(voucherType).trim(), next.lastAlterId, next.lastSyncAt, next.lastFound, next.lastError,
+      next.dateFrom ?? null, next.dateTo ?? null);
   return getTypeSync(companyId, voucherType);
 }
 
@@ -452,6 +465,26 @@ function mapLog(row) {
 
 export function listLog(approvalId) {
   return db().prepare('SELECT * FROM va_log WHERE approval_id = ? ORDER BY id').all(approvalId).map(mapLog);
+}
+
+// The company's latest activity of every approval (sent on WhatsApp, replies, posted to
+// Tally, cancelled ...), newest first, with the voucher it is about - for the log screen.
+export function listCompanyLog(companyId, { limit = 300 } = {}) {
+  return db()
+    .prepare(
+      `SELECT l.*, a.approval_code, a.voucher_type, a.voucher_no, a.party, a.amount
+       FROM va_log l JOIN va_approvals a ON a.id = l.approval_id
+       WHERE a.company_id = ? ORDER BY l.id DESC LIMIT ?`,
+    )
+    .all(companyId, Math.max(1, Math.min(1000, Number(limit) || 300)))
+    .map((row) => ({
+      ...mapLog(row),
+      code: row.approval_code,
+      voucherType: row.voucher_type,
+      voucherNo: row.voucher_no,
+      party: row.party,
+      amount: row.amount,
+    }));
 }
 
 // The approval a WhatsApp message we sent (SENT / REMINDER) belongs to - for quoted replies.

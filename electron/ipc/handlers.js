@@ -7,13 +7,14 @@
 //  - never returns secrets.
 import { app, clipboard, ipcMain, shell } from 'electron';
 import { appState } from '../services/appState.js';
-import { getDeviceUuid, listAccounts } from '../services/database.js';
+import { getCompany, getDeviceUuid, listAccounts } from '../services/database.js';
 import { TallyError, tallyService } from '../services/tallyService.js';
 import { getStartupInfo, setStartupEnabled } from '../services/startupService.js';
 import { installDownloadedUpdate } from '../services/updateService.js';
 import { UserError, whatsappService } from '../services/whatsappService.js';
 import { SettingsError, companySettingsService } from '../services/companySettingsService.js';
 import { VaError, voucherApprovalService } from '../services/voucherApproval/index.js';
+import { vaTallyLog } from '../services/voucherApproval/tallyLog.js';
 import { OrError, outstandingReminderService } from '../services/outstanding/index.js';
 import { VaiError, voucherAiService } from '../services/voucherAi/index.js';
 import { MaiError, masterAiService } from '../services/masterAi/index.js';
@@ -429,6 +430,15 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRu
   });
   handle('va:scan-now', isTrustedSender, (companyId) => voucherApprovalService.scanNow(vaCompany(companyId)));
   handle('va:resume-posting', isTrustedSender, (companyId) => voucherApprovalService.resumePosting(vaCompany(companyId)));
+  // Log of the requests Voucher Approval sent to Tally (this company's and those without one).
+  handle('va:tally-log', isTrustedSender, (companyId) => vaTallyLog.list({ company: getCompany(vaCompany(companyId))?.name ?? null }));
+  handle('va:tally-log-entry', isTrustedSender, (id) => vaTallyLog.get(Number(id)));
+  // The approvals' activity (WhatsApp sent / replies / posted ...), saved in the database.
+  handle('va:activity-log', isTrustedSender, (companyId) => voucherApprovalService.activityLog(vaCompany(companyId)));
+  handle('va:tally-log-clear', isTrustedSender, () => {
+    vaTallyLog.clear();
+    return true;
+  });
   handle('va:recheck', isTrustedSender, (companyId) => voucherApprovalService.recheckNoRule(vaCompany(companyId)));
   handle('va:list-approvals', isTrustedSender, (payload) => {
     const { companyId, filters } = requireObject(payload);

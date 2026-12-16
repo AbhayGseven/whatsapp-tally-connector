@@ -78,8 +78,8 @@ tallyClient.postXml = async (_config, body) => {
   let list = all;
   if (guids.length) list = all.filter((v) => guids.includes(v.guid));
   else if (after >= 0) list = all.filter((v) => v.alterId > after && (!optionalOnly || v.isOptional));
-  // Like Tally: $VoucherTypeName = "..." (case ignored) - the scan asks once per rule type.
-  const onlyType = body.match(/\$VoucherTypeName = "([^"]+)"/)?.[1];
+  // Like Tally: Child Of the voucher type (case ignored) - the scan asks once per rule type.
+  const onlyType = body.match(/<CHILDOF>"([^"]+)"<\/CHILDOF>/)?.[1];
   if (onlyType) {
     tally.typeRequests = [...(tally.typeRequests ?? []), onlyType];
     list = list.filter((v) => v.voucherType.toLowerCase() === onlyType.toLowerCase());
