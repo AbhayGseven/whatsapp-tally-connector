@@ -10,6 +10,8 @@ const license = computed(() => status.license);
 const busy = ref(null);
 const message = ref(null);
 const reactivating = ref(false);
+const changingTally = ref(false); // "Change" the Tally address (activated PC)
+const tallyNow = ref(null); // the saved Tally address, as shown
 const serial = ref('');
 const detecting = ref(false);
 const readError = ref(null);
@@ -33,8 +35,8 @@ const STATES = {
   trial: { label: 'Free trial', tone: 'info', text: '' },
   expired: { label: 'Expired', tone: 'bad', text: 'Your subscription has expired. Contact sales to renew.' },
   suspended: { label: 'Suspended', tone: 'bad', text: 'Your license is suspended. Please contact sales.' },
-  offline: { label: 'Check needed', tone: 'bad', text: 'Connect this PC to the internet and press Check now.' },
-  clock_error: { label: 'Clock wrong', tone: 'bad', text: "Correct this PC's date and time, then press Check now." },
+  offline: { label: 'Check needed', tone: 'bad', text: 'Connect this PC to the internet: the license is checked again by itself.' },
+  clock_error: { label: 'Clock wrong', tone: 'bad', text: "Correct this PC's date and time: the license is checked again by itself." },
   tally_mismatch: { label: 'Other Tally', tone: 'bad', text: 'This license is for another Tally. Connect the right Tally, or activate again.' },
 };
 
@@ -43,7 +45,6 @@ const activated = computed(() => Boolean(license.value.licenseKey) && !['not_act
 const needsActivation = computed(
   () => ['not_activated', 'invalid', 'tally_mismatch'].includes(license.value.state) || reactivating.value,
 );
-const canCheck = computed(() => activated.value && !license.value.devMode && license.value.state !== 'not_configured');
 const daysLeft = computed(() => {
   const d = license.value.daysLeft;
   if (d === null || d === undefined) return '';
@@ -75,7 +76,7 @@ async function detectSerial() {
 watch(
   tally,
   () => {
-    if (!addressReady || !needsActivation.value) return;
+    if (!addressReady || (!needsActivation.value && !changingTally.value)) return;
     clearTimeout(autoTimer);
     serial.value = '';
     readError.value = null;
@@ -84,9 +85,15 @@ watch(
   { deep: true },
 );
 
+const shownAddress = (config) => {
+  const f = tallyUrlFrom(config);
+  return isLocalTallyUrl(f.url) ? `${f.url}:${f.port}` : f.url;
+};
+
 async function loadTallyAddress() {
   try {
     const saved = await window.connector.license.tallyAddress();
+    tallyNow.value = saved ? shownAddress(saved) : null;
     if (saved) return Object.assign(tally, tallyUrlFrom(saved));
     await status.init();
     Object.assign(tally, tallyUrlFrom(status.appInfo?.defaultTally));
@@ -118,6 +125,20 @@ async function run(kind, action, success) {
   }
 }
 
+// A new Tally address for an activated PC: tested and saved (a wrong one is never
+// stored), then the serial is read from it. Another Tally -> the license asks to activate.
+async function saveTally() {
+  const view = await run('tally', async () => {
+    await window.connector.tally.saveConfig(address());
+    const found = await detectSerial();
+    return found;
+  }, (found) => (found ? `Tally address saved. Tally serial ${found}.` : 'Tally address saved.'));
+  if (view !== null) {
+    changingTally.value = false;
+    await loadTallyAddress();
+  }
+}
+
 async function activate() {
   const view = await run('activate', () => window.connector.license.activateFromTally(address()), (v) =>
     v.usable ? (v.state === 'trial' ? `Free trial started: ${v.daysLeft} days.` : 'Activated.') : 'Activated, but the license is not active yet.',
@@ -125,8 +146,6 @@ async function activate() {
   if (view) reactivating.value = false;
 }
 
-const checkNow = () =>
-  run('check', () => window.connector.license.checkNow(), (v) => (v.lastError ? null : v.usable ? 'License checked: active.' : 'License checked.'));
 </script>
 
 <template>
@@ -157,17 +176,34 @@ const checkNow = () =>
         </span>
       </InfoRow>
       <InfoRow label="Last checked">{{ formatTimestamp(license.lastCheckAt) }}</InfoRow>
+      <InfoRow label="Tally" mono>
+        {{ tallyNow || '—' }}
+        <button v-if="!changingTally && !needsActivation" type="button" class="link" @click="changingTally = true">Change</button>
+      </InfoRow>
     </dl>
 
-    <div v-if="activated" class="actions">
-      <button v-if="canCheck" type="button" class="btn" :disabled="!!busy || license.checking" @click="checkNow">
-        {{ busy === 'check' || license.checking ? 'Checking…' : 'Check now' }}
-      </button>
-      <button v-if="!needsActivation && !license.devMode" type="button" class="btn" :disabled="!!busy" @click="reactivating = true">
-        Activate again
-      </button>
-      <router-link v-if="license.usable" to="/tally" class="btn btn--primary">Open the connector →</router-link>
-    </div>
+    <form v-if="activated && changingTally && !needsActivation" class="form change" autocomplete="off" @submit.prevent="saveTally">
+      <div class="row">
+        <label class="field grow">
+          <span>Tally URL</span>
+          <input v-model="tally.url" type="text" placeholder="localhost" spellcheck="false" />
+        </label>
+        <label v-if="needsPort" class="field port">
+          <span>Port</span>
+          <input v-model="tally.port" type="text" inputmode="numeric" placeholder="9000" />
+        </label>
+      </div>
+      <p v-if="detecting || serial || readError" class="small read" :class="readError ? 'bad' : serial ? 'ok' : 'muted'">
+        <template v-if="detecting">Reading Tally…</template>
+        <template v-else-if="serial">✓ Tally serial {{ serial }}</template>
+        <template v-else>{{ readError }}</template>
+      </p>
+      <div class="actions">
+        <button type="submit" class="btn btn--primary" :disabled="!!busy || !address().host">{{ busy === 'tally' ? 'Saving…' : 'Save' }}</button>
+        <button type="button" class="btn" :disabled="!!busy" @click="(changingTally = false), loadTallyAddress()">Cancel</button>
+      </div>
+    </form>
+
   </section>
 
   <section v-if="needsActivation && !license.devMode && license.state !== 'not_configured'" class="card">
@@ -211,6 +247,8 @@ const checkNow = () =>
 .grow { flex: 1 1 300px; }
 .port { width: 100px; }
 .read { margin: 0; }
+.change { margin-top: 14px; }
+.link { background: none; border: 0; padding: 0 0 0 10px; color: var(--accent); cursor: pointer; font: inherit; font-size: 13px; text-decoration: underline; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
 .small { font-size: 13px; }
 .muted { color: var(--muted); }

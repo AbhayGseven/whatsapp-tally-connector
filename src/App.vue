@@ -47,7 +47,7 @@ const allGroups = [
   {
     title: 'Setup',
     links: [
-      { to: '/tally', icon: 'tally', label: 'Configure Tally' },
+      // Configure Tally is not in the menu: the Tally address is set (and changed) on the License page.
       { to: '/companies', icon: 'company', label: 'Connect Company' },
       { to: '/whatsapp', icon: 'whatsapp', label: 'Connect WhatsApp' },
       { to: '/settings', icon: 'settings', label: 'Settings' },

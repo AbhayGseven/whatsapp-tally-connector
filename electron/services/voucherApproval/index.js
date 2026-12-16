@@ -424,7 +424,7 @@ export class VoucherApprovalService {
   async listVoucherTypes(companyId) {
     const company = requireCompany(companyId);
     const config = this.#tally.getConfig();
-    if (!config) throw new VaError('Configure Tally first.');
+    if (!config) throw new VaError('Connect to Tally first (License page: Tally URL).');
     return this.#tally.client.listVoucherTypes(config, company.name);
   }
 
@@ -502,7 +502,7 @@ export class VoucherApprovalService {
     const result = { checked: latest.size, sent: 0, stillNoRule: 0, notOptional: 0, error: null };
     if (latest.size === 0) return result;
     const config = this.#tally.getConfig();
-    if (!config) throw new VaError('Configure Tally first.');
+    if (!config) throw new VaError('Connect to Tally first (License page: Tally URL).');
     const rules = store.listRules(companyId);
     for (const approval of latest.values()) {
       let voucher;
@@ -609,7 +609,7 @@ export class VoucherApprovalService {
       throw new VaError('This voucher already has a newer approval. Use that one.');
     }
     const config = this.#tally.getConfig();
-    if (!config) throw new VaError('Configure Tally first.');
+    if (!config) throw new VaError('Connect to Tally first (License page: Tally URL).');
     let voucher;
     try {
       voucher = await this.#source.full(config, company.name, approval.guid, { voucherType: approval.voucherType });

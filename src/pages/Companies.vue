@@ -69,8 +69,8 @@ onMounted(async () => {
   </header>
 
   <section v-if="!configured" class="card empty">
-    <p class="lead">Configure Tally first.</p>
-    <router-link to="/tally" class="btn btn--primary">Go to Configure Tally</router-link>
+    <p class="lead">Connect to Tally first.</p>
+    <router-link to="/license" class="btn btn--primary">Go to License</router-link>
   </section>
 
   <template v-else>

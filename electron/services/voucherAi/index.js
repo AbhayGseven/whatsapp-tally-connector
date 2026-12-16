@@ -1156,7 +1156,7 @@ export class VoucherAiService {
   async listVoucherTypes(companyId) {
     const company = requireCompany(companyId);
     const config = this.#tally.getConfig();
-    if (!config) throw new VaiError('Configure Tally first.');
+    if (!config) throw new VaiError('Connect to Tally first (License page: Tally URL).');
     const types = await this.#tally.source.voucherTypes(config, company.name);
     return types.map((t) => {
       const base = baseOf(types, t.name);
@@ -1166,7 +1166,7 @@ export class VoucherAiService {
 
   async listLedgers(companyId) {
     const company = requireCompany(companyId);
-    if (!this.#tally.getConfig()) throw new VaiError('Configure Tally first.');
+    if (!this.#tally.getConfig()) throw new VaiError('Connect to Tally first (License page: Tally URL).');
     const { data } = await this.#mastersOf(company, { fresh: true });
     return { salesLedgers: data.salesLedgers, purchaseLedgers: data.purchaseLedgers, parties: data.parties.length, items: data.items.length };
   }

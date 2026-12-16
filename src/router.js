@@ -25,7 +25,7 @@ const Email = () => import('./pages/Email.vue');
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
-    { path: '/', redirect: '/tally' },
+    { path: '/', redirect: '/companies' },
     { path: '/tally', name: 'tally', component: TallySetup, meta: { title: 'Configure Tally' } },
     { path: '/companies', name: 'companies', component: Companies, meta: { title: 'Connect Company' } },
     { path: '/whatsapp', name: 'whatsapp', component: WhatsAppConnection, meta: { title: 'Connect WhatsApp' } },
@@ -42,7 +42,7 @@ const router = createRouter({
     ...(FEATURES.email ? [{ path: '/email', name: 'email', component: Email, meta: { title: 'Email' } }] : []),
     { path: '/status', name: 'status', component: ConnectionStatus, meta: { title: 'Connection Status' } },
     { path: '/license', name: 'license', component: License, meta: { title: 'License', open: true } },
-    { path: '/:pathMatch(.*)*', redirect: '/tally' },
+    { path: '/:pathMatch(.*)*', redirect: '/companies' },
   ],
 });
 

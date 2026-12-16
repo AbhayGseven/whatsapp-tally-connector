@@ -75,7 +75,7 @@ export class TallyService extends EventEmitter {
 
   #requireConfig() {
     const config = this.getConfig();
-    if (!config) throw new TallyError('Configure Tally first (Tally Setup).');
+    if (!config) throw new TallyError('Connect to Tally first (License page: Tally URL).');
     return config;
   }
 
