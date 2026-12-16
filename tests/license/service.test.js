@@ -493,6 +493,20 @@ test('the trial uses its settings: length and limits', async () => {
   assert.equal(svc.apiEnabled(), false);
 });
 
+test('a trial extended by Gseven (its own trial_days) runs longer, at the next check', async () => {
+  firestore.docs.set('public/settings', { trial_days: 14 });
+  await svc.start();
+  tallySerial = NEW_SERIAL;
+  await svc.activateFromTally(null);
+  clock.now = Date.UTC(2027, 0, 29, 6, 0); // 29 Jan: the 14-day trial ended yesterday
+  assert.equal((await svc.checkNow()).state, 'expired');
+  firestore.docs.get(`trials/${NEW_SERIAL}`).trial_days = 30; // edited in ERPNext
+  const view = await svc.checkNow();
+  assert.equal(view.state, 'trial');
+  assert.equal(view.plan, '30-day free trial');
+  assert.equal(view.expiryDate, '2027-02-13');
+});
+
 test('the trial ends after 7 days and cannot be started again (reinstall)', async () => {
   await svc.start();
   tallySerial = NEW_SERIAL;

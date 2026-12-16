@@ -9,7 +9,8 @@
 //                             ({machine: hash of this PC's id}); only Gseven can delete it
 //   trials/<serial>           a free trial of a serial that is NOT in serials/: created once
 //                             by the first PC (start = Google's time), that PC only,
-//                             public/settings.trial_days long (default 7)
+//                             public/settings.trial_days long (default 7), or its own
+//                             trial_days when Gseven set one (extended); notes optional
 //   public/settings           sales contact, trial settings (trials_enabled, trial_days,
 //                             trial_daily_message_limit, trial_max_whatsapp_accounts,
 //                             trial_api_enabled)
@@ -315,7 +316,8 @@ export class LicenseService extends EventEmitter {
     const started = trial.data.started_at instanceof Date ? trial.data.started_at.getTime() : NaN;
     if (!Number.isFinite(started)) throw notRegistered();
     const int = (v, fallback) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Math.trunc(Number(v)) : fallback);
-    const days = Math.min(TRIAL_MAX_DAYS, Math.max(1, int(settings.trial_days, TRIAL_DAYS)));
+    // this trial's own length (set by Gseven when extending it), else the general one
+    const days = Math.min(TRIAL_MAX_DAYS, Math.max(1, int(trial.data.trial_days, int(settings.trial_days, TRIAL_DAYS))));
     const startDate = dateIn(started);
     return {
       v: 1,
