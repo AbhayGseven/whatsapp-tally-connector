@@ -74,7 +74,7 @@ export function attr(openTag, name) {
 }
 
 // Tally answers in UTF-8 or UTF-16 (with a BOM) depending on version and settings.
-function decodeBody(buffer) {
+export function decodeBody(buffer) {
   const bytes = new Uint8Array(buffer);
   if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes.subarray(2));
   if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes.subarray(2));
@@ -137,9 +137,16 @@ export const LICENSE_REQUEST = `<ENVELOPE>
 </ENVELOPE>`;
 
 // The serial number from Tally's answer, or null (educational / unlicensed mode gives 0 or nothing).
+// Read from the collection's object only: with a company open, TallyPrime puts a <CMPINFO> block
+// before it that has its own <SERIALNUMBER>0</SERIALNUMBER> (the company's count of serial-number
+// masters, not the license).
 export function parseLicense(xml) {
-  const serial = childText(xml, 'SERIALNUMBER').replace(/[\s,-]/g, '');
-  return { serial: /^\d{6,20}$/.test(serial) && !/^0+$/.test(serial) ? serial : null, accountId: childText(xml, 'ACCOUNTID') || null };
+  const text = String(xml ?? '');
+  const object = text.match(/<WATCLICENSEINFO\b[\s\S]*?<\/WATCLICENSEINFO>/i)?.[0];
+  const data = text.match(/<DATA>[\s\S]*<\/DATA>/i)?.[0];
+  const part = object ?? data ?? text.replace(/<CMPINFO>[\s\S]*?<\/CMPINFO>/gi, '');
+  const serial = childText(part, 'SERIALNUMBER').replace(/[\s,-]/g, '');
+  return { serial: /^\d{6,20}$/.test(serial) && !/^0+$/.test(serial) ? serial : null, accountId: childText(part, 'ACCOUNTID') || null };
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -214,6 +221,7 @@ export function createTallyClient({ fetch: fetchImpl = globalThis.fetch, timeout
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
+      if (error instanceof TallyError) throw error; // already in plain words (e.g. from a TallyGuard)
       const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError';
       throw new TallyError(
         timedOut && config.secure

@@ -123,7 +123,6 @@ export class Scheduler {
       summary.types = [];
       const seen = new Set();
       let companyMax = state.lastAlterId;
-      let tallyMax = null; // highest AlterID in Tally, read once for a type's first scan
       let allOk = true;
       for (const type of types) {
         const ts = store.getTypeSync(companyId, type);
@@ -135,8 +134,8 @@ export class Scheduler {
           if (firstScan) {
             // A new type: its vouchers that are Optional now, then continue from today's AlterID.
             vouchers = await source.changedSince(config, company.name, 0, { optionalOnly: true, voucherType: type });
-            if (tallyMax === null) tallyMax = await source.maxAlterId(config, company.name);
-            maxAlterId = Math.max(maxAlterId, tallyMax);
+            // The type's highest AlterID (in its date range): later changes are always higher.
+            maxAlterId = Math.max(maxAlterId, await source.maxAlterId(config, company.name, { voucherType: type }));
           } else {
             vouchers = await source.changedSince(config, company.name, from, { voucherType: type });
           }
@@ -180,11 +179,18 @@ export class Scheduler {
       const active = store.listByStatus(companyId, ACTIVE_STATUSES).filter((a) => !seen.has(a.guid));
       if (active.length) {
         try {
-          const existing = await source.existing(config, company.name, [...new Set(active.map((a) => a.guid))]);
+          // One look-up per voucher type, each with that type's date range.
+          const existing = new Map();
+          const byType = new Map();
+          for (const a of active) byType.set(store.typeKey(a.voucherType), [...(byType.get(store.typeKey(a.voucherType)) ?? []), a]);
+          for (const list of byType.values()) {
+            const found = await source.existing(config, company.name, [...new Set(list.map((a) => a.guid))], { voucherType: list[0].voucherType });
+            for (const [guid, v] of found) existing.set(guid, v);
+          }
           for (const approval of active) {
             const v = existing.get(approval.guid);
             const reason = !v
-              ? 'The voucher was deleted in Tally.'
+              ? 'The voucher was deleted in Tally, or its voucher type or date (current financial year) was changed.'
               : v.isCancelled
                 ? 'The voucher was cancelled in Tally.'
                 : !v.isOptional && approval.status !== S.POST_FAILED && approval.status !== S.APPROVED

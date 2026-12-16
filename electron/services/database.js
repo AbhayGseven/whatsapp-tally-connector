@@ -919,11 +919,19 @@ const MIGRATIONS = [
    );
    CREATE INDEX IF NOT EXISTS api_deliveries_due ON api_deliveries (status, next_attempt_at);
    CREATE INDEX IF NOT EXISTS api_deliveries_created ON api_deliveries (created_at)`,
-  // 50: Action queue order - priority (1 instant: someone waits in the chat, 2 normal:
+  // 50: Voucher Approval - the date range of the vouchers asked from Tally (YYYYMMDD,
+  //     null = no limit). A smaller range keeps Tally's work small on a large company.
+  `ALTER TABLE va_settings ADD COLUMN date_from TEXT;
+   ALTER TABLE va_settings ADD COLUMN date_to TEXT;`,
+  // 51: Voucher Approval - a date range per voucher type (YYYYMMDD, null = the company's range).
+  `ALTER TABLE va_type_sync ADD COLUMN date_from TEXT;
+   ALTER TABLE va_type_sync ADD COLUMN date_to TEXT;`,
+  // 52: Action queue order - priority (1 instant: someone waits in the chat, 2 normal:
   //     WhatsApp API and other sends, 3 bulk: reminders), fair turns between API keys
   //     (fair_key / fair_rank), the WhatsApp number a job uses (resource), when it really
   //     ran (started_at: the speed limit survives a restart) and whether a bulk job was
-  //     moved up after waiting long (aged). Adds only what is missing (safe to run twice).
+  //     moved up after waiting long (aged). Adds only what is missing (safe to run twice):
+  //     the whatsapp-api branch had it as v50 before master's Voucher Approval 50 / 51.
   migrateQueueOrder,
 ];
 
@@ -931,6 +939,9 @@ const INSTANT_KINDS = ['as.reply', 'va.send', 'va.reply', 'va.text', 'vai.reply'
 
 function migrateQueueOrder(database) {
   const columns = new Set(database.prepare("SELECT name FROM pragma_table_info('action_queue')").all().map((r) => r.name));
+  // Run again (a database that had this migration under another number): keep the order
+  // the jobs already have - a bulk job moved up, the API keys' turns.
+  const fresh = !columns.has('priority');
   const add = (name, type) => {
     if (!columns.has(name)) database.exec(`ALTER TABLE action_queue ADD COLUMN ${name} ${type}`);
   };
@@ -949,14 +960,18 @@ function migrateQueueOrder(database) {
     CREATE INDEX IF NOT EXISTS action_queue_served ON action_queue (resource, priority, fair_rank)
       WHERE status IN ('pending', 'running');
   `);
-  // Jobs already in the queue get their place in the new order.
+  // Jobs already in the queue get their place in the new order (only when the columns are new).
   const instant = INSTANT_KINDS.map((k) => `'${k}'`).join(', ');
+  if (fresh) {
+    database.exec(`
+      UPDATE action_queue SET priority = CASE
+        WHEN kind IN (${instant}) THEN 1
+        WHEN kind LIKE 'or.%' THEN 3
+        ELSE 2 END
+      WHERE status IN ('pending', 'running');
+    `);
+  }
   database.exec(`
-    UPDATE action_queue SET priority = CASE
-      WHEN kind IN (${instant}) THEN 1
-      WHEN kind LIKE 'or.%' THEN 3
-      ELSE 2 END
-    WHERE status IN ('pending', 'running');
     UPDATE action_queue SET resource = CASE
       WHEN lane = 'whatsapp' AND json_extract(payload, '$.accountId') IS NOT NULL THEN 'wa:' || json_extract(payload, '$.accountId')
       WHEN lane = 'tally' THEN 'tally'
@@ -966,11 +981,15 @@ function migrateQueueOrder(database) {
       WHEN feature = 'whatsapp_api' THEN 'key:' || COALESCE((SELECT key_id FROM api_jobs WHERE api_jobs.queue_job_id = action_queue.id), '-')
       ELSE 'feature:' || COALESCE(feature, kind) END
     WHERE fair_key IS NULL;
-    UPDATE action_queue SET fair_rank = ranked.rn
-    FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY resource, fair_key ORDER BY id) AS rn
-          FROM action_queue WHERE status IN ('pending', 'running') AND priority = 2) AS ranked
-    WHERE action_queue.id = ranked.id;
   `);
+  if (fresh) {
+    database.exec(`
+      UPDATE action_queue SET fair_rank = ranked.rn
+      FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY resource, fair_key ORDER BY id) AS rn
+            FROM action_queue WHERE status IN ('pending', 'running') AND priority = 2) AS ranked
+      WHERE action_queue.id = ranked.id;
+    `);
+  }
 }
 
 let db = null;
@@ -991,8 +1010,18 @@ function repairBranchNumbering() {
   if (has('api_keys') && !has('as_settings')) db.exec('PRAGMA user_version = 43');
 }
 
+// A database of the whatsapp-api branch from before master's Voucher Approval migrations
+// ran the queue order as v50 (now v52) and has no va_settings.date_from (master's v50). It
+// is set back to v49 so master's 50 / 51 run; v52 then finds the queue columns there.
+function repairQueueNumbering() {
+  if (db.prepare('PRAGMA user_version').get().user_version !== 50) return;
+  const has = (table, column) => Boolean(db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column));
+  if (has('action_queue', 'priority') && !has('va_settings', 'date_from')) db.exec('PRAGMA user_version = 49');
+}
+
 function migrate() {
   repairBranchNumbering();
+  repairQueueNumbering();
   const current = db.prepare('PRAGMA user_version').get().user_version;
   if (current > MIGRATIONS.length) {
     throw new Error(

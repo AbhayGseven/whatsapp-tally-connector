@@ -31,6 +31,8 @@ import { SessionManager } from './services/sessionManager.js';
 import { whatsappService } from './services/whatsappService.js';
 import { tallyService } from './services/tallyService.js';
 import { voucherApprovalService } from './services/voucherApproval/index.js';
+import { vaTallyLog } from './services/voucherApproval/tallyLog.js';
+import { TallyGuard } from './services/tallyGuard.js';
 import { outstandingReminderService } from './services/outstanding/index.js';
 import { voucherAiService } from './services/voucherAi/index.js';
 import { masterAiService } from './services/masterAi/index.js';
@@ -398,7 +400,12 @@ function startServices() {
   tallyService.on('companies-changed', () => masterAiService.pruneCompanies());
   // Feature 1: Voucher Approval - scans Tally per company, sends PDFs, reads replies.
   voucherApprovalService.init({
-    tallyClient: createTallyClient({ timeoutMs: 30_000 }),
+    // Every request of this feature to Tally is logged (shown on its screen, kept in memory),
+    // and goes through a TallyGuard: one request at a time, and after a request timed out
+    // nothing more is sent until Tally answers a light check - requests never pile up in Tally.
+    // 120 s: a large company may need time; a request left behind keeps Tally busy anyway.
+    // (The log is inside the guard: it shows Tally's own time, and the guard's checks too.)
+    tallyClient: createTallyClient({ timeoutMs: 120_000, fetch: new TallyGuard().wrapFetch(vaTallyLog.wrapFetch()) }),
     getTallyConfig: () => tallyService.getConfig(),
     whatsapp: whatsappService,
     router: messageRouter,

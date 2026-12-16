@@ -53,7 +53,7 @@ const tallyClient = {
 tallyClient.postXml = async (_config, body) => {
   down();
   // A Tally error for one voucher type's request only (to test that the others still run).
-  if (tally.failType && body.includes(`$VoucherTypeName = "${tally.failType}"`)) return '<ENVELOPE><LINEERROR>Could not read this type</LINEERROR></ENVELOPE>';
+  if (tally.failType && body.includes(`<CHILDOF>"${tally.failType}"</CHILDOF>`)) return '<ENVELOPE><LINEERROR>Could not read this type</LINEERROR></ENVELOPE>';
   if (body.includes('<USE>Printed Invoice</USE>')) {
     tally.prints = (tally.prints ?? 0) + 1;
     if (tally.printBroken) return '<ENVELOPE><LINEERROR>Could not print</LINEERROR></ENVELOPE>';
@@ -87,10 +87,10 @@ tallyClient.postXml = async (_config, body) => {
   let list = all;
   if (guids.length) list = all.filter((v) => guids.includes(v.guid));
   else if (after >= 0) list = all.filter((v) => v.alterId > after && (!optionalOnly || v.isOptional));
-  // Like Tally: $VoucherTypeName = "..." (case ignored) - the scan asks once per rule type.
-  const onlyType = body.match(/\$VoucherTypeName = "([^"]+)"/)?.[1];
+  // Like Tally: Child Of the voucher type (case ignored) - the scan asks once per rule type.
+  const onlyType = body.match(/<CHILDOF>"([^"]+)"<\/CHILDOF>/)?.[1];
   if (onlyType) {
-    tally.typeRequests = [...(tally.typeRequests ?? []), onlyType];
+    if (body.includes('WATCVaChanged')) tally.typeRequests = [...(tally.typeRequests ?? []), onlyType]; // the scans only
     list = list.filter((v) => v.voucherType.toLowerCase() === onlyType.toLowerCase());
   }
   const xml = list

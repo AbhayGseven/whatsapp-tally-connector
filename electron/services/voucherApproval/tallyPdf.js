@@ -11,6 +11,7 @@
 // Only "Printed Invoice" is used: Tally's plain "Voucher" report blocked Tally
 // when requested over HTTP, so it is never requested.
 import { TallyError, parseVoucherTypes, voucherTypesRequest } from '../tallyApi.js';
+import { dateVars } from './tallyVouchers.js';
 import {
   baseTypeOf,
   companyForPrintRequest,
@@ -24,7 +25,8 @@ import {
 const escapeXml = (text) =>
   String(text ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
 
-export function printRequest(company, masterId) {
+// range: { from, to } YYYYMMDD - the current financial year shown on the screen; null = all dates.
+export function printRequest(company, masterId, range = null) {
   const id = Math.floor(Number(masterId));
   if (!Number.isFinite(id) || id <= 0) throw new TallyError('The voucher has no MasterID in Tally.');
   return `<ENVELOPE>
@@ -33,7 +35,7 @@ export function printRequest(company, masterId) {
     <STATICVARIABLES>
       <SVEXPORTFORMAT>$$SysName:HTML</SVEXPORTFORMAT>
       <SVCURRENTCOMPANY>${escapeXml(company)}</SVCURRENTCOMPANY>
-      <SVFROMDATE TYPE="Date">19000101</SVFROMDATE><SVTODATE TYPE="Date">20991231</SVTODATE>
+      ${dateVars(range)}
     </STATICVARIABLES>
     <TDL><TDLMESSAGE>
       <REPORT NAME="WATCVaPrint" ISMODIFY="No"><USE>Printed Invoice</USE><OBJECT>Voucher : "ID:${id}"</OBJECT></REPORT>
@@ -75,7 +77,7 @@ export function combinePrintHtml(htmls) {
 export const PRINT_SCALE = 0.64;
 
 // client: createTallyClient() (needs postXml). render(html, file, { scale }) writes the PDF.
-export function createTallyPdf(client, render) {
+export function createTallyPdf(client, render, { rangeFor = () => null } = {}) {
   let queue = Promise.resolve();
   // Voucher types and company header per company, read once every 10 minutes.
   const cache = new Map();
@@ -96,7 +98,11 @@ export function createTallyPdf(client, render) {
   async function printHtml(config, company, voucher) {
     let info = null;
     try {
-      info = parseVoucherForPrint(await client.postXml(config, voucherForPrintRequest(company, voucher.masterId)));
+      // Only the voucher's own type (Child Of) in the current year - never the whole company.
+      // Not found there -> Tally's "Printed Invoice" below (it opens the voucher by its ID).
+      info = parseVoucherForPrint(
+        await client.postXml(config, voucherForPrintRequest(company, voucher.masterId, voucher.voucherType || null, rangeFor(company) ?? null)),
+      );
     } catch {
       info = null;
     }
@@ -118,7 +124,7 @@ export function createTallyPdf(client, render) {
         return voucherPrintHtml({ company: header?.name ? header : { name: company, address: header?.address ?? [] }, base, voucher: info });
       }
     }
-    return cleanPrintHtml(await client.postXml(config, printRequest(company, voucher.masterId)));
+    return cleanPrintHtml(await client.postXml(config, printRequest(company, voucher.masterId, rangeFor(company) ?? null)));
   }
 
   async function run(config, company, voucher, dest) {

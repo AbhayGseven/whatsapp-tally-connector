@@ -85,6 +85,10 @@ contextBridge.exposeInMainWorld(
           settings: {
             enabled: s?.enabled === true,
             syncIntervalMin: Number(s?.syncIntervalMin),
+            // Date range of the vouchers asked from Tally ("YYYY-MM-DD"; both "" = the current
+            // financial year).
+            dateFrom: asString(s?.dateFrom ?? ''),
+            dateTo: asString(s?.dateTo ?? ''),
             // Sender, message text and reminder are set per approval rule.
           },
         }),
@@ -117,6 +121,12 @@ contextBridge.exposeInMainWorld(
       scanNow: (companyId) => invoke('va:scan-now', asString(companyId)),
       recheckNoRule: (companyId) => invoke('va:recheck', asString(companyId)),
       resumePosting: (companyId) => invoke('va:resume-posting', asString(companyId)),
+      // Requests sent to Tally by Voucher Approval (newest first) / one with its XML / clear.
+      tallyLog: (companyId) => invoke('va:tally-log', asString(companyId)),
+      tallyLogEntry: (id) => invoke('va:tally-log-entry', Number(id)),
+      clearTallyLog: () => invoke('va:tally-log-clear'),
+      // WhatsApp / approval / posting activity of the company's approvals (newest first).
+      activityLog: (companyId) => invoke('va:activity-log', asString(companyId)),
       listApprovals: (companyId, f) =>
         invoke('va:list-approvals', {
           companyId: asString(companyId),

@@ -31,3 +31,16 @@ test('parseLicense reads the collection reply TallyPrime sends', () => {
     </WATCLICENSEINFO></COLLECTION></DATA></BODY></ENVELOPE>`;
   assert.deepEqual(parseLicense(xml), { serial: '784525671', accountId: 'owner@example.com' });
 });
+
+test('parseLicense: with a company open, the <CMPINFO> counts (SERIALNUMBER 0) are not the license', () => {
+  const xml = `<ENVELOPE><HEADER><VERSION>1</VERSION><STATUS>1</STATUS></HEADER><BODY>
+    <DESC><CMPINFO><COMPANY>0</COMPANY><LEDGER>0</LEDGER><SERIALNUMBER>0</SERIALNUMBER><VOUCHER>0</VOUCHER></CMPINFO></DESC>
+    <DATA><COLLECTION>
+    <WATCLICENSEINFO NAME="WATCLicenseInfo">
+     <ACCOUNTID TYPE="String">owner@example.com</ACCOUNTID>
+     <SERIALNUMBER TYPE="Number">784525671 </SERIALNUMBER>
+    </WATCLICENSEINFO></COLLECTION></DATA></BODY></ENVELOPE>`;
+  assert.deepEqual(parseLicense(xml), { serial: '784525671', accountId: 'owner@example.com' });
+  // educational mode with a company open: still no serial
+  assert.equal(parseLicense(xml.replace('784525671 ', '0')).serial, null);
+});

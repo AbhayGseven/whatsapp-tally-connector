@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { matchRule, normalizePhone, validateRule, RuleError } from '../../electron/services/voucherApproval/rules.js';
+import { matchRule, normalizePhone, validateRule, RuleError, NO_LIMIT } from '../../electron/services/voucherApproval/rules.js';
 
 // The example from the spec.
 const rules = [
@@ -77,8 +77,8 @@ test('validateRule: checker optional, approver required', () => {
 test('validateRule rejects bad input', () => {
   const base = { voucherType: 'Sales', amountLimit: 500, approverType: 'number', approverValue: '9876543210' };
   assert.throws(() => validateRule({ ...base, voucherType: '' }), RuleError);
-  assert.throws(() => validateRule({ ...base, amountLimit: 0 }), /greater than 0/);
-  assert.throws(() => validateRule({ ...base, amountLimit: 'abc' }), /greater than 0/);
+  assert.throws(() => validateRule({ ...base, amountLimit: -1 }), /0 \(no limit\) or more/);
+  assert.throws(() => validateRule({ ...base, amountLimit: 'abc' }), /0 \(no limit\) or more/);
   assert.throws(() => validateRule({ ...base, approverValue: '12' }), /valid WhatsApp number/);
   assert.throws(() => validateRule({ ...base, approverType: 'group', approverValue: 'not-a-group' }), /choose a WhatsApp group/);
   assert.throws(() => validateRule({ ...base, checkerType: 'email', checkerValue: 'x' }), /Number or Group/);
@@ -129,4 +129,19 @@ test('message text: only known placeholders, every { closed, {id} required; empt
     () => validateRule({ voucherType: 'Sales', amountLimit: '100', approverType: 'number', approverValue: '9876500009', messageTemplate: 'Hi {name}' }, []),
     /Message text: unknown placeholder/,
   );
+});
+
+test('Max amount 0 (or empty) = no limit: the rule covers every amount from its Min up', () => {
+  const base = { voucherType: 'Sales', approverType: 'number', approverValue: '9876543210' };
+  assert.equal(validateRule({ ...base, minAmount: 0, amountLimit: 0 }).amountLimit, NO_LIMIT);
+  assert.equal(validateRule({ ...base, amountLimit: '' }).amountLimit, NO_LIMIT);
+  assert.equal(validateRule({ ...base, minAmount: 5000, amountLimit: '0' }).minAmount, 5000, 'Min above 0 with no Max is fine');
+  const all = { id: 'all', voucherType: 'Sales', minAmount: 0, amountLimit: NO_LIMIT, active: true };
+  assert.equal(matchRule([all], { voucherType: 'Sales', amount: 0 })?.id, 'all');
+  assert.equal(matchRule([all], { voucherType: 'Sales', amount: 987654321.5 })?.id, 'all');
+  assert.equal(matchRule([all], { voucherType: 'Payment', amount: 10 }), null, 'only its own voucher type');
+  // A rule with a real Max still wins for its amounts (the lower Max is used).
+  const small = { id: 'small', voucherType: 'Sales', minAmount: 0, amountLimit: 1000, active: true };
+  assert.equal(matchRule([all, small], { voucherType: 'Sales', amount: 800 })?.id, 'small');
+  assert.equal(matchRule([all, small], { voucherType: 'Sales', amount: 5000 })?.id, 'all');
 });

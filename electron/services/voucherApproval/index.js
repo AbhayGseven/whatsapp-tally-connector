@@ -25,6 +25,43 @@ export const LIMITS = Object.freeze({
   templateMax: 1000,
 });
 
+// "2026-04-01" / "20260401" / "" -> "20260401" / null; anything else -> undefined (invalid).
+function ymd(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  const m = text.match(/^(\d{4})-?(\d{2})-?(\d{2})$/);
+  if (!m) return undefined;
+  const [, y, mo, d] = m.map(Number);
+  const date = new Date(Date.UTC(y, mo - 1, d));
+  if (date.getUTCFullYear() !== y || date.getUTCMonth() !== mo - 1 || date.getUTCDate() !== d || y < 1900 || y > 2099) return undefined;
+  return `${m[1]}${m[2]}${m[3]}`;
+}
+
+// The date range set on the screen (company by its name in Tally), for the requests:
+// the voucher type's own range when it has one, else the company's.
+// The current Indian financial year (1 April - 31 March) on the day asked: the date range of
+// every request. It moves on by itself on 1 April (2026-27, then 2027-28, ...).
+export function currentFinancialYear(now = new Date()) {
+  const start = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+  return { from: `${start}0401`, to: `${start + 1}0331` };
+}
+
+// The date range of the requests, the same for every voucher type and company: always the
+// current financial year (it cannot be changed on the screen).
+function rangeForCompany() {
+  return currentFinancialYear();
+}
+
+// From / To of the screen checked: { from, to } as YYYYMMDD or null.
+function checkRange(dateFrom, dateTo) {
+  const from = ymd(dateFrom);
+  const to = ymd(dateTo);
+  if (from === undefined) throw new VaError('Date range: "From" is not a valid date.');
+  if (to === undefined) throw new VaError('Date range: "To" is not a valid date.');
+  if (from && to && from > to) throw new VaError('Date range: "From" must be on or before "To".');
+  return { from, to };
+}
+
 function requireCompany(companyId) {
   const company = typeof companyId === 'string' ? getCompany(companyId) : null;
   if (!company) throw new VaError('Choose a connected company.');
@@ -49,9 +86,9 @@ export class VoucherApprovalService {
     this.#tally = { client: tallyClient, getConfig: getTallyConfig };
     this.#queue = queue ?? new InlineQueue();
     this.#whatsapp = whatsapp;
-    const source = createVoucherSource(tallyClient);
+    const source = createVoucherSource(tallyClient, { rangeFor: rangeForCompany });
     this.#source = source;
-    const tallyPdf = createTallyPdf(tallyClient, renderPdf);
+    const tallyPdf = createTallyPdf(tallyClient, renderPdf, { rangeFor: rangeForCompany });
     this.#tallyPdf = tallyPdf;
     const onChange = () => this.#publish();
     this.#flow = new ApprovalFlow({
@@ -261,11 +298,12 @@ export class VoucherApprovalService {
     for (const key of types) {
       if (!typeSync.some((t) => store.typeKey(t.voucherType) === key)) {
         const name = ruleTypes(store.listRules(companyId)).find((n) => store.typeKey(n) === key);
-        typeSync.push({ voucherType: name, lastAlterId: 0, lastSyncAt: null, lastFound: 0, lastError: null });
+        typeSync.push({ voucherType: name, lastAlterId: 0, lastSyncAt: null, lastFound: 0, lastError: null, dateFrom: null, dateTo: null });
       }
     }
     typeSync.sort((a, b) => a.voucherType.localeCompare(b.voucherType));
-    return { ...store.getSettings(companyId), syncState: store.getSyncState(companyId), typeSync };
+    const fy = currentFinancialYear();
+    return { ...store.getSettings(companyId), syncState: store.getSyncState(companyId), typeSync, defaultRange: { dateFrom: fy.from, dateTo: fy.to } };
   }
 
   saveSettings(companyId, input = {}) {
@@ -285,6 +323,15 @@ export class VoucherApprovalService {
         throw new VaError(`Reminder must be 0 (off) to ${LIMITS.reminderMax} hours.`);
       }
       patch.reminderHours = n;
+    }
+    if ('dateFrom' in input || 'dateTo' in input) {
+      const current = store.getSettings(companyId);
+      const { from, to } = checkRange(
+        'dateFrom' in input ? input.dateFrom : current.dateFrom,
+        'dateTo' in input ? input.dateTo : current.dateTo,
+      );
+      patch.dateFrom = from;
+      patch.dateTo = to;
     }
     if ('senderSessionId' in input) {
       const id = input.senderSessionId || null;
@@ -306,6 +353,12 @@ export class VoucherApprovalService {
     store.saveSettings(companyId, patch);
     this.#scheduler?.reschedule(companyId, { soon: true });
     return this.getSettings(companyId);
+  }
+
+  // The approvals' activity of a company, newest first (see store.listCompanyLog).
+  activityLog(companyId) {
+    requireCompany(companyId);
+    return store.listCompanyLog(companyId, { limit: 300 });
   }
 
   // ---- rules
@@ -454,7 +507,7 @@ export class VoucherApprovalService {
     for (const approval of latest.values()) {
       let voucher;
       try {
-        voucher = await this.#source.full(config, company.name, approval.guid);
+        voucher = await this.#source.full(config, company.name, approval.guid, { voucherType: approval.voucherType });
       } catch (error) {
         result.error = error.message;
         break;
@@ -559,7 +612,7 @@ export class VoucherApprovalService {
     if (!config) throw new VaError('Configure Tally first.');
     let voucher;
     try {
-      voucher = await this.#source.full(config, company.name, approval.guid);
+      voucher = await this.#source.full(config, company.name, approval.guid, { voucherType: approval.voucherType });
     } catch (error) {
       throw new VaError(`Could not read the voucher from Tally: ${error.message}`);
     }
