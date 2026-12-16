@@ -1,3 +1,5 @@
 node_modules/
 .firebase/
 firebase-debug.log
+serial-api*.json
+__pycache__/

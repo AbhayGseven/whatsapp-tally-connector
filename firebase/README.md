@@ -22,6 +22,11 @@ to add another admin). Publish page and rules after any change:
 
 Once: Firebase console → Authentication → Get started → Sign-in method → **Google** → Enable.
 
+## Serial API (for another app)
+
+`api/`: create / read / update / delete serials from a backend app, through Firestore's
+REST API, logged in as the **Serial API** account. See [api/README.md](api/README.md).
+
 ## Documents
 
 **`serials/<Tally serial>`** (document id = the Tally serial number, digits only)
