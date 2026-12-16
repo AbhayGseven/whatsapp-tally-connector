@@ -1,5 +1,7 @@
 node_modules/
 .firebase/
 firebase-debug.log
-serial-api*.json
+# API credentials and Postman environments (passwords): never committed
+serial-api.json
+*.postman_environment.json
 __pycache__/

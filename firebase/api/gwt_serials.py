@@ -17,6 +17,7 @@ do exactly this and nothing else. Python 3.8+, standard library only.
     api.list_pcs("712345678")                             # PCs using it
     api.reset_pc("712345678", "1")                        # free a PC place
     api.delete_serial("712345678")                        # serial and its PC places
+    api.list_trials(); api.block_trial("799999999")      # free trials of new Tally serials
 
 Fields of a serial
     required  status ("Active" / "Blocked"), plan_start_date, plan_end_date ("YYYY-MM-DD"),
@@ -135,6 +136,33 @@ class SerialApi:
         if not re.fullmatch(r"[1-9][0-9]?", str(slot)):
             raise SerialApiError("Bad PC slot.", 400, "INVALID_ARGUMENT")
         self._call("DELETE", f"{self._docs}/serials/{_serial(serial)}/pcs/{slot}")
+
+    # ------------------------------------------------------------------ free trials
+    # A Tally serial that is not registered gets a free trial on its first activation
+    # (trials/<serial>, started at Google's time; public/settings.trial_days, default 7).
+
+    def list_trials(self) -> list[dict]:
+        """[{serial, pc_name, app_version, started_at, status?}] of all free trials."""
+        data = self._call("GET", f"{self._docs}/trials?pageSize=300")
+        return [_from_doc(d) for d in data.get("documents", [])]
+
+    def get_trial(self, serial) -> dict | None:
+        try:
+            return _from_doc(self._call("GET", f"{self._docs}/trials/{_serial(serial)}"))
+        except SerialApiError as e:
+            if e.code == "NOT_FOUND":
+                return None
+            raise
+
+    def block_trial(self, serial, blocked: bool = True) -> dict:
+        """Blocked: the trial PC locks at its next check. blocked=False unblocks."""
+        body = {"fields": {"status": {"stringValue": "Blocked" if blocked else "Active"}}}
+        return _from_doc(self._call("PATCH", f"{self._docs}/trials/{_serial(serial)}?updateMask.fieldPaths=status&currentDocument.exists=true", body))
+
+    def delete_trial(self, serial) -> None:
+        """Removes a trial: its PC stops and the serial may start a NEW trial (prefer block_trial).
+        To make it a paying customer, create_serial() with the same number instead."""
+        self._call("DELETE", f"{self._docs}/trials/{_serial(serial)}")
 
     # ------------------------------------------------------------------ plumbing
 

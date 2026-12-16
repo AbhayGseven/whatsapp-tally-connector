@@ -1,0 +1,806 @@
+{
+  "info": {
+    "name": "WhatsApp Tally Connector \u00b7 Serial API (Firebase)",
+    "_postman_id": "6a1d3c52-6f0e-4b8e-9b55-0c6d7e2f9a10",
+    "description": "Create, read, update and delete Tally serial licenses in Firestore (project gseventallysync), logged in as the Serial API account. See firebase/api/README.md.\n\nSetup: Collection \u2192 Variables \u2192 set **password** (Current value only, never Initial value, so it is not shared). Then run any request: the collection logs in by itself.\n\nEdit the variables **serial**, plan dates and limits instead of the JSON bodies.\n\nFree trials: Tally serials not in serials/ get a free trial (public/settings: trial_days, default 7) on their first activation - list, block, unblock or delete them in the \"Free trials\" folder; Create serial (Serials) converts one to paid.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{idToken}}",
+        "type": "string"
+      }
+    ]
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Logs in as the Serial API account when there is no valid token (tokens last 1 hour).",
+          "(function autoLogin() {",
+          "  const expires = Number(pm.collectionVariables.get('tokenExpires') || 0);",
+          "  if (pm.collectionVariables.get('idToken') && Date.now() < expires - 60000) return;",
+          "  const email = pm.variables.get('email');",
+          "  const password = pm.variables.get('password');",
+          "  if (!password) {",
+          "    console.warn('Set \"password\" (Current value, or in an environment) first.');",
+          "    return;",
+          "  }",
+          "  pm.sendRequest({",
+          "    url: 'https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=' + pm.variables.get('api_key'),",
+          "    method: 'POST',",
+          "    header: { 'Content-Type': 'application/json' },",
+          "    body: { mode: 'raw', raw: JSON.stringify({ email, password, returnSecureToken: true }) },",
+          "  }, (err, res) => {",
+          "    if (err || res.code !== 200) { console.error('Login failed', err || res.text()); return; }",
+          "    const d = res.json();",
+          "    pm.collectionVariables.set('idToken', d.idToken);",
+          "    pm.collectionVariables.set('refreshToken', d.refreshToken);",
+          "    pm.collectionVariables.set('tokenExpires', String(Date.now() + Number(d.expiresIn) * 1000));",
+          "  });",
+          "})();"
+        ]
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "project_id",
+      "value": "gseventallysync"
+    },
+    {
+      "key": "api_key",
+      "value": "AIzaSyCQ9mUL70wl7QItuC1V8ycpJ8wpWmAPRS4"
+    },
+    {
+      "key": "email",
+      "value": "serial-api@gseventallysync.firebaseapp.com"
+    },
+    {
+      "key": "password",
+      "value": "",
+      "description": "Set as Current value only (from ~/.config/gseven/serial-api.json)."
+    },
+    {
+      "key": "serial",
+      "value": "999000222",
+      "description": "The Tally serial the requests work on."
+    },
+    {
+      "key": "trial_serial",
+      "value": "999000444",
+      "description": "A Tally serial that is NOT registered (test trials)."
+    },
+    {
+      "key": "status",
+      "value": "Active"
+    },
+    {
+      "key": "plan_start_date",
+      "value": "2026-12-15"
+    },
+    {
+      "key": "plan_end_date",
+      "value": "2027-12-14"
+    },
+    {
+      "key": "new_plan_end_date",
+      "value": "2028-12-14"
+    },
+    {
+      "key": "daily_message_limit",
+      "value": "2000"
+    },
+    {
+      "key": "customer_name",
+      "value": "ABC Traders"
+    },
+    {
+      "key": "plan",
+      "value": "Yearly"
+    },
+    {
+      "key": "max_pcs",
+      "value": "1"
+    },
+    {
+      "key": "max_whatsapp_accounts",
+      "value": "1"
+    },
+    {
+      "key": "pc_slot",
+      "value": "1"
+    },
+    {
+      "key": "idToken",
+      "value": ""
+    },
+    {
+      "key": "refreshToken",
+      "value": ""
+    },
+    {
+      "key": "tokenExpires",
+      "value": "0"
+    }
+  ],
+  "item": [
+    {
+      "name": "Login",
+      "item": [
+        {
+          "name": "Login (get token)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={{api_key}}",
+            "description": "Logs in as the Serial API account. The token is saved in the collection and sent by every other request. You rarely need this: the collection logs in by itself before a request when there is no valid token.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\",\n  \"returnSecureToken\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('logged in', () => pm.response.to.have.status(200));",
+                  "const d = pm.response.json();",
+                  "pm.collectionVariables.set('idToken', d.idToken);",
+                  "pm.collectionVariables.set('refreshToken', d.refreshToken);",
+                  "pm.collectionVariables.set('tokenExpires', String(Date.now() + Number(d.expiresIn) * 1000));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refresh token",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/x-www-form-urlencoded"
+              }
+            ],
+            "url": "https://securetoken.googleapis.com/v1/token?key={{api_key}}",
+            "description": "Gets a new 1-hour token from the refresh token (no password needed).",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                {
+                  "key": "grant_type",
+                  "value": "refresh_token"
+                },
+                {
+                  "key": "refresh_token",
+                  "value": "{{refreshToken}}"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('refreshed', () => pm.response.to.have.status(200));",
+                  "const d = pm.response.json();",
+                  "pm.collectionVariables.set('idToken', d.id_token);",
+                  "pm.collectionVariables.set('refreshToken', d.refresh_token);",
+                  "pm.collectionVariables.set('tokenExpires', String(Date.now() + Number(d.expires_in) * 1000));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Serials",
+      "item": [
+        {
+          "name": "Create serial",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/serials?documentId={{serial}}",
+            "description": "Adds the serial in {{serial}} with the values of the collection variables. 409 ALREADY_EXISTS if it is registered. Required: status (Active/Blocked), plan_start_date, plan_end_date (YYYY-MM-DD), daily_message_limit (0 = no limit). Optional fields can be removed from the body.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"fields\": {\n    \"status\": {\n      \"stringValue\": \"{{status}}\"\n    },\n    \"plan_start_date\": {\n      \"stringValue\": \"{{plan_start_date}}\"\n    },\n    \"plan_end_date\": {\n      \"stringValue\": \"{{plan_end_date}}\"\n    },\n    \"daily_message_limit\": {\n      \"integerValue\": \"{{daily_message_limit}}\"\n    },\n    \"customer_name\": {\n      \"stringValue\": \"{{customer_name}}\"\n    },\n    \"plan\": {\n      \"stringValue\": \"{{plan}}\"\n    },\n    \"max_pcs\": {\n      \"integerValue\": \"{{max_pcs}}\"\n    },\n    \"max_whatsapp_accounts\": {\n      \"integerValue\": \"{{max_whatsapp_accounts}}\"\n    },\n    \"api_enabled\": {\n      \"booleanValue\": true\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const plain = (doc) => {",
+                  "  const v = (x) => 'stringValue' in x ? x.stringValue : 'integerValue' in x ? Number(x.integerValue)",
+                  "    : 'booleanValue' in x ? x.booleanValue : 'timestampValue' in x ? x.timestampValue : null;",
+                  "  const out = { serial: doc.name.split('/').pop() };",
+                  "  for (const [k, x] of Object.entries(doc.fields || {})) out[k] = v(x);",
+                  "  return out;",
+                  "};",
+                  "pm.test('created', () => pm.response.to.have.status(200));",
+                  "console.log(plain(pm.response.json()));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get serial",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/serials/{{serial}}",
+            "description": "Reads one serial. 404 NOT_FOUND if it is not registered."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const plain = (doc) => {",
+                  "  const v = (x) => 'stringValue' in x ? x.stringValue : 'integerValue' in x ? Number(x.integerValue)",
+                  "    : 'booleanValue' in x ? x.booleanValue : 'timestampValue' in x ? x.timestampValue : null;",
+                  "  const out = { serial: doc.name.split('/').pop() };",
+                  "  for (const [k, x] of Object.entries(doc.fields || {})) out[k] = v(x);",
+                  "  return out;",
+                  "};",
+                  "pm.test('found', () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) console.log(plain(pm.response.json()));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List serials",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/serials?pageSize=300",
+            "description": "All serials (up to 300 per page; the next page: add &pageToken=<nextPageToken>)."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const plain = (doc) => {",
+                  "  const v = (x) => 'stringValue' in x ? x.stringValue : 'integerValue' in x ? Number(x.integerValue)",
+                  "    : 'booleanValue' in x ? x.booleanValue : 'timestampValue' in x ? x.timestampValue : null;",
+                  "  const out = { serial: doc.name.split('/').pop() };",
+                  "  for (const [k, x] of Object.entries(doc.fields || {})) out[k] = v(x);",
+                  "  return out;",
+                  "};",
+                  "pm.test('listed', () => pm.response.to.have.status(200));",
+                  "console.log((pm.response.json().documents || []).map(plain));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Renew (new end date)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/serials/{{serial}}?updateMask.fieldPaths=plan_end_date&currentDocument.exists=true",
+            "description": "Changes only plan_end_date (to {{new_plan_end_date}}). The customer's PC unlocks at its next check.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"fields\": {\n    \"plan_end_date\": {\n      \"stringValue\": \"{{new_plan_end_date}}\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const plain = (doc) => {",
+                  "  const v = (x) => 'stringValue' in x ? x.stringValue : 'integerValue' in x ? Number(x.integerValue)",
+                  "    : 'booleanValue' in x ? x.booleanValue : 'timestampValue' in x ? x.timestampValue : null;",
+                  "  const out = { serial: doc.name.split('/').pop() };",
+                  "  for (const [k, x] of Object.entries(doc.fields || {})) out[k] = v(x);",
+                  "  return out;",
+                  "};",
+                  "pm.test('updated', () => pm.response.to.have.status(200));",
+                  "console.log(plain(pm.response.json()));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Block serial",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/serials/{{serial}}?updateMask.fieldPaths=status&currentDocument.exists=true",
+            "description": "Sets status Blocked: the connector locks at its next check (within an hour).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"fields\": {\n    \"status\": {\n      \"stringValue\": \"Blocked\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const plain = (doc) => {",
+                  "  const v = (x) => 'stringValue' in x ? x.stringValue : 'integerValue' in x ? Number(x.integerValue)",
+                  "    : 'booleanValue' in x ? x.booleanValue : 'timestampValue' in x ? x.timestampValue : null;",
+                  "  const out = { serial: doc.name.split('/').pop() };",
+                  "  for (const [k, x] of Object.entries(doc.fields || {})) out[k] = v(x);",
+                  "  return out;",
+                  "};",
+                  "pm.test('updated', () => pm.response.to.have.status(200));",
+                  "console.log(plain(pm.response.json()));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unblock serial",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/serials/{{serial}}?updateMask.fieldPaths=status&currentDocument.exists=true",
+            "description": "Sets status Active again.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"fields\": {\n    \"status\": {\n      \"stringValue\": \"Active\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const plain = (doc) => {",
+                  "  const v = (x) => 'stringValue' in x ? x.stringValue : 'integerValue' in x ? Number(x.integerValue)",
+                  "    : 'booleanValue' in x ? x.booleanValue : 'timestampValue' in x ? x.timestampValue : null;",
+                  "  const out = { serial: doc.name.split('/').pop() };",
+                  "  for (const [k, x] of Object.entries(doc.fields || {})) out[k] = v(x);",
+                  "  return out;",
+                  "};",
+                  "pm.test('updated', () => pm.response.to.have.status(200));",
+                  "console.log(plain(pm.response.json()));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Change limits",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/serials/{{serial}}?updateMask.fieldPaths=max_pcs&updateMask.fieldPaths=max_whatsapp_accounts&updateMask.fieldPaths=daily_message_limit&currentDocument.exists=true",
+            "description": "Changes PCs allowed, WhatsApp numbers and the daily message limit. Only the fields listed in updateMask change; a field listed in updateMask but missing from the body is removed.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"fields\": {\n    \"max_pcs\": {\n      \"integerValue\": \"{{max_pcs}}\"\n    },\n    \"max_whatsapp_accounts\": {\n      \"integerValue\": \"{{max_whatsapp_accounts}}\"\n    },\n    \"daily_message_limit\": {\n      \"integerValue\": \"{{daily_message_limit}}\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const plain = (doc) => {",
+                  "  const v = (x) => 'stringValue' in x ? x.stringValue : 'integerValue' in x ? Number(x.integerValue)",
+                  "    : 'booleanValue' in x ? x.booleanValue : 'timestampValue' in x ? x.timestampValue : null;",
+                  "  const out = { serial: doc.name.split('/').pop() };",
+                  "  for (const [k, x] of Object.entries(doc.fields || {})) out[k] = v(x);",
+                  "  return out;",
+                  "};",
+                  "pm.test('updated', () => pm.response.to.have.status(200));",
+                  "console.log(plain(pm.response.json()));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Delete serial",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/serials/{{serial}}",
+            "description": "Deletes the serial. Delete its PC places first (List PCs, then Reset PC for each): Firestore keeps them otherwise."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('deleted', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "PCs",
+      "item": [
+        {
+          "name": "List PCs of serial",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/serials/{{serial}}/pcs",
+            "description": "The PCs using the serial (document id = place number 1..max_pcs; pc_name, app_version, activated_at)."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const plain = (doc) => {",
+                  "  const v = (x) => 'stringValue' in x ? x.stringValue : 'integerValue' in x ? Number(x.integerValue)",
+                  "    : 'booleanValue' in x ? x.booleanValue : 'timestampValue' in x ? x.timestampValue : null;",
+                  "  const out = { serial: doc.name.split('/').pop() };",
+                  "  for (const [k, x] of Object.entries(doc.fields || {})) out[k] = v(x);",
+                  "  return out;",
+                  "};",
+                  "pm.test('listed', () => pm.response.to.have.status(200));",
+                  "console.log((pm.response.json().documents || []).map(plain));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reset PC (free a place)",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/serials/{{serial}}/pcs/{{pc_slot}}",
+            "description": "Deletes PC place {{pc_slot}}: that PC stops within an hour and another PC can activate."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('reset', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Free trials",
+      "item": [
+        {
+          "name": "List trials",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/trials?pageSize=300",
+            "description": "All free trials (serials not in the list that activated once). Each: machine, pc_name, app_version, started_at (Google's time), status (Blocked when blocked). Ends: started_at + trial_days (public/settings, default 7) - 1, through that day."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const plain = (doc) => {",
+                  "  const v = (x) => 'stringValue' in x ? x.stringValue : 'integerValue' in x ? Number(x.integerValue)",
+                  "    : 'booleanValue' in x ? x.booleanValue : 'timestampValue' in x ? x.timestampValue : null;",
+                  "  const out = { serial: doc.name.split('/').pop() };",
+                  "  for (const [k, x] of Object.entries(doc.fields || {})) out[k] = v(x);",
+                  "  return out;",
+                  "};",
+                  "pm.test('listed', () => pm.response.to.have.status(200));",
+                  "console.log((pm.response.json().documents || []).map(plain));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Start a test trial (like the connector app)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents:commit?key={{api_key}}",
+            "description": "What the connector does on the first activation of a Tally serial that is not registered: creates trials/{{trial_serial}} once, its start set by Google. No login. Refused (403) for a registered serial, a faked start time, extra fields, or when trials are off; 409 when it exists. Use a test serial only.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"writes\": [\n    {\n      \"update\": {\n        \"name\": \"projects/{{project_id}}/databases/(default)/documents/trials/{{trial_serial}}\",\n        \"fields\": {\n          \"machine\": {\n            \"stringValue\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n          },\n          \"pc_name\": {\n            \"stringValue\": \"POSTMAN-TEST\"\n          }\n        }\n      },\n      \"currentDocument\": {\n        \"exists\": false\n      },\n      \"updateTransforms\": [\n        {\n          \"fieldPath\": \"started_at\",\n          \"setToServerValue\": \"REQUEST_TIME\"\n        }\n      ]\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('trial started (or 409: it exists)', () => pm.expect([200, 409]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get trial",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/trials/{{trial_serial}}",
+            "description": "One trial. 404 when the serial never had a trial."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const plain = (doc) => {",
+                  "  const v = (x) => 'stringValue' in x ? x.stringValue : 'integerValue' in x ? Number(x.integerValue)",
+                  "    : 'booleanValue' in x ? x.booleanValue : 'timestampValue' in x ? x.timestampValue : null;",
+                  "  const out = { serial: doc.name.split('/').pop() };",
+                  "  for (const [k, x] of Object.entries(doc.fields || {})) out[k] = v(x);",
+                  "  return out;",
+                  "};",
+                  "pm.test('found', () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) console.log(plain(pm.response.json()));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Block trial",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/trials/{{trial_serial}}?updateMask.fieldPaths=status&currentDocument.exists=true",
+            "description": "Stops the trial: its PC locks at its next check (within an hour). Only the status can change.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"fields\": {\n    \"status\": {\n      \"stringValue\": \"Blocked\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('blocked', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unblock trial",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/trials/{{trial_serial}}?updateMask.fieldPaths=status&currentDocument.exists=true",
+            "description": "The trial works again (until its end date).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"fields\": {\n    \"status\": {\n      \"stringValue\": \"Active\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('unblocked', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Delete trial",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/trials/{{trial_serial}}",
+            "description": "Removes the trial: its PC stops, and this Tally serial may start a NEW free trial. To stop a trial for good use Block. To make it a paying customer, Create serial with this number (Serials folder): the PC switches at its next check."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('deleted', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Public (like the connector)",
+      "item": [
+        {
+          "name": "Read serial as the connector (no login)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/serials/{{serial}}?key={{api_key}}",
+            "description": "What the WhatsApp Tally Connector app does: reads one serial without login. Listing or writing without login is refused.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('public read of one serial works', () => pm.expect([200, 404]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List without login (refused)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "https://firestore.googleapis.com/v1/projects/{{project_id}}/databases/(default)/documents/serials?key={{api_key}}",
+            "description": "Shows the protection: without login the list is refused (403).",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('refused', () => pm.response.to.have.status(403));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -16,8 +16,8 @@ rules_version = '2';
 //   public/settings           sales contact and trial settings; the admin edits it.
 //
 // Admin = this Google account, signed in on the admin page (firebase/hosting).
-// API client = the "Serial API" e-mail/password account another app logs in with
-// (firebase/api): the same serial CRUD as the admin, nothing else.
+// API client = the e-mail/password API accounts another app logs in with (isApiClient:
+// Serial API, tally@gseven.in; firebase/api): the same serial CRUD as the admin, nothing else.
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -28,9 +28,12 @@ service cloud.firestore {
         && request.auth.token.firebase.sign_in_provider == 'google.com';
     }
 
+    // API accounts (e-mail + password) another app logs in with:
+    //   sO4n0Y5cASd9hdYFsCp6H4whuxo2  serial-api@gseventallysync.firebaseapp.com
+    //   OZjcr2RO0VfyD1IFBtyRwKJaSwH2  tally@gseven.in
     function isApiClient() {
       return request.auth != null
-        && request.auth.uid == 'sO4n0Y5cASd9hdYFsCp6H4whuxo2'
+        && request.auth.uid in ['sO4n0Y5cASd9hdYFsCp6H4whuxo2', 'OZjcr2RO0VfyD1IFBtyRwKJaSwH2']
         && request.auth.token.firebase.sign_in_provider == 'password';
     }
 

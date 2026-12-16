@@ -57,6 +57,25 @@ it is not shared or exported). Any request logs in by itself; edit the variables
 (create, get, list, renew, block, unblock, change limits, delete), PCs (list, reset),
 Public (what the connector reads without login, and the refused list).
 
+## Free trials
+
+A Tally serial that is **not** in `serials` gets a free trial on its first activation:
+`trials/<serial>` (`machine`, `pc_name`, `app_version`, `started_at` = Google's time,
+optional `status: "Blocked"`). It lasts `trial_days` (public/settings, default 7) through
+its last day, on one PC, once per serial.
+
+```python
+api.list_trials()                  # all trials
+api.get_trial("799999999")         # one, or None
+api.block_trial("799999999")       # stop it (block_trial(..., blocked=False) to undo)
+api.delete_trial("799999999")      # remove it - the serial may then start a NEW trial
+api.create_serial("799999999", ...)  # convert to paid: the PC switches at its next check
+```
+
+REST: `GET $DOCS/trials`, `GET $DOCS/trials/<serial>`,
+`PATCH $DOCS/trials/<serial>?updateMask.fieldPaths=status&currentDocument.exists=true`
+(only `status` may change), `DELETE $DOCS/trials/<serial>`. Postman: the "Free trials" folder.
+
 ## Fields
 
 | Field | Type | Required | Rule |
