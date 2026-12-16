@@ -501,7 +501,7 @@ async function scanNow() {
     syncState.value = r.syncState;
     api().getSettings(companyId.value).then((s) => (typeSync.value = s.typeSync ?? [])).catch(() => {});
     settingsMsg.value = r.ok
-      ? { tone: 'ok', text: `Scan done: ${r.found ?? 0} changed voucher(s), ${r.created ?? 0} new approval(s), ${r.sent ?? 0} sent.` }
+      ? { tone: 'ok', text: r.queued ? `Scan done: ${r.message ?? ''}` : `Scan done: ${r.found ?? 0} changed voucher(s), ${r.created ?? 0} new approval(s), ${r.sent ?? 0} sent.` }
       : { tone: 'bad', text: `Scan problem: ${r.error}` };
     loadApprovals();
   } catch (error) {
@@ -789,6 +789,12 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
               <span class="fixed-date" title="Always the current financial year">{{ showDate(defaultRange.dateTo) }}</span>
             </div>
           </div>
+          <p v-if="defaultRange.source === 'computer'" class="help warn">
+            Could not get today's date from the internet - this computer's date is used. Check that it is correct.
+          </p>
+          <p v-else-if="Math.abs(defaultRange.offsetMs ?? 0) > 86_400_000" class="help warn">
+            This computer's date is wrong - the internet date is used. Correct the date in Windows.
+          </p>
         </fieldset>
 
         <div class="footer">

@@ -10,6 +10,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   tallyPerMinute: 20, // Tally actions per minute (all companies together)
   whatsappEveryMin: 1, // frequency: the WhatsApp batch above is allowed once every N minutes
   tallyEveryMin: 1, // frequency: the Tally batch above is allowed once every N minutes
+  tallyRequestsPerMinute: 30, // every single request to Tally (Voucher Approval): at most this many ...
+  tallyRequestsEveryMin: 1, // ... in any N minutes
   maxAttempts: 3, // a job with a real error (e.g. Tally: ledger not found) is tried this often, then Failed
   waitRetryMinutes: 1, // connection problems (WhatsApp offline, Tally closed) are never Failed: tried again every N minutes
   keepDays: 15, // finished jobs (and their logs) are kept this many days

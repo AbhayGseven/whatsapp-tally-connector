@@ -155,5 +155,5 @@ test('default date range of every voucher type: the current financial year (move
   assert.deepEqual(currentFinancialYear(new Date(2027, 2, 31)), { from: '20260401', to: '20270331' });
   assert.deepEqual(currentFinancialYear(new Date(2027, 3, 1)), { from: '20270401', to: '20280331' });
   const s = svc.getSettings('c1');
-  assert.deepEqual(s.defaultRange, { dateFrom: currentFinancialYear().from, dateTo: currentFinancialYear().to });
+  assert.deepEqual(s.defaultRange, { dateFrom: currentFinancialYear().from, dateTo: currentFinancialYear().to, source: 'computer', offsetMs: null });
 });

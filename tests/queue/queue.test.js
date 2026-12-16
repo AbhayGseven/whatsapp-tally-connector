@@ -365,3 +365,20 @@ test('"Retry all failed" and "Try waiting now"', async () => {
   await q.tick();
   assert.equal(q.get(w.id).status, 'done');
 });
+
+test('settings: Tally requests per minute (default 30, 1 to 600)', () => {
+  const q = new ActionQueue();
+  assert.equal(q.getSettings().tallyRequestsPerMinute, 30);
+  assert.equal(q.saveSettings({ tallyRequestsPerMinute: 10 }).tallyRequestsPerMinute, 10);
+  assert.throws(() => q.saveSettings({ tallyRequestsPerMinute: 0 }), /Tally requests per minute/);
+  assert.throws(() => q.saveSettings({ tallyRequestsPerMinute: 601 }), /Tally requests per minute/);
+  q.saveSettings({ tallyRequestsPerMinute: 30 });
+});
+
+test('settings: Tally requests every N minutes (default 1, 1 to 60)', () => {
+  const q = new ActionQueue();
+  assert.equal(q.getSettings().tallyRequestsEveryMin, 1);
+  assert.equal(q.saveSettings({ tallyRequestsEveryMin: 5 }).tallyRequestsEveryMin, 5);
+  assert.throws(() => q.saveSettings({ tallyRequestsEveryMin: 61 }), /Tally requests: every/);
+  q.saveSettings({ tallyRequestsEveryMin: 1 });
+});

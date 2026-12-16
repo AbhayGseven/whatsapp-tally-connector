@@ -46,6 +46,8 @@ export const LIMITS = Object.freeze({
   waitRetryMax: 60,
   perMinuteMin: 1,
   perMinuteMax: 100_000, // batch size: no practical upper limit (the user decides)
+  requestsMin: 1, // Tally requests per minute
+  requestsMax: 600,
   everyMin: 1, // frequency (minutes) of a batch
   everyMax: 60,
   attemptsMin: 1,
@@ -125,6 +127,11 @@ export class ActionQueue extends EventEmitter {
   #lastPrune = 0;
   #lastAging = 0;
   #started = false;
+
+  // True while the queue runs jobs by itself (in the app; tests drive tick() themselves).
+  get started() {
+    return this.#started;
+  }
 
   // whatsappReady(accountId) / tallyReady(companyId | null) -> null when available, else the reason.
   init({ whatsappReady, tallyReady, now, tickMs = TICK_MS, start = true } = {}) {
@@ -514,6 +521,8 @@ export class ActionQueue extends EventEmitter {
     whole('tallyPerMinute', LIMITS.perMinuteMin, LIMITS.perMinuteMax, 'Tally actions per minute');
     whole('whatsappEveryMin', LIMITS.everyMin, LIMITS.everyMax, 'WhatsApp messages: every (minutes)');
     whole('tallyEveryMin', LIMITS.everyMin, LIMITS.everyMax, 'Tally actions: every (minutes)');
+    whole('tallyRequestsPerMinute', LIMITS.requestsMin, LIMITS.requestsMax, 'Tally requests per minute');
+    whole('tallyRequestsEveryMin', LIMITS.everyMin, LIMITS.everyMax, 'Tally requests: every (minutes)');
     whole('maxAttempts', LIMITS.attemptsMin, LIMITS.attemptsMax, 'Tries before Failed');
     whole('keepDays', LIMITS.keepDaysMin, LIMITS.keepDaysMax, 'Keep finished jobs (days)');
     whole('waitRetryMinutes', LIMITS.waitRetryMin, LIMITS.waitRetryMax, 'Retry when WhatsApp / Tally is not available (minutes)');

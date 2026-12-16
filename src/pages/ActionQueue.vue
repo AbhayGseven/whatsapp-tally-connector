@@ -5,14 +5,14 @@ import { useStatusStore } from '../stores/status.js';
 const api = () => window.connector.queue;
 const status = useStatusStore();
 
-const settings = reactive({ whatsappPerMinute: 10, whatsappEveryMin: 1, tallyPerMinute: 20, tallyEveryMin: 1, maxAttempts: 3, waitRetryMinutes: 1, keepDays: 15, paused: false });
+const settings = reactive({ whatsappPerMinute: 10, whatsappEveryMin: 1, tallyPerMinute: 20, tallyEveryMin: 1, tallyRequestsPerMinute: 30, tallyRequestsEveryMin: 1, maxAttempts: 3, waitRetryMinutes: 1, keepDays: 15, paused: false });
 const counts = ref({ pending: 0, waiting: 0, running: 0, done: 0, failed: 0, cancelled: 0 });
 const settingsMsg = ref(null);
 const saving = ref(false);
 const confirmPause = ref(false); // "Pause the queue?" box open
 const editing = ref(false); // settings form open (closed: one-line summary)
 const saved = reactive({}); // the settings as saved (to see unsaved changes)
-const RECOMMENDED = Object.freeze({ whatsappPerMinute: 10, whatsappEveryMin: 1, tallyPerMinute: 20, tallyEveryMin: 1, maxAttempts: 3, waitRetryMinutes: 1, keepDays: 15 });
+const RECOMMENDED = Object.freeze({ whatsappPerMinute: 10, whatsappEveryMin: 1, tallyPerMinute: 20, tallyEveryMin: 1, tallyRequestsPerMinute: 30, tallyRequestsEveryMin: 1, maxAttempts: 3, waitRetryMinutes: 1, keepDays: 15 });
 const FIELDS = Object.keys(RECOMMENDED);
 const dirty = computed(() => FIELDS.some((k) => Number(settings[k]) !== Number(saved[k])));
 const isRecommended = computed(() => FIELDS.every((k) => Number(settings[k]) === RECOMMENDED[k]));
@@ -136,10 +136,10 @@ async function allJobs(kind) {
 }
 
 const everyText = (n) => (Number(n ?? 1) === 1 ? 'min' : `${n} min`);
-const perHour = (batch, every) => (Number(batch) > 0 && Number(every) > 0 ? Math.floor((60 / Number(every)) * Number(batch)) : null);
 const summary = computed(() => [
   `${saved.whatsappPerMinute ?? '–'} msg / ${everyText(saved.whatsappEveryMin)} per number`,
   `${saved.tallyPerMinute ?? '–'} Tally / ${everyText(saved.tallyEveryMin)}`,
+  `${saved.tallyRequestsPerMinute ?? '–'} Tally requests / ${everyText(saved.tallyRequestsEveryMin)}`,
   `${saved.maxAttempts ?? '–'} ${saved.maxAttempts === 1 ? 'try' : 'tries'} for real errors`,
   `retry every ${saved.waitRetryMinutes ?? '–'} min when offline`,
   `keep ${saved.keepDays ?? '–'} days`,
@@ -310,17 +310,15 @@ const tiles = computed(() => [
       <!-- Speed -->
       <fieldset class="group">
         <legend>Speed limits</legend>
-        <p class="group__intro">How fast the queue may work. Extra actions simply wait their turn — nothing is dropped.</p>
-        <div class="grid">
+        <div class="grid grid--3">
           <label class="field">
             <span class="label">WhatsApp messages</span>
             <span class="input-unit">
               <input v-model.number="settings.whatsappPerMinute" type="number" min="1" step="1" required aria-label="WhatsApp batch" /><span>messages every</span>
               <input v-model.number="settings.whatsappEveryMin" type="number" min="1" max="60" step="1" required aria-label="WhatsApp every minutes" /><span>min</span>
             </span>
-            <span v-if="perHour(settings.whatsappPerMinute, settings.whatsappEveryMin) !== null" class="help">= at most {{ perHour(settings.whatsappPerMinute, settings.whatsappEveryMin) }} messages an hour per number.</span>
             <span v-if="Number(settings.whatsappPerMinute) / Number(settings.whatsappEveryMin || 1) > 60" class="help warn">Fast: more than 60 messages a minute can get the number blocked by WhatsApp.</span>
-            <span class="help">Counted for each WhatsApp number separately. Sending too fast can get a number blocked by WhatsApp. <b>Recommended 10 every 1 min.</b></span>
+            <span class="help">Per number. <b>Recommended 10 every 1 min</b> — safe from WhatsApp blocks.</span>
           </label>
           <label class="field">
             <span class="label">Tally actions</span>
@@ -328,27 +326,34 @@ const tiles = computed(() => [
               <input v-model.number="settings.tallyPerMinute" type="number" min="1" step="1" required aria-label="Tally batch" /><span>actions every</span>
               <input v-model.number="settings.tallyEveryMin" type="number" min="1" max="60" step="1" required aria-label="Tally every minutes" /><span>min</span>
             </span>
-            <span v-if="perHour(settings.tallyPerMinute, settings.tallyEveryMin) !== null" class="help">= at most {{ perHour(settings.tallyPerMinute, settings.tallyEveryMin) }} Tally actions an hour.</span>
-            <span class="help">Scans, reading outstanding and posting approved vouchers, all companies together. Keeps Tally fast for people working in it. <b>Recommended 20 every 1 min.</b></span>
+            <span class="help">Jobs: scan, post, outstanding. <b>Recommended 20 every 1 min</b> — fast; Tally is protected by the request limit.</span>
+          </label>
+          <label class="field">
+            <span class="label">Tally requests</span>
+            <span class="input-unit">
+              <input v-model.number="settings.tallyRequestsPerMinute" type="number" min="1" max="600" step="1" required aria-label="Tally requests batch" /><span>requests every</span>
+              <input v-model.number="settings.tallyRequestsEveryMin" type="number" min="1" max="60" step="1" required aria-label="Tally requests every minutes" /><span>min</span>
+            </span>
+            <span class="help">Each call to Tally, one at a time. <b>Recommended 30 every 1 min</b> — safe for large companies, still fast.</span>
           </label>
         </div>
       </fieldset>
 
+      <div class="group-row">
       <!-- Errors -->
       <fieldset class="group">
         <legend>When something goes wrong</legend>
-        <p class="group__intro">Two kinds of problems are handled differently.</p>
-        <div class="grid">
+        <div class="grid grid--2">
           <label class="field">
             <span class="label">Real errors — tries before Failed</span>
             <span class="input-unit"><input v-model.number="settings.maxAttempts" type="number" min="1" max="50" step="1" required /><span>{{ settings.maxAttempts === 1 ? 'try' : 'tries' }}</span></span>
-            <span class="help">Tally rejects the request (ledger, customer or item not found), the number is not on WhatsApp, no mobile number … Tried again after 30 s, 1 min, 2 min …, then <b>Failed</b> (you can Retry). <b>Recommended 3.</b></span>
+            <span class="help">E.g. ledger not found. <b>Recommended 3.</b></span>
             <span v-if="settings.maxAttempts === 1" class="warn-note">1 = no second try: the job fails at the first error.</span>
           </label>
           <label class="field">
             <span class="label">Not connected — try again every</span>
             <span class="input-unit"><input v-model.number="settings.waitRetryMinutes" type="number" min="1" max="60" step="1" required /><span>{{ settings.waitRetryMinutes === 1 ? 'minute' : 'minutes' }}</span></span>
-            <span class="help">WhatsApp offline, Tally closed or not answering, company not open in Tally. These jobs are <b>never Failed</b>: they wait and run as soon as the connection is back (also after a restart). A shorter gap sends sooner after reconnecting. <b>Recommended 1.</b></span>
+            <span class="help">WhatsApp / Tally offline — never Failed, waits. <b>Recommended 1.</b></span>
           </label>
         </div>
       </fieldset>
@@ -360,11 +365,12 @@ const tiles = computed(() => [
           <label class="field">
             <span class="label">Keep finished jobs</span>
             <span class="input-unit"><input v-model.number="settings.keepDays" type="number" min="1" max="365" step="1" required /><span>days</span></span>
-            <span class="help">Done, Failed and Cancelled jobs and their logs are deleted after this. Waiting jobs are never deleted. <b>Recommended 15.</b></span>
+            <span class="help">Waiting jobs are never deleted. <b>Recommended 15.</b></span>
             <span v-if="settings.keepDays < 7" class="warn-note">Short: after a holiday the last jobs' logs may already be gone.</span>
           </label>
         </div>
       </fieldset>
+      </div>
 
       <div class="form-foot">
         <span v-if="dirty" class="unsaved">● Unsaved changes</span>
@@ -1017,13 +1023,20 @@ select {
 }
 .settings-form {
   display: grid;
-  gap: 14px;
+  gap: 16px;
 }
 .group {
   border: 1px solid var(--line);
   border-radius: 10px;
-  padding: 10px 16px 14px;
+  padding: 12px 18px 16px;
   margin: 0;
+  min-width: 0;
+}
+.group-row {
+  display: grid;
+  grid-template-columns: 2fr 1fr;
+  gap: 16px;
+  align-items: stretch;
 }
 .group legend {
   font-size: 12px;
@@ -1041,7 +1054,17 @@ select {
 .grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 16px 22px;
+  gap: 16px 28px;
+}
+.grid--3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.grid--2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.settings-form .field {
+  gap: 6px;
+  align-content: start;
 }
 .input-unit {
   display: flex;
@@ -1049,12 +1072,27 @@ select {
   gap: 8px;
   font-size: 13px;
   color: var(--muted);
+  white-space: nowrap;
 }
 .input-unit input {
-  width: 110px;
+  width: 68px;
+  text-align: center;
 }
-.field .help {
+.settings-form .field .help {
+  font-size: 12px;
   line-height: 1.45;
+  margin: 0;
+}
+@media (max-width: 900px) {
+  .grid--3,
+  .group-row {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 560px) {
+  .grid--2 {
+    grid-template-columns: 1fr;
+  }
 }
 .warn-note {
   font-size: 12px;

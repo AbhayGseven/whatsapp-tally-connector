@@ -186,6 +186,8 @@ contextBridge.exposeInMainWorld(
           tallyPerMinute: Number(s?.tallyPerMinute),
           whatsappEveryMin: Number(s?.whatsappEveryMin),
           tallyEveryMin: Number(s?.tallyEveryMin),
+          tallyRequestsPerMinute: Number(s?.tallyRequestsPerMinute),
+          tallyRequestsEveryMin: Number(s?.tallyRequestsEveryMin),
           maxAttempts: Number(s?.maxAttempts),
           waitRetryMinutes: Number(s?.waitRetryMinutes),
           keepDays: Number(s?.keepDays),

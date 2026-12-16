@@ -33,6 +33,7 @@ import { tallyService } from './services/tallyService.js';
 import { voucherApprovalService } from './services/voucherApproval/index.js';
 import { vaTallyLog } from './services/voucherApproval/tallyLog.js';
 import { TallyGuard } from './services/tallyGuard.js';
+import { NetClock } from './services/netClock.js';
 import { outstandingReminderService } from './services/outstanding/index.js';
 import { voucherAiService } from './services/voucherAi/index.js';
 import { masterAiService } from './services/masterAi/index.js';
@@ -405,13 +406,25 @@ function startServices() {
     // nothing more is sent until Tally answers a light check - requests never pile up in Tally.
     // 120 s: a large company may need time; a request left behind keeps Tally busy anyway.
     // (The log is inside the guard: it shows Tally's own time, and the guard's checks too.)
-    tallyClient: createTallyClient({ timeoutMs: 120_000, fetch: new TallyGuard().wrapFetch(vaTallyLog.wrapFetch()) }),
+    // The guard's speed limit is the Action Queue setting "Tally requests" (N every M min) (read
+    // before every request, so a change applies at once).
+    tallyClient: createTallyClient({
+      timeoutMs: 120_000,
+      fetch: new TallyGuard({
+        requestsPerMinute: () => actionQueue.getSettings().tallyRequestsPerMinute,
+        requestWindowMinutes: () => actionQueue.getSettings().tallyRequestsEveryMin,
+        requestTimeoutMs: 120_000,
+      }).wrapFetch(vaTallyLog.wrapFetch()),
+    }),
     getTallyConfig: () => tallyService.getConfig(),
     whatsapp: whatsappService,
     router: messageRouter,
     renderPdf: renderVoucherPdf,
     dataDir: app.getPath('userData'),
     queue: actionQueue,
+    // Today's date from the internet (a wrong date on this computer would pick the wrong
+    // financial year); this computer's date when there is no internet.
+    clock: new NetClock(),
   });
   voucherApprovalService.pruneCompanies();
   tallyService.on('companies-changed', () => voucherApprovalService.pruneCompanies());
