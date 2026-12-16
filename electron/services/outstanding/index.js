@@ -327,6 +327,7 @@ export class OutstandingReminderService {
     // One customer's reminder. Checked again just before sending (still due, not sent
     // meanwhile, inside the sending hours), so a job that waited never sends old news.
     queue.register('or.send', {
+      priority: 3, // bulk: reminder batches; moved up after 30 minutes
       lane: 'whatsapp',
       timeoutMs: 5 * 60_000,
       resources: ({ companyId }) => {

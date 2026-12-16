@@ -80,7 +80,9 @@ test('speed limit: at most N messages a minute per WhatsApp number', async () =>
   ready.wa.add('acc2');
   q.enqueue({ kind: 't.msg', title: 'other number', payload: { acc: 'acc2', n: 99 } });
   await q.tick();
-  assert.deepEqual(sent, [1, 2, 3, 99], 'another number has its own limit');
+  // each number in its own order; numbers may interleave (fair order is per number)
+  assert.deepEqual(sent.filter((n) => n !== 99), [1, 2, 3], 'at most 3 for acc1, in order');
+  assert.ok(sent.includes(99), 'another number has its own limit');
   const waiting = q.list({ status: 'waiting' });
   assert.equal(waiting.length, 2);
   assert.match(waiting[0].waitReason, /Speed limit: 3 messages every minute/);
@@ -89,7 +91,7 @@ test('speed limit: at most N messages a minute per WhatsApp number', async () =>
   assert.equal(sent.length, 4, 'not before the minute is over');
   advance(31_000);
   await q.tick();
-  assert.deepEqual(sent, [1, 2, 3, 99, 4, 5], 'in order');
+  assert.deepEqual(sent.filter((n) => n !== 99), [1, 2, 3, 4, 5], 'in order');
 });
 
 test('frequency: a batch of N messages every M minutes (here 2 every 5 min)', async () => {

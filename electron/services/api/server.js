@@ -35,13 +35,14 @@ const ROUTES = [
   ['POST', /^\/v1\/webhooks\/(?<id>[\w-]{1,64})\/test$/, 'webhookTest'],
 ];
 
-function send(res, status, body) {
+function send(res, status, body, extraHeaders = {}) {
   const data = JSON.stringify(body);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(data),
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
   });
   res.end(data);
 }
@@ -194,6 +195,21 @@ export class ApiServer {
     } catch (error) {
       if (error instanceof ApiError) {
         send(res, error.status, { ok: false, error: error.code, message: error.message });
+      } else if (error?.name === 'QueueFullError') {
+        send(
+          res,
+          429,
+          {
+            ok: false,
+            error: 'queue_full',
+            message: error.message,
+            scope: error.scope,
+            waiting: error.waiting,
+            limit: error.limit,
+            retry_after_seconds: error.retryAfterSeconds,
+          },
+          { 'Retry-After': String(error.retryAfterSeconds) },
+        );
       } else if (error?.name === 'WebhookError') {
         send(res, 422, { ok: false, error: 'validation_error', message: error.message });
       } else {

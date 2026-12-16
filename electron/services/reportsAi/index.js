@@ -162,6 +162,7 @@ export class ReportsAiService {
       run: (payload) => this.#handle(payload),
     });
     queue.register('rai.reply', {
+      priority: 1, // instant: the person waits for the report
       lane: 'whatsapp',
       resources: ({ accountId }) => ({ whatsapp: accountId }),
       run: async ({ accountId, chatId, text, file, fileName }) => {

@@ -15,8 +15,16 @@
 //               WhatsApp ...): tried again after 30 s, 1 min ... up to "maxAttempts"
 //               (default 3) times, then Failed (Retry on the screen).
 //   log       every step of every job is kept (Action Queue screen).
+//   order     per lane: priority first - 1 instant (someone waits in the chat: AI replies,
+//             approvals), 2 normal (WhatsApp API, sends), 3 bulk (reminders) - then normal
+//             jobs take turns between their keys (each API key, each feature; see
+//             store.js "order"), then oldest first. A new instant job is run next, also
+//             while a long pass is going on. Bulk jobs waiting over 30 minutes become
+//             normal. One speed limit per WhatsApp number covers all priorities, and it
+//             is rebuilt from the database after a restart (no extra burst).
 //
-// A job handler: register(kind, { lane, timeoutMs, resources(payload), run(payload, job) })
+// A job handler: register(kind, { lane, priority?, timeoutMs, resources(payload), run(payload, job) })
+//   priority  -> 1 instant, 2 normal (default), 3 bulk
 //   resources -> { whatsapp: accountId | null, tally: companyId | true | null }
 //   run       -> a short result text (or anything); throw to fail/retry:
 //                WaitError     - not available after all: wait, no attempt counted
@@ -52,6 +60,9 @@ const RETRY_MAX_MS = 30 * 60_000;
 const DEFAULT_TIMEOUT_MS = 3 * 60_000;
 const PRUNE_EVERY_MS = 6 * 3_600_000;
 const MINUTE_MS = 60_000;
+const AGE_AFTER_MS = 30 * MINUTE_MS; // a bulk job waiting this long becomes normal
+const AGE_EVERY_MS = MINUTE_MS;
+export const PRIORITY = Object.freeze({ instant: 1, normal: 2, bulk: 3 });
 
 const errorText = (error) => (error instanceof Error ? error.message : String(error ?? 'Unknown error'));
 const resultText = (value) => {
@@ -110,7 +121,9 @@ export class ActionQueue extends EventEmitter {
   #busy = new Set(); // lanes running a job now
   #windows = new Map(); // rate key -> start times inside its window (batch every N minutes)
   #waiters = new Map(); // jobId -> [resolve]
+  #urgent = new Set(); // lanes that got an instant job while running a pass
   #lastPrune = 0;
+  #lastAging = 0;
   #started = false;
 
   // whatsappReady(accountId) / tallyReady(companyId | null) -> null when available, else the reason.
@@ -122,6 +135,7 @@ export class ActionQueue extends EventEmitter {
     for (const id of store.resetRunning(this.#now())) {
       store.addLog(id, 'restarted', 'The app was closed while this was running. It runs again.', this.#now());
     }
+    this.#rebuildWindows();
     this.#prune();
     if (start) {
       this.#started = true;
@@ -152,7 +166,23 @@ export class ActionQueue extends EventEmitter {
   register(kind, def) {
     if (!LANES.includes(def?.lane)) throw new QueueError(`Unknown lane for ${kind}.`);
     if (typeof def.run !== 'function') throw new QueueError(`No run() for ${kind}.`);
+    if (def.priority !== undefined && ![1, 2, 3].includes(def.priority)) throw new QueueError(`Bad priority for ${kind}.`);
     this.#handlers.set(kind, def);
+  }
+
+  // The resource a job uses for its lane's speed limit: 'wa:<accountId>', 'tally' or null.
+  #resourceOf(lane, needs) {
+    if (lane === 'whatsapp') return needs.whatsapp ? `wa:${needs.whatsapp}` : null;
+    if (lane === 'tally') return 'tally';
+    return null;
+  }
+
+  #needsOf(def, payload) {
+    try {
+      return (def.resources ? def.resources(payload ?? {}) : {}) ?? {};
+    } catch {
+      return {};
+    }
   }
 
   // ---------------------------------------------------------------- adding jobs
@@ -161,7 +191,9 @@ export class ActionQueue extends EventEmitter {
   // (with replace: its payload is updated to the newest data) - never queued twice.
   // skipIfFailed: an automatic repeat (e.g. every scan) does not add the same action
   // again after it Failed - the user presses Retry (or fixes the cause) instead.
-  enqueue({ kind, companyId = null, feature = null, title, payload = {}, dedupeKey = null, replace = false, skipIfFailed = false }) {
+  // fairKey: whose turn it is among normal jobs (the WhatsApp API passes 'key:<api key id>';
+  // default: the feature).
+  enqueue({ kind, companyId = null, feature = null, title, payload = {}, dedupeKey = null, replace = false, skipIfFailed = false, fairKey = null }) {
     const def = this.#handlers.get(kind);
     if (!def) throw new QueueError(`Unknown action: ${kind}.`);
     const now = this.#now();
@@ -174,8 +206,16 @@ export class ActionQueue extends EventEmitter {
       const last = store.lastByKey(dedupeKey);
       if (last?.status === 'failed') return last;
     }
-    const job = store.insertJob({ kind, lane: def.lane, companyId, feature, title: title || kind, payload, dedupeKey }, now);
+    const priority = def.priority ?? PRIORITY.normal;
+    const resource = this.#resourceOf(def.lane, this.#needsOf(def, payload));
+    const key = fairKey ?? `feature:${feature ?? kind}`;
+    const fairRank = priority === PRIORITY.normal ? store.nextFairRank(resource, key) : 0;
+    const job = store.insertJob(
+      { kind, lane: def.lane, companyId, feature, title: title || kind, payload, dedupeKey, priority, resource, fairKey: key, fairRank },
+      now,
+    );
     store.addLog(job.id, 'queued', null, now);
+    if (priority === PRIORITY.instant) this.#urgent.add(def.lane);
     this.#changed();
     this.kick();
     return job;
@@ -243,6 +283,7 @@ export class ActionQueue extends EventEmitter {
   async tick() {
     try {
       if (this.#now() - this.#lastPrune > PRUNE_EVERY_MS) this.#prune();
+      if (this.#now() - this.#lastAging >= AGE_EVERY_MS) this.#ageBulk();
       if (store.getSettings().paused) return;
       await Promise.all(LANES.map((lane) => this.#runLane(lane)));
     } catch (error) {
@@ -250,19 +291,29 @@ export class ActionQueue extends EventEmitter {
     }
   }
 
-  // Runs the due jobs of one lane, oldest first, one after another.
+  // Runs the due jobs of one lane in queue order, one after another. An instant job added
+  // meanwhile starts the pass again after the current job, so it runs next.
   async #runLane(lane) {
     if (this.#busy.has(lane)) return;
     this.#busy.add(lane);
     try {
-      for (const job of store.dueJobs(lane, this.#now())) {
-        if (store.getSettings().paused) break;
-        const fresh = store.getJob(job.id);
-        if (fresh?.status !== 'pending') continue; // cancelled meanwhile
-        try {
-          await this.#tryJob(fresh);
-        } catch (error) {
-          console.error(`[queue] job ${job.id} failed:`, errorText(error));
+      let again = true;
+      while (again) {
+        again = false;
+        this.#urgent.delete(lane);
+        for (const job of store.dueJobs(lane, this.#now())) {
+          if (store.getSettings().paused) break;
+          const fresh = store.getJob(job.id);
+          if (fresh?.status !== 'pending') continue; // cancelled meanwhile
+          try {
+            await this.#tryJob(fresh);
+          } catch (error) {
+            console.error(`[queue] job ${job.id} failed:`, errorText(error));
+          }
+          if (this.#urgent.has(lane)) {
+            again = true;
+            break;
+          }
         }
       }
     } finally {
@@ -284,6 +335,7 @@ export class ActionQueue extends EventEmitter {
       needs = {};
       store.addLog(job.id, 'note', `Could not check what it needs: ${errorText(error)}`, now);
     }
+    job.resourceNow = this.#resourceOf(def.lane, needs);
 
     // 1. Is the WhatsApp number / Tally company there?
     const reason = this.#notReady(needs);
@@ -329,7 +381,7 @@ export class ActionQueue extends EventEmitter {
     if (lane === 'whatsapp') {
       const limit = settings.whatsappPerMinute;
       const every = settings.whatsappEveryMin ?? 1;
-      return { key: `wa:${needs.whatsapp ?? '-'}`, limit, windowMs: every * MINUTE_MS, text: `Speed limit: ${limit} messages every ${minutes(every)} per WhatsApp number.` };
+      return { key: needs.whatsapp ? `wa:${needs.whatsapp}` : 'wa:-', limit, windowMs: every * MINUTE_MS, text: `Speed limit: ${limit} messages every ${minutes(every)} per WhatsApp number.` };
     }
     if (lane === 'tally') {
       const limit = settings.tallyPerMinute;
@@ -343,6 +395,33 @@ export class ActionQueue extends EventEmitter {
     const list = (this.#windows.get(rate.key) ?? []).filter((t) => now - t < rate.windowMs);
     this.#windows.set(rate.key, list);
     return list;
+  }
+
+  // After a restart the speed limit counts what already ran in the current window.
+  #rebuildWindows() {
+    try {
+      const settings = store.getSettings();
+      const now = this.#now();
+      for (const [lane, every] of [['whatsapp', settings.whatsappEveryMin ?? 1], ['tally', settings.tallyEveryMin ?? 1]]) {
+        for (const { resource, startedAt } of store.recentStarts(lane, now - every * MINUTE_MS)) {
+          this.#windows.set(resource, [...(this.#windows.get(resource) ?? []), startedAt]);
+        }
+      }
+    } catch (error) {
+      console.error('[queue] speed limit rebuild failed:', errorText(error));
+    }
+  }
+
+  #ageBulk() {
+    this.#lastAging = this.#now();
+    try {
+      const now = this.#now();
+      const ids = store.ageBulk(now - AGE_AFTER_MS, now);
+      for (const id of ids) store.addLog(id, 'note', 'Waited over 30 minutes: moved up from bulk to normal.', now);
+      if (ids.length) this.#changed();
+    } catch (error) {
+      console.error('[queue] moving up waiting jobs failed:', errorText(error));
+    }
   }
 
   // Waiting for something: logged once per reason, no attempt counted.
@@ -362,6 +441,7 @@ export class ActionQueue extends EventEmitter {
     const retryingConnection = String(job.waitReason ?? '').startsWith('Connection problem');
     if (!retryingConnection) store.addLog(job.id, 'started', attempts > 1 ? `Attempt ${attempts} of ${settings.maxAttempts}` : null, start);
     if (rate) this.#window(rate, start).push(start);
+    store.markStarted(job.id, { startedAt: start, resource: job.resourceNow ?? null });
     this.#changed();
 
     let result;
@@ -446,6 +526,51 @@ export class ActionQueue extends EventEmitter {
 
   overview() {
     return { settings: store.getSettings(), counts: store.counts() };
+  }
+
+  // Waiting / running jobs on a WhatsApp number (optionally of one feature / key).
+  countWaiting({ accountId, feature = null, fairKey = null }) {
+    return store.countWaiting(`wa:${accountId}`, { feature, fairKey });
+  }
+
+  // A feature's waiting jobs per WhatsApp number (accountId) and fair key.
+  waitingGroups(feature) {
+    return store.waitingGroups(feature).map((g) => ({ ...g, accountId: g.resource?.startsWith('wa:') ? g.resource.slice(3) : null }));
+  }
+
+  // Where a job is: { ahead, estimatedAt (ms, an estimate) | null, waitingReason }.
+  // estimatedAt is null while the job cannot run (WhatsApp disconnected, paused, ...).
+  position(jobId) {
+    const job = store.getJob(Number(jobId));
+    if (!job || !['pending', 'running'].includes(job.status)) return null;
+    const now = this.#now();
+    if (job.status === 'running') return { ahead: 0, estimatedAt: now, waitingReason: null };
+    const ahead = store.jobsAhead(job);
+    const settings = store.getSettings();
+    if (settings.paused) return { ahead, estimatedAt: null, waitingReason: 'The queue is paused on this PC.' };
+    const def = this.#handlers.get(job.kind);
+    const needs = def ? this.#needsOf(def, job.payload) : {};
+    const reason = this.#notReady(needs);
+    if (reason) return { ahead, estimatedAt: null, waitingReason: reason };
+    const rate = def ? this.#rateKey(def.lane, needs, settings) : null;
+    let at = Math.max(now, job.nextAttemptAt ?? 0);
+    if (rate) {
+      const used = this.#window(rate, now);
+      const free = Math.max(0, rate.limit - used.length);
+      if (ahead >= free) {
+        // the free places now go to the jobs ahead; this one needs a later window
+        const later = ahead - free;
+        const nextWindow = (used.length ? used[0] : now) + rate.windowMs;
+        at = Math.max(at, nextWindow + Math.floor(later / rate.limit) * rate.windowMs);
+      }
+    }
+    return { ahead, estimatedAt: at, waitingReason: null };
+  }
+
+  // Time (ms) until `n` more jobs on this WhatsApp number can have run (an estimate).
+  drainMs(n) {
+    const s = store.getSettings();
+    return Math.ceil(Math.max(0, n) / Math.max(1, s.whatsappPerMinute)) * (s.whatsappEveryMin ?? 1) * MINUTE_MS;
   }
 
   list(filters = {}) {

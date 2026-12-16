@@ -509,6 +509,7 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRu
       feature: str(f.feature),
       companyId: str(f.companyId),
       search: str(f.search),
+      priority: [1, 2, 3].includes(Number(f.priority)) ? Number(f.priority) : undefined,
       page: Number.isInteger(f.page) && f.page > 0 ? f.page : 1,
       pageSize: Number.isInteger(f.pageSize) && f.pageSize > 0 ? f.pageSize : 10,
     });

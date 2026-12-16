@@ -32,7 +32,7 @@ function dbFileIn(dir) {
 
 test('a new database gets everything', () => {
   openDatabase(tempDir());
-  assert.equal(version(), 49);
+  assert.equal(version(), 50);
   const t = tables();
   for (const name of ['as_settings', 'as_pending', 'as_masters', 'api_keys', 'api_jobs', 'api_webhooks', 'api_deliveries', 'rai_settings']) assert.ok(t.has(name), name);
 });
@@ -49,7 +49,7 @@ test('a database of the whatsapp-api branch (API tables as v44) gets the AI Assi
   raw.close();
 
   openDatabase(dir);
-  assert.equal(version(), 49);
+  assert.equal(version(), 50);
   const t = tables();
   assert.ok(t.has('as_settings') && t.has('as_pending') && t.has('as_masters'), 'AI Assistant tables made');
   assert.ok(getDb().prepare("SELECT 1 FROM pragma_table_info('as_messages') WHERE name = 'media_path'").get());
@@ -66,7 +66,45 @@ test('a database of master (v48, AI Assistant) gets the WhatsApp API tables', ()
   raw.close();
 
   openDatabase(dir);
-  assert.equal(version(), 49);
+  assert.equal(version(), 50);
   assert.ok(tables().has('api_keys'));
   assert.equal(getDb().prepare('SELECT name FROM as_people').get().name, 'Owner', 'assistant data kept');
+});
+
+test('migration 50: jobs already waiting get their priority, number and fair turn; safe to run twice', () => {
+  const dir = tempDir();
+  const file = dbFileIn(dir);
+  // a v49 database: action_queue without the new columns, with waiting jobs
+  const raw = new DatabaseSync(file);
+  for (const i of ['action_queue_order', 'action_queue_resource', 'action_queue_started', 'action_queue_fair', 'action_queue_served']) raw.exec(`DROP INDEX ${i}`);
+  for (const c of ['priority', 'fair_key', 'fair_rank', 'resource', 'started_at', 'aged']) raw.exec(`ALTER TABLE action_queue DROP COLUMN ${c}`);
+  const add = raw.prepare(
+    "INSERT INTO action_queue (kind, lane, feature, title, payload, status, created_at, updated_at) VALUES (?, ?, ?, 't', ?, 'pending', 1, 1)",
+  );
+  add.run('as.reply', 'whatsapp', 'assistant', JSON.stringify({ accountId: 'acc1' }));
+  add.run('or.send', 'whatsapp', 'outstanding', JSON.stringify({ companyId: 'c1' }));
+  add.run('api.send_text', 'whatsapp', 'whatsapp_api', JSON.stringify({ jobId: 'job_a', accountId: 'acc1' }));
+  add.run('api.send_text', 'whatsapp', 'whatsapp_api', JSON.stringify({ jobId: 'job_b', accountId: 'acc1' }));
+  add.run('vai.post', 'tally', 'voucher_ai', '{}');
+  raw.exec("INSERT INTO api_jobs (id, key_id, type, status, queue_job_id, created_at) VALUES ('job_a', 'k1', 'send_text', 'queued', 3, 1), ('job_b', 'k1', 'send_text', 'queued', 4, 1)");
+  raw.exec('PRAGMA user_version = 49');
+  raw.close();
+
+  openDatabase(dir);
+  assert.equal(version(), 50);
+  const rows = getDb().prepare('SELECT kind, priority, resource, fair_key, fair_rank FROM action_queue ORDER BY id').all();
+  assert.deepEqual(rows.map((r) => [r.kind, r.priority]), [['as.reply', 1], ['or.send', 3], ['api.send_text', 2], ['api.send_text', 2], ['vai.post', 2]]);
+  assert.equal(rows[0].resource, 'wa:acc1');
+  assert.equal(rows[1].resource, null, 'found out when it runs');
+  assert.equal(rows[4].resource, 'tally');
+  assert.deepEqual(rows.slice(2, 4).map((r) => [r.fair_key, r.fair_rank]), [['key:k1', 1], ['key:k1', 2]]);
+  closeDatabase();
+
+  // run it again on purpose: nothing breaks, nothing changes
+  const again = new DatabaseSync(file);
+  again.exec('PRAGMA user_version = 49');
+  again.close();
+  openDatabase(dir);
+  assert.equal(version(), 50);
+  assert.deepEqual(getDb().prepare('SELECT kind, priority, fair_rank FROM action_queue ORDER BY id').all().map((r) => r.priority), [1, 3, 2, 2, 2]);
 });

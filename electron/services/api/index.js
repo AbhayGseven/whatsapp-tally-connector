@@ -57,6 +57,7 @@ export class ApiService {
       queue: deps.queue,
       whatsapp: deps.whatsapp,
       getAccount: deps.getAccount,
+      settings: () => store.getSettings(),
       now,
       download: deps.download,
       sleep: deps.sleep,
@@ -156,6 +157,29 @@ export class ApiService {
 
   // ---------------------------------------------------------------- page actions
 
+  // API messages waiting per WhatsApp number, and per key on it (WhatsApp API page).
+  #waitingView() {
+    const groups = this.#deps.queue?.waitingGroups?.('whatsapp_api') ?? [];
+    const keys = new Map(store.listKeys().map((k) => [`key:${k.id}`, k]));
+    const accounts = new Map(this.#accountList().map((a) => [a.id, a]));
+    const byNumber = new Map();
+    for (const g of groups) {
+      if (!g.accountId) continue;
+      const account = accounts.get(g.accountId);
+      const row = byNumber.get(g.accountId) ?? {
+        accountId: g.accountId,
+        number: account?.phoneNumber ? `+${account.phoneNumber}` : account?.label ?? g.accountId,
+        total: 0,
+        keys: [],
+      };
+      row.total += g.count;
+      const key = keys.get(g.fairKey);
+      row.keys.push({ label: key?.label ?? 'Deleted key', prefix: key?.prefix ?? null, count: g.count });
+      byNumber.set(g.accountId, row);
+    }
+    return [...byNumber.values()].sort((a, b) => b.total - a.total);
+  }
+
   async overview() {
     const settings = store.getSettings();
     const license = this.#deps.license;
@@ -196,6 +220,7 @@ export class ApiService {
       },
       pendingDeliveries: store.countPendingDeliveries(),
       recentJobs: store.recentJobs(25).map(jobView),
+      waiting: this.#waitingView(),
     };
   }
 
@@ -247,6 +272,15 @@ export class ApiService {
       const port = Number(patch.port);
       if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new ApiPageError('The port must be a number between 1024 and 65535.');
       next.port = port;
+    }
+    for (const [field, min, label] of [
+      ['maxQueuedPerNumber', 10, 'Waiting messages per WhatsApp number'],
+      ['maxQueuedPerKey', 1, 'Waiting messages per API key'],
+    ]) {
+      if (patch[field] === undefined) continue;
+      const n = Number(patch[field]);
+      if (!Number.isInteger(n) || n < min || n > 10_000) throw new ApiPageError(`${label} must be between ${min} and 10000.`);
+      next[field] = n;
     }
     if (patch.requestsPerMinute !== undefined) {
       const n = Number(patch.requestsPerMinute);

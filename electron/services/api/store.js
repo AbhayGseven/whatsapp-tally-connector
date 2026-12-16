@@ -19,6 +19,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   port: 3000,
   allowLan: false, // false: only this PC (and the tunnel) can reach it
   requestsPerMinute: 60, // per API key
+  maxQueuedPerNumber: 500, // API messages waiting per WhatsApp number; more -> 429 queue_full
+  maxQueuedPerKey: 300, // ... per API key on one number (one app cannot take the whole number)
   maxMediaMb: 16,
   groupsPerHour: 5, // new + joined groups per hour (ban protection)
   keepDays: 7, // jobs and webhook deliveries

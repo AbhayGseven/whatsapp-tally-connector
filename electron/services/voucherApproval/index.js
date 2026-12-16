@@ -129,6 +129,7 @@ export class VoucherApprovalService {
 
     // The approval message (PDF + caption) to the Checker / Approver, or a reminder.
     queue.register('va.send', {
+      priority: 1, // instant: the approver / sender is in the chat
       lane: 'whatsapp',
       timeoutMs: 4 * 60_000,
       resources: ({ approvalId }) => ({ whatsapp: flow.senderOf(store.getApproval(approvalId)) }),
@@ -223,11 +224,13 @@ export class VoucherApprovalService {
 
     // Texts: answers to replies, and "APR-... is cancelled" notices.
     queue.register('va.reply', {
+      priority: 1, // instant: the approver / sender is in the chat
       lane: 'whatsapp',
       resources: ({ accountId }) => ({ whatsapp: accountId }),
       run: (payload) => sendText(payload),
     });
     queue.register('va.text', {
+      priority: 1, // instant: the approver / sender is in the chat
       lane: 'whatsapp',
       resources: ({ accountId }) => ({ whatsapp: accountId }),
       run: (payload) => sendText(payload),

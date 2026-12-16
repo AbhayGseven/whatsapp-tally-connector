@@ -919,7 +919,59 @@ const MIGRATIONS = [
    );
    CREATE INDEX IF NOT EXISTS api_deliveries_due ON api_deliveries (status, next_attempt_at);
    CREATE INDEX IF NOT EXISTS api_deliveries_created ON api_deliveries (created_at)`,
+  // 50: Action queue order - priority (1 instant: someone waits in the chat, 2 normal:
+  //     WhatsApp API and other sends, 3 bulk: reminders), fair turns between API keys
+  //     (fair_key / fair_rank), the WhatsApp number a job uses (resource), when it really
+  //     ran (started_at: the speed limit survives a restart) and whether a bulk job was
+  //     moved up after waiting long (aged). Adds only what is missing (safe to run twice).
+  migrateQueueOrder,
 ];
+
+const INSTANT_KINDS = ['as.reply', 'va.send', 'va.reply', 'va.text', 'vai.reply', 'mai.reply', 'cr.reply', 'rai.reply'];
+
+function migrateQueueOrder(database) {
+  const columns = new Set(database.prepare("SELECT name FROM pragma_table_info('action_queue')").all().map((r) => r.name));
+  const add = (name, type) => {
+    if (!columns.has(name)) database.exec(`ALTER TABLE action_queue ADD COLUMN ${name} ${type}`);
+  };
+  add('priority', 'INTEGER NOT NULL DEFAULT 2');
+  add('fair_key', 'TEXT');
+  add('fair_rank', 'INTEGER NOT NULL DEFAULT 0');
+  add('resource', 'TEXT');
+  add('started_at', 'INTEGER');
+  add('aged', 'INTEGER NOT NULL DEFAULT 0');
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS action_queue_order ON action_queue (status, lane, priority, fair_rank, id);
+    CREATE INDEX IF NOT EXISTS action_queue_resource ON action_queue (resource, status, feature, fair_key);
+    CREATE INDEX IF NOT EXISTS action_queue_started ON action_queue (lane, started_at);
+    CREATE INDEX IF NOT EXISTS action_queue_fair ON action_queue (resource, priority, fair_key, fair_rank)
+      WHERE status IN ('pending', 'running');
+    CREATE INDEX IF NOT EXISTS action_queue_served ON action_queue (resource, priority, fair_rank)
+      WHERE status IN ('pending', 'running');
+  `);
+  // Jobs already in the queue get their place in the new order.
+  const instant = INSTANT_KINDS.map((k) => `'${k}'`).join(', ');
+  database.exec(`
+    UPDATE action_queue SET priority = CASE
+      WHEN kind IN (${instant}) THEN 1
+      WHEN kind LIKE 'or.%' THEN 3
+      ELSE 2 END
+    WHERE status IN ('pending', 'running');
+    UPDATE action_queue SET resource = CASE
+      WHEN lane = 'whatsapp' AND json_extract(payload, '$.accountId') IS NOT NULL THEN 'wa:' || json_extract(payload, '$.accountId')
+      WHEN lane = 'tally' THEN 'tally'
+      ELSE resource END
+    WHERE resource IS NULL;
+    UPDATE action_queue SET fair_key = CASE
+      WHEN feature = 'whatsapp_api' THEN 'key:' || COALESCE((SELECT key_id FROM api_jobs WHERE api_jobs.queue_job_id = action_queue.id), '-')
+      ELSE 'feature:' || COALESCE(feature, kind) END
+    WHERE fair_key IS NULL;
+    UPDATE action_queue SET fair_rank = ranked.rn
+    FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY resource, fair_key ORDER BY id) AS rn
+          FROM action_queue WHERE status IN ('pending', 'running') AND priority = 2) AS ranked
+    WHERE action_queue.id = ranked.id;
+  `);
+}
 
 let db = null;
 let dbFile = null;
@@ -951,7 +1003,9 @@ function migrate() {
   for (let version = current; version < MIGRATIONS.length; version += 1) {
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.exec(MIGRATIONS[version]);
+      const step = MIGRATIONS[version];
+      if (typeof step === 'function') step(db);
+      else db.exec(step);
       db.exec(`PRAGMA user_version = ${version + 1}`);
       db.exec('COMMIT');
     } catch (error) {

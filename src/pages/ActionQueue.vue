@@ -18,7 +18,9 @@ const dirty = computed(() => FIELDS.some((k) => Number(settings[k]) !== Number(s
 const isRecommended = computed(() => FIELDS.every((k) => Number(settings[k]) === RECOMMENDED[k]));
 const busyAll = ref(false);
 
-const filters = reactive({ status: '', feature: '', search: '' });
+const filters = reactive({ status: '', feature: '', priority: '', search: '' });
+// 1 instant (someone waits in the chat), 2 normal (WhatsApp API, sends), 3 bulk (reminders)
+const PRIORITIES = { 1: { text: 'Instant', tone: 'instant' }, 2: { text: 'Normal', tone: 'normal' }, 3: { text: 'Bulk', tone: 'bulk' } };
 const jobs = ref([]);
 const PAGE_SIZE = 10;
 const page = ref(1);
@@ -209,7 +211,7 @@ const firstPage = () => {
   detail.value = null;
   loadJobs();
 };
-watch(() => [filters.status, filters.feature], firstPage);
+watch(() => [filters.status, filters.feature, filters.priority], firstPage);
 watch(
   () => filters.search,
   () => {
@@ -391,6 +393,12 @@ const tiles = computed(() => [
           <option value="">All features</option>
           <option v-for="(label, key) in FEATURES" :key="key" :value="key">{{ label }}</option>
         </select>
+        <select v-model="filters.priority" aria-label="Priority">
+          <option value="">All priorities</option>
+          <option value="1">Instant (replies, approvals)</option>
+          <option value="2">Normal (WhatsApp API)</option>
+          <option value="3">Bulk (reminders)</option>
+        </select>
         <input v-model="filters.search" class="search" type="search" placeholder="Search action or error" aria-label="Search" />
         <button class="btn btn--small" type="button" @click="reload">Refresh</button>
       </div>
@@ -432,7 +440,15 @@ const tiles = computed(() => [
                 <div v-if="noteOf(job)" class="note" :class="{ bad: job.status === 'failed', warn: job.waitReason }" :title="noteOf(job)">{{ noteOf(job) }}</div>
               </td>
               <td class="ellipsis" :title="companyName(job.companyId)">{{ companyName(job.companyId) }}</td>
-              <td><span class="lane" :class="`lane--${job.lane}`">{{ LANES[job.lane] ?? job.lane }}</span></td>
+              <td>
+                <span class="lane" :class="`lane--${job.lane}`">{{ LANES[job.lane] ?? job.lane }}</span>
+                <span
+                  v-if="job.lane === 'whatsapp' && PRIORITIES[job.priority]"
+                  class="prio"
+                  :class="`prio--${PRIORITIES[job.priority].tone}`"
+                  :title="job.aged ? 'Moved up from Bulk after waiting over 30 minutes' : 'Order in the WhatsApp queue'"
+                >{{ PRIORITIES[job.priority].text }}<template v-if="job.aged"> ↑</template></span>
+              </td>
               <td><span class="pill" :class="stateOf(job).tone ? `pill--${stateOf(job).tone}` : ''">{{ stateOf(job).text }}</span></td>
               <td class="r">{{ job.attempts }}</td>
               <td class="nowrap muted-cell" :title="when(job.createdAt)">{{ short(job.createdAt) }}</td>
@@ -781,6 +797,17 @@ select {
   font-size: 10.5px;
   padding: 1px 7px;
 }
+.prio {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.prio--instant { background: #dff3e6; color: #176b3a; }
+.prio--normal { background: #e5ecfb; color: #2a4f9e; }
+.prio--bad, .prio--bulk { background: #f1ede6; color: #6b5a3a; }
 .lane {
   display: inline-block;
   font-size: 11px;

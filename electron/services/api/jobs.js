@@ -3,6 +3,11 @@
 // queue, so it gets the speed limit per WhatsApp number, waits while a number is
 // disconnected, is retried, and shows on the Action Queue screen like every feature.
 //
+// Order: normal priority in the action queue; API keys take turns with each other and
+// with the app's other normal sends, and instant replies (AI Assistant, approvals) go
+// first. Caps: at most `maxQueuedPerNumber` API jobs wait per WhatsApp number and
+// `maxQueuedPerKey` per API key on it; beyond that a QueueFullError (-> HTTP 429).
+//
 // Emits 'job-finished' (job) and 'delivery' ({ job, status }) for webhooks.
 import { EventEmitter } from 'node:events';
 import crypto from 'node:crypto';
@@ -14,6 +19,15 @@ import { GroupJobError, GroupRunner } from './groups.js';
 
 export const GROUP_JID = /^\d{5,30}(-\d{1,20})?@g\.us$/;
 const FEATURE = 'whatsapp_api';
+
+// Too many API jobs waiting: the server answers 429 with Retry-After.
+export class QueueFullError extends Error {
+  constructor(message, { scope, waiting, limit, retryAfterSeconds }) {
+    super(message);
+    this.name = 'QueueFullError';
+    Object.assign(this, { scope, waiting, limit, retryAfterSeconds });
+  }
+}
 const KINDS = {
   send_text: 'api.send_text',
   send_media: 'api.send_media',
@@ -46,12 +60,12 @@ export class ApiJobs extends EventEmitter {
   #deps = null;
   #groups = null;
 
-  // deps: { queue, whatsapp: {getSocket, on}, getAccount(id), now?, download?, sleep?, mediaDir }
+  // deps: { queue, whatsapp: {getSocket, on}, getAccount(id), settings()?, now?, download?, sleep?, mediaDir }
   init(deps) {
     // a missing option keeps the default (an explicit undefined must not erase it)
     this.#deps = { ...deps, now: deps.now ?? (() => Date.now()), download: deps.download ?? downloadMedia };
     this.#groups = new GroupRunner({ sleep: deps.sleep });
-    const lane = { lane: 'whatsapp', resources: ({ accountId }) => ({ whatsapp: accountId }) };
+    const lane = { lane: 'whatsapp', priority: 2, resources: ({ accountId }) => ({ whatsapp: accountId }) };
     for (const [type, kind] of Object.entries(KINDS)) {
       const timeoutMs = type === 'send_text' ? 2 * 60_000 : type === 'check_number' ? 60_000 : 5 * 60_000;
       this.#deps.queue.register(kind, { ...lane, timeoutMs, run: (payload) => this.#run(type, payload) });
@@ -59,8 +73,48 @@ export class ApiJobs extends EventEmitter {
     this.#deps.whatsapp.on?.('updates', (event) => this.#onUpdates(event));
   }
 
+  // Throws QueueFullError when this WhatsApp number (or this key on it) has too many
+  // API jobs waiting.
+  #checkRoom(account, keyId) {
+    const settings = this.#deps.settings?.() ?? {};
+    const { queue } = this.#deps;
+    if (typeof queue.countWaiting !== 'function') return; // a queue without counts (tests)
+    const number = account.phoneNumber ? `+${account.phoneNumber}` : account.label ?? 'this number';
+    const checks = [
+      { scope: 'number', limit: settings.maxQueuedPerNumber, fairKey: null, text: `for WhatsApp ${number}` },
+      { scope: 'key', limit: settings.maxQueuedPerKey, fairKey: `key:${keyId ?? '-'}`, text: `from this API key on ${number}` },
+    ];
+    for (const c of checks) {
+      if (!Number.isInteger(c.limit) || c.limit < 1) continue;
+      const waiting = queue.countWaiting({ accountId: account.id, feature: FEATURE, fairKey: c.fairKey });
+      if (waiting >= c.limit) {
+        const retryAfterSeconds = Math.max(5, Math.ceil(queue.drainMs(waiting - c.limit + 1) / 1000));
+        throw new QueueFullError(
+          `The queue is full: ${waiting} messages are already waiting ${c.text} (limit ${c.limit}). Try again later.`,
+          { scope: c.scope, waiting, limit: c.limit, retryAfterSeconds },
+        );
+      }
+    }
+  }
+
+  // Where a queued API job stands: { ahead, estimatedAt | null, waitingReason } or null.
+  position(job) {
+    if (!job?.queueJobId || job.status !== 'queued' || typeof this.#deps.queue.position !== 'function') return null;
+    try {
+      return this.#deps.queue.position(job.queueJobId);
+    } catch {
+      return null;
+    }
+  }
+
   // A new job: recorded, then handed to the action queue. Returns the job.
   create({ type, account, payload, keyId = null, idempotencyKey = null, target = null, mediaFile = null }) {
+    try {
+      this.#checkRoom(account, keyId);
+    } catch (error) {
+      if (mediaFile) fs.rmSync(mediaFile, { force: true }); // the upload is not kept
+      throw error;
+    }
     const id = `job_${crypto.randomBytes(10).toString('hex')}`;
     const now = this.#deps.now();
     store.insertJob({
@@ -82,6 +136,7 @@ export class ApiJobs extends EventEmitter {
         title: title(type, target, payload),
         payload: { jobId: id, accountId: account.id },
         dedupeKey: `api:${id}`,
+        fairKey: `key:${keyId ?? '-'}`, // API keys take turns
       });
       store.setQueueJob(id, queued.id);
     } catch (error) {

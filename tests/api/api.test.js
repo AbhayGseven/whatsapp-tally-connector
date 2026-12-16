@@ -388,3 +388,67 @@ test('a number stored as "+91…" (as WhatsApp gives it) still matches keys and 
     getDb().prepare("UPDATE whatsapp_accounts SET phone_number = '919800000001' WHERE id = 'acc1'").run();
   }
 });
+
+test('queue caps: per API key and per WhatsApp number -> 429 queue_full with Retry-After; position in replies', async () => {
+  await api.saveSettings({ maxQueuedPerNumber: 10, maxQueuedPerKey: 8 });
+  qstore.saveSettings({ whatsappPerMinute: 2 });
+  const a = newKey();
+  const b = newKey();
+  const send = (key, n) => call('POST', '/messages/text', { key, body: { to: '919876543210', text: `m${n}` } });
+
+  const first = await send(a, 1);
+  assert.equal(first.status, 202);
+  assert.deepEqual(Object.keys(first.body.queue).sort(), ['ahead', 'estimate', 'estimated_send_at', 'waiting_reason']);
+  assert.equal(first.body.queue.ahead, 0);
+  assert.equal(first.body.queue.estimate, true);
+  let lastOfA = null;
+  for (let n = 2; n <= 8; n += 1) {
+    lastOfA = await send(a, n);
+    assert.equal(lastOfA.status, 202);
+  }
+  // fair turns: key B's first message goes right after A's current one, not after all 8
+  const bFirst = await call('GET', `/jobs/${(await send(b, 'b0')).body.job_id}`, { key: b });
+  assert.equal(bFirst.body.queue.ahead, 1);
+  const aLast = await call('GET', `/jobs/${lastOfA.body.job_id}`, { key: a });
+  assert.equal(aLast.body.queue.ahead, 8, "A's 7 earlier ones and B's one");
+  const bAt = Date.parse(bFirst.body.queue.estimated_send_at);
+  const aAt = Date.parse(aLast.body.queue.estimated_send_at);
+  assert.ok(aAt - bAt >= 3 * 60_000, '2 a minute: A\'s last is minutes after B\'s first');
+
+  // key A is at its own cap (8)
+  const res = await fetch(`${BASE}/messages/text`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${a}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ to: '919876543210', text: 'too many' }),
+  });
+  const full = await res.json();
+  assert.equal(res.status, 429);
+  assert.deepEqual([full.error, full.scope, full.limit, full.waiting], ['queue_full', 'key', 8, 8]);
+  assert.ok(Number(res.headers.get('retry-after')) >= 5);
+  assert.equal(String(full.retry_after_seconds), res.headers.get('retry-after'));
+
+  // the number is at its cap (8 of A + 2 of B = 10): key B is refused for the number
+  assert.equal((await send(b, 'b1')).status, 202);
+  const number = await send(b, 'b2');
+  assert.deepEqual([number.status, number.body.error, number.body.scope], [429, 'queue_full', 'number']);
+  assert.match(number.body.message, /\+919800000001/);
+
+  // after sending, there is room again
+  qstore.saveSettings({ whatsappPerMinute: 1000 });
+  await queue.tick();
+  assert.equal((await send(b, 'b3')).status, 202);
+  await assert.rejects(api.saveSettings({ maxQueuedPerNumber: 5 }), /between 10 and 10000/);
+  await api.saveSettings({ maxQueuedPerNumber: 500, maxQueuedPerKey: 300 });
+});
+
+test('the API waits for a WhatsApp number that is offline: no send time, the reason instead', async () => {
+  const key = newKey();
+  connected.delete('acc1');
+  const r = await call('POST', '/messages/text', { key, body: { to: '919876543210', text: 'later' } });
+  if (r.status === 202) {
+    assert.equal(r.body.queue.estimated_send_at, null);
+    assert.match(r.body.queue.waiting_reason, /not connected/);
+  } else {
+    assert.equal(r.body.error, 'account_not_connected'); // refused before queuing: also fine
+  }
+});

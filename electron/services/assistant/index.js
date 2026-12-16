@@ -432,8 +432,8 @@ export class AssistantService {
       await socket.sendMessage(chatId, { text });
       return 'Sent.';
     };
-    queue.register('as.reply', { lane: 'whatsapp', resources: ({ accountId }) => ({ whatsapp: accountId }), run: send });
-    queue.register('as.send', { lane: 'whatsapp', resources: ({ accountId }) => ({ whatsapp: accountId }), run: send });
+    queue.register('as.reply', { priority: 1, /* instant: the person waits for the answer */ lane: 'whatsapp', resources: ({ accountId }) => ({ whatsapp: accountId }), run: send });
+    queue.register('as.send', { priority: 2, /* normal: a message to someone else after the OK */ lane: 'whatsapp', resources: ({ accountId }) => ({ whatsapp: accountId }), run: send });
   }
 
   // The answer to the person (saved in the chat, sent by the WhatsApp lane).

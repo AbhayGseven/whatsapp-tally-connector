@@ -206,6 +206,7 @@ export class CustomerRequestsService {
       run: (payload) => this.#sync(payload),
     });
     queue.register('cr.reply', {
+      priority: 1, // instant: the customer waits for the answer
       lane: 'whatsapp',
       resources: ({ accountId }) => ({ whatsapp: accountId }),
       run: async ({ accountId, chatId, text, file, fileName }) => {

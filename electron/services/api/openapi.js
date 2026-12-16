@@ -15,7 +15,7 @@ const errors = {
   402: json(ref('Error'), 'Subscription not active (subscription_inactive)'),
   403: json(ref('Error'), 'Not in the plan / not allowed (api_not_in_plan, forbidden_account, not_group_admin)'),
   422: json(ref('Error'), 'Invalid input (validation_error)'),
-  429: json(ref('Error'), 'Limit reached (rate_limited, daily_limit_reached, group_limit_reached)'),
+  429: json(ref('Error'), 'Limit reached (rate_limited, daily_limit_reached, group_limit_reached, queue_full: too many messages waiting for the number or from this key; see Retry-After and retry_after_seconds)'),
   503: json(ref('Error'), 'Subscription not confirmed in the last hour (license_unverified)'),
 };
 const from = { type: 'string', description: 'Sending number: phone, label or account id. Optional with one number or a default.' };
@@ -49,7 +49,15 @@ export function openApi(serverUrl = 'http://127.0.0.1:3000/v1') {
       schemas: {
         Error: {
           type: 'object',
-          properties: { ok: { const: false }, error: { type: 'string' }, message: { type: 'string' } },
+          properties: {
+            ok: { const: false },
+            error: { type: 'string' },
+            message: { type: 'string' },
+            scope: { enum: ['number', 'key'], description: 'queue_full only: which limit is reached.' },
+            waiting: { type: 'integer', description: 'queue_full only: messages waiting now.' },
+            limit: { type: 'integer', description: 'queue_full only: the limit.' },
+            retry_after_seconds: { type: 'integer', description: 'queue_full only: an estimate, also in the Retry-After header.' },
+          },
         },
         Job: {
           type: 'object',
@@ -66,6 +74,17 @@ export function openApi(serverUrl = 'http://127.0.0.1:3000/v1') {
             delivery: { type: ['object', 'null'], properties: { status: { enum: ['delivered', 'read', 'played', null] }, delivered_at: {}, read_at: {} } },
             result: { description: 'What the job found or did (number check, group results).' },
             error: { type: ['object', 'null'], properties: { code: { type: 'string' }, message: { type: 'string' } } },
+            queue: {
+              type: 'object',
+              description:
+                'Only while queued. Replies to people waiting in a chat (AI Assistant, approvals) are sent first; API keys take turns.',
+              properties: {
+                ahead: { type: 'integer', description: 'Jobs on the same WhatsApp number that go before this one.' },
+                estimated_send_at: { type: ['string', 'null'], format: 'date-time', description: 'An estimate; null while the number cannot send.' },
+                estimate: { const: true },
+                waiting_reason: { type: ['string', 'null'], description: 'Why it cannot be sent now (e.g. number not connected).' },
+              },
+            },
           },
         },
       },
@@ -205,6 +224,8 @@ print(r.json())   # status "sent" (or "queued" if WhatsApp was slower than 10 s)
 <li><code>from</code> chooses the sending number (phone, label or account id); without it the default number is used.</li>
 <li><code>Idempotency-Key</code> header: the same key within 24 hours returns the first job instead of sending twice.</li>
 <li>Limits: requests per minute per key, the plan's daily message limit, 16 MB per file, 5 new or joined groups per hour, 50 people per group request. Messages follow the connector's speed limit per number.</li>
+<li><b>Queue order</b>: per WhatsApp number, replies to people waiting in a chat (AI Assistant, voucher approvals) go first, then API messages (API keys take turns with each other), then reminder batches. A queued job's reply has <code>queue.ahead</code> and an estimated <code>queue.estimated_send_at</code> (<code>null</code> with <code>waiting_reason</code> while the number cannot send).</li>
+<li><b>Queue caps</b>: at most a set number of messages may wait per WhatsApp number and per key (default 500 and 300, set on the connector's WhatsApp API page). More gives <code>429 queue_full</code> with a <code>Retry-After</code> header: wait that many seconds and send again.</li>
 <li>Replies are JSON: <code>{"ok": true, …}</code> or <code>{"ok": false, "error": "&lt;code&gt;", "message": "…"}</code>.</li>
 </ul>
 
@@ -230,6 +251,7 @@ def valid(secret, headers, raw_body):
 <tr><td><code>409 account_not_connected · ambiguous_account</code></td><td>number logged out (scan the QR again) / "from" matches several numbers</td></tr>
 <tr><td><code>422 validation_error</code></td><td>bad input; the message says what</td></tr>
 <tr><td><code>429 rate_limited · daily_limit_reached · group_limit_reached</code></td><td>a limit is reached</td></tr>
+<tr><td><code>429 queue_full</code></td><td>too many messages already wait for this WhatsApp number (<code>scope: "number"</code>) or from this key (<code>"key"</code>); try again after the <code>Retry-After</code> seconds</td></tr>
 <tr><td><code>503 license_unverified</code></td><td>the connector could not confirm its subscription for an hour (internet?)</td></tr>
 </table>
 <p>Job errors (in <code>error.code</code>): <code>not_on_whatsapp</code>, <code>account_not_found</code>, <code>send_failed</code>, <code>cancelled</code>, <code>media_not_found</code>, <code>media_download_failed</code>, <code>not_group_admin</code>, <code>group_not_found</code>, <code>invite_invalid</code>.</p>

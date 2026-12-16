@@ -10,7 +10,7 @@ const loading = ref(false);
 const busy = ref(null);
 const message = ref(null);
 const shownSecret = ref(null); // { kind: 'key' | 'webhook', value } - shown once
-const form = reactive({ port: 3000, allowLan: false, requestsPerMinute: 60, publicMode: 'ngrok', ngrokDomain: '', customUrl: '', cloudflareHostname: '' });
+const form = reactive({ port: 3000, allowLan: false, requestsPerMinute: 60, maxQueuedPerNumber: 500, maxQueuedPerKey: 300, publicMode: 'ngrok', ngrokDomain: '', customUrl: '', cloudflareHostname: '' });
 const ngrokToken = ref('');
 const cloudflareToken = ref('');
 const newKey = reactive({ label: '', account: '' });
@@ -52,6 +52,8 @@ function fillForm(o) {
     port: o.settings.port,
     allowLan: o.settings.allowLan,
     requestsPerMinute: o.settings.requestsPerMinute,
+    maxQueuedPerNumber: o.settings.maxQueuedPerNumber,
+    maxQueuedPerKey: o.settings.maxQueuedPerKey,
     publicMode: o.settings.publicMode,
     ngrokDomain: o.settings.ngrokDomain,
     customUrl: o.settings.customUrl,
@@ -101,7 +103,13 @@ const toggleEnabled = () =>
 
 const saveConnection = () =>
   act('settings', async () => {
-    const o = await window.connector.api.saveSettings({ ...form, port: Number(form.port), requestsPerMinute: Number(form.requestsPerMinute) });
+    const o = await window.connector.api.saveSettings({
+      ...form,
+      port: Number(form.port),
+      requestsPerMinute: Number(form.requestsPerMinute),
+      maxQueuedPerNumber: Number(form.maxQueuedPerNumber),
+      maxQueuedPerKey: Number(form.maxQueuedPerKey),
+    });
     fillForm(o);
     return o;
   }, 'Saved. The API restarted with the new settings.');
@@ -231,6 +239,14 @@ onUnmounted(() => clearInterval(timer));
           · {{ data.today.jobs }} job{{ data.today.jobs === 1 ? '' : 's' }}
           <span v-if="data.today.failed" class="bad"> · {{ data.today.failed }} failed</span>
         </InfoRow>
+        <InfoRow label="Waiting to send">
+          <span v-if="!data.waiting?.length" class="muted">Nothing waiting.</span>
+          <span v-for="w in data.waiting" :key="w.accountId" class="waiting-row">
+            <b>{{ w.number }}</b>: {{ w.total }} of {{ data.settings.maxQueuedPerNumber }}
+            <span class="muted small">({{ w.keys.map((k) => `${k.label} ${k.count}`).join(', ') }})</span>
+          </span>
+          <span class="muted small block">AI replies and approvals are sent first; API keys take turns.</span>
+        </InfoRow>
         <InfoRow v-if="data.pendingDeliveries" label="Webhook events waiting">{{ data.pendingDeliveries }}</InfoRow>
       </dl>
     </section>
@@ -252,6 +268,14 @@ onUnmounted(() => clearInterval(timer));
           <label class="field small-field">
             <span>Requests per minute (per key)</span>
             <input v-model="form.requestsPerMinute" type="number" min="1" max="6000" />
+          </label>
+          <label class="field small-field" title="More waiting API messages for one WhatsApp number are refused with 429 queue_full until some are sent.">
+            <span>Max waiting per number</span>
+            <input v-model="form.maxQueuedPerNumber" type="number" min="10" max="10000" />
+          </label>
+          <label class="field small-field" title="One API key may have at most this many messages waiting on a number, so one app cannot take the whole number.">
+            <span>Max waiting per key</span>
+            <input v-model="form.maxQueuedPerKey" type="number" min="1" max="10000" />
           </label>
           <label class="check">
             <input v-model="form.allowLan" type="checkbox" /> Allow other computers on the office network
@@ -473,4 +497,6 @@ input[type='text'], input[type='password'] { min-width: 260px; }
 .pill--ok { background: #dff3e6; color: #176b3a; }
 .pill--warn { background: #fdf1d7; color: #8a5a00; }
 .pill--bad { background: #fbe2e0; color: #a1251b; }
+.waiting-row { display: block; }
+.block { display: block; }
 </style>

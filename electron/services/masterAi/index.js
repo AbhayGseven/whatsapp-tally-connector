@@ -355,6 +355,7 @@ export class MasterAiService {
       run: (payload, job) => this.#post(payload, job),
     });
     queue.register('mai.reply', {
+      priority: 1, // instant: the sender waits for the answer
       lane: 'whatsapp',
       resources: ({ accountId }) => ({ whatsapp: accountId }),
       run: async ({ accountId, chatId, text }) => {

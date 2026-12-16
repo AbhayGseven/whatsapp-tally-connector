@@ -177,10 +177,27 @@ function checkGroupRate(ctx) {
   }
 }
 
+// A waiting job's place in the queue: jobs ahead on its WhatsApp number (all priorities)
+// and an ESTIMATED send time - null while the number cannot send (with the reason).
+function withQueue(ctx, view, job) {
+  if (job?.status !== 'queued') return view;
+  const p = ctx.jobs.position?.(job);
+  if (!p) return view;
+  return {
+    ...view,
+    queue: {
+      ahead: p.ahead,
+      estimated_send_at: p.estimatedAt ? new Date(p.estimatedAt).toISOString() : null,
+      estimate: true,
+      waiting_reason: p.waitingReason ?? null,
+    },
+  };
+}
+
 async function queued(ctx, job, wait) {
   const seconds = Math.min(MAX_WAIT_S, Math.max(0, Number(wait) || 0));
   const final = seconds ? await ctx.waitFor(job.id, seconds) : job;
-  const view = jobView(final);
+  const view = withQueue(ctx, jobView(final), final);
   return { ...view, _status: final.status === 'queued' ? 202 : 200 };
 }
 
@@ -260,7 +277,7 @@ export const handlers = {
     if (!job) throw new ApiError(404, 'job_not_found', 'Job not found.');
     const seconds = Math.min(MAX_WAIT_S, Math.max(0, Number(query.get('wait')) || 0));
     if (seconds && job.status === 'queued') job = await ctx.waitFor(job.id, seconds);
-    return jobView(job);
+    return withQueue(ctx, jobView(job), job);
   },
 
   // ---- groups: read live from WhatsApp (cached for a minute)
