@@ -1,10 +1,15 @@
 // npm run dev      -> Vite dev server with hot reload + Electron
 // npm run preview  -> production renderer build + Electron (no dev server)
 // In dev, Electron restarts by itself when a file in electron/ changes.
+// .env: DEV_LICENSING=on checks the license with the Firebase project of .env
+// (FIREBASE_PROJECT_ID / FIREBASE_API_KEY); off (default) runs without licensing.
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer, build } from 'vite';
 import { launchElectron, projectRoot } from './electron-runner.js';
+import { loadEnv } from './env.js';
+
+loadEnv();
 
 const preview = process.argv.includes('--preview');
 const RESTART_EXIT_CODE = 75; // electron/main.js asks for a fresh start
@@ -17,6 +22,11 @@ async function run() {
   const env = {
     CONNECTOR_USER_DATA_DIR: process.env.CONNECTOR_USER_DATA_DIR || path.join(projectRoot, '.dev-data'),
   };
+  if (process.env.DEV_LICENSING === 'on') {
+    env.GWT_FIREBASE_PROJECT_ID = process.env.GWT_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || '';
+    env.GWT_FIREBASE_API_KEY = process.env.GWT_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || '';
+    console.log(`[dev] licensing on: Firebase project ${env.GWT_FIREBASE_PROJECT_ID || '(not set in .env)'}`);
+  }
 
   if (preview) {
     await build({ root: projectRoot, logLevel: 'warn' });

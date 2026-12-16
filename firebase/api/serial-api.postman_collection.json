@@ -2,7 +2,7 @@
   "info": {
     "name": "WhatsApp Tally Connector \u00b7 Serial API (Firebase)",
     "_postman_id": "6a1d3c52-6f0e-4b8e-9b55-0c6d7e2f9a10",
-    "description": "Create, read, update and delete Tally serial licenses in Firestore (project gseventallysync), logged in as the Serial API account. See firebase/api/README.md.\n\nSetup: Collection \u2192 Variables \u2192 set **password** (Current value only, never Initial value, so it is not shared). Then run any request: the collection logs in by itself.\n\nEdit the variables **serial**, plan dates and limits instead of the JSON bodies.\n\nFree trials: Tally serials not in serials/ get a free trial (public/settings: trial_days, default 7) on their first activation - list, block, unblock or delete them in the \"Free trials\" folder; Create serial (Serials) converts one to paid.",
+    "description": "Create, read, update and delete Tally serial licenses in Firestore (project gseventallysync), logged in as the Serial API account. See firebase/api/README.md.\n\nSetup: run `node firebase/api/postman-env.mjs` (makes local.postman_environment.json from the project's .env), import that file next to this collection and choose it top right. Then run any request: the collection logs in by itself.\n\nEdit the variables **serial**, plan dates and limits instead of the JSON bodies.\n\nFree trials: Tally serials not in serials/ get a free trial (public/settings: trial_days, default 7) on their first activation - list, block, unblock or delete them in the \"Free trials\" folder; Create serial (Serials) converts one to paid.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -51,20 +51,23 @@
   "variable": [
     {
       "key": "project_id",
-      "value": "gseventallysync"
+      "value": "",
+      "description": "From .env: run node firebase/api/postman-env.mjs and import local.postman_environment.json (or type it as Current value)."
     },
     {
       "key": "api_key",
-      "value": "AIzaSyCQ9mUL70wl7QItuC1V8ycpJ8wpWmAPRS4"
+      "value": "",
+      "description": "From .env: run node firebase/api/postman-env.mjs and import local.postman_environment.json (or type it as Current value)."
     },
     {
       "key": "email",
-      "value": "serial-api@gseventallysync.firebaseapp.com"
+      "value": "",
+      "description": "From .env: run node firebase/api/postman-env.mjs and import local.postman_environment.json (or type it as Current value)."
     },
     {
       "key": "password",
       "value": "",
-      "description": "Set as Current value only (from ~/.config/gseven/serial-api.json)."
+      "description": "From .env (SERIAL_API_PASSWORD) via local.postman_environment.json, or type it as Current value only."
     },
     {
       "key": "serial",

@@ -71,7 +71,7 @@ electron-builder needs `wine64` to write the icon, version info and asar integri
 
 ### Build
 
-Licenses live in the Firebase project **gseventallysync** (Firestore, free Spark plan); its project id and web API key are built in (override with `FIREBASE_PROJECT_ID` / `FIREBASE_API_KEY`). See [firebase/README.md](firebase/README.md).
+Licenses live in the Firebase project **gseventallysync** (Firestore, free Spark plan). Settings and secrets are in the project's **`.env`** (copy `.env.example`; never committed): `FIREBASE_PROJECT_ID` / `FIREBASE_API_KEY` are built into the app, the build stops without them. See [firebase/README.md](firebase/README.md).
 
 ```bash
 npm run dist:win

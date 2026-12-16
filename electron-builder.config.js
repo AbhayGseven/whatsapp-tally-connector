@@ -1,10 +1,12 @@
+import { loadEnv, requireEnv } from './scripts/env.js';
 // electron-builder configuration.
 //   Windows NSIS installer:      npm run dist:win    (scripts/build-win.js, needs Wine)
 //   Ubuntu .deb + AppImage:      npm run dist:linux  (scripts/build-linux.js)
 //
-// Licensing (Firebase / Firestore, see firebase/README.md), optional overrides:
-//   FIREBASE_PROJECT_ID  Firebase project with the licenses (default gseventallysync)
-//   FIREBASE_API_KEY     its web API key (default: the gseventallysync web app's key)
+// Licensing (Firebase / Firestore, see firebase/README.md), required - from .env
+// (see .env.example) or the environment:
+//   FIREBASE_PROJECT_ID  Firebase project with the licenses
+//   FIREBASE_API_KEY     its web API key
 //
 // Optional environment variables at build time:
 //   UPDATE_URL  HTTPS folder where you upload new releases (latest.yml + Setup.exe).
@@ -34,8 +36,9 @@ if (updateUrl && !updateUrl.startsWith('https://')) {
 // integrity fuse). The app never reads these from the environment once packaged.
 // The Firebase project that holds the licenses (Firestore: serials/<Tally serial>).
 // Both values are public identifiers (the Firestore rules protect the data).
-const firebaseProjectId = process.env.FIREBASE_PROJECT_ID?.trim() || 'gseventallysync';
-const firebaseApiKey = process.env.FIREBASE_API_KEY?.trim() || 'AIzaSyCQ9mUL70wl7QItuC1V8ycpJ8wpWmAPRS4';
+loadEnv();
+const firebaseProjectId = requireEnv('FIREBASE_PROJECT_ID', 'the Firebase project with the licenses');
+const firebaseApiKey = requireEnv('FIREBASE_API_KEY', "Firebase console -> Project settings -> Your apps -> apiKey");
 if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(firebaseProjectId)) throw new Error('FIREBASE_PROJECT_ID is not a valid Firebase project id.');
 if (!/^[A-Za-z0-9_-]{20,60}$/.test(firebaseApiKey)) throw new Error('FIREBASE_API_KEY is not a valid Firebase web API key.');
 

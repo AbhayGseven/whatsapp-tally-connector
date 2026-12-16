@@ -4,8 +4,8 @@
 
 | Variable | Required | Value |
 |---|---|---|
-| `FIREBASE_PROJECT_ID` | no | Firebase project with the licenses (default `gseventallysync`) |
-| `FIREBASE_API_KEY` | no | its web API key (default: the gseventallysync web app's key) |
+| `FIREBASE_PROJECT_ID` | yes (in `.env`) | Firebase project with the licenses |
+| `FIREBASE_API_KEY` | yes (in `.env`) | its web API key |
 | `UPDATE_URL` | for auto-updates | `https://` folder where releases are uploaded |
 | `CSC_LINK`, `CSC_KEY_PASSWORD` | for signing | the code-signing certificate (`.pfx`) and its password |
 
