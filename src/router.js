@@ -3,6 +3,7 @@ import TallySetup from './pages/TallySetup.vue';
 // The License page opens first without a license, so it loads with the app.
 import License from './pages/License.vue';
 import { useStatusStore } from './stores/status.js';
+import { FEATURES } from './features.js';
 // Other pages load on first visit (own chunk): faster start, smaller main bundle.
 const Companies = () => import('./pages/Companies.vue');
 const WhatsAppConnection = () => import('./pages/WhatsAppConnection.vue');
@@ -38,7 +39,7 @@ const router = createRouter({
     { path: '/ai-assistant', name: 'ai-assistant', component: AiAssistant, meta: { title: 'AI Assistant' } },
     { path: '/queue', name: 'queue', component: ActionQueue, meta: { title: 'Action Queue' } },
     { path: '/cloud-api', name: 'cloud-api', component: CloudApi, meta: { title: 'WhatsApp API' } },
-    { path: '/email', name: 'email', component: Email, meta: { title: 'Email' } },
+    ...(FEATURES.email ? [{ path: '/email', name: 'email', component: Email, meta: { title: 'Email' } }] : []),
     { path: '/status', name: 'status', component: ConnectionStatus, meta: { title: 'Connection Status' } },
     { path: '/license', name: 'license', component: License, meta: { title: 'License', open: true } },
     { path: '/:pathMatch(.*)*', redirect: '/tally' },

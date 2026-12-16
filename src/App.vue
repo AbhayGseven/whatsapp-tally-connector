@@ -3,6 +3,7 @@ import { computed, onMounted, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useStatusStore } from './stores/status.js';
 import StatusBadge from './components/StatusBadge.vue';
+import { FEATURES } from './features.js';
 
 const status = useStatusStore();
 const route = useRoute();
@@ -32,7 +33,7 @@ const links = [
   { to: '/ai-assistant', label: '11. AI Assistant' },
   { to: '/queue', label: 'Action Queue' },
   { to: '/cloud-api', label: 'WhatsApp API' },
-  { to: '/email', label: 'Email' },
+  ...(FEATURES.email ? [{ to: '/email', label: 'Email' }] : []),
   { to: '/status', label: 'Connection Status' },
 ];
 </script>

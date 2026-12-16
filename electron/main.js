@@ -38,6 +38,7 @@ import { customerRequestsService } from './services/customerRequests/index.js';
 import { reportsAiService } from './services/reportsAi/index.js';
 import { assistantService } from './services/assistant/index.js';
 import { emailService } from './services/email/index.js';
+import { FEATURES } from './services/features.js';
 import { renderPdf as renderVoucherPdf } from './services/voucherApproval/pdf.js';
 import { messageRouter } from './services/messageRouter.js';
 import { createTallyClient, normalizeTallyConfig } from './services/tallyApi.js';
@@ -343,7 +344,7 @@ function startServices() {
   // 2.4 Settings: each company's OpenAI API key, encrypted by Windows (DPAPI) for this user.
   companySettingsService.init({ encrypt: encryptText, decrypt: decryptText });
   // E-mail: one sender account for the app; its password encrypted like the other secrets.
-  emailService.init({ encrypt: encryptText, decrypt: decryptText });
+  if (FEATURES.email) emailService.init({ encrypt: encryptText, decrypt: decryptText });
   companySettingsService.pruneCompanies();
   tallyService.on('companies-changed', () => companySettingsService.pruneCompanies());
   // Shared router for incoming WhatsApp messages (features register handlers).
