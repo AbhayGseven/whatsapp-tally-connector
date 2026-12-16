@@ -20,6 +20,7 @@ import { MaiError, masterAiService } from '../services/masterAi/index.js';
 import { CrError, customerRequestsService } from '../services/customerRequests/index.js';
 import { RaiError, reportsAiService } from '../services/reportsAi/index.js';
 import { AsError, assistantService } from '../services/assistant/index.js';
+import { EmailError, emailService } from '../services/email/index.js';
 import { PUBLISHER } from '../services/publisher.js';
 import { defaultTallyAddress } from '../services/tallyDefaults.js';
 import { QueueError, actionQueue } from '../services/queue/index.js';
@@ -59,6 +60,7 @@ function handle(channel, isTrustedSender, fn) {
         error instanceof CrError ||
         error instanceof RaiError ||
         error instanceof AsError ||
+        error instanceof EmailError ||
         error instanceof QueueError ||
         error instanceof LicenseError ||
         error instanceof ApiPageError ||
@@ -498,6 +500,29 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRu
     if (!Number.isInteger(n) || n < 1) throw new ValidationError('Invalid job.');
     return n;
   };
+  // ---- E-mail sender account (one for the app). The password goes in, never out.
+  const emailText = (v, max) => (typeof v === 'string' ? v.slice(0, max) : undefined);
+  handle('email:get', isTrustedSender, () => emailService.get());
+  handle('email:save', isTrustedSender, (payload) => {
+    const p = requireObject(payload);
+    return emailService.saveSettings({
+      provider: emailText(p.provider, 20),
+      fromName: emailText(p.fromName, 200),
+      fromEmail: emailText(p.fromEmail, 300),
+      replyTo: emailText(p.replyTo, 300),
+      host: emailText(p.host, 300),
+      port: p.port === undefined ? undefined : Number(p.port),
+      security: emailText(p.security, 20),
+    });
+  });
+  handle('email:set-password', isTrustedSender, (password) => emailService.setPassword(emailText(password, 500) ?? ''));
+  handle('email:clear', isTrustedSender, () => emailService.clear());
+  handle('email:test', isTrustedSender, (password) => emailService.testConnection({ password: emailText(password, 500) || null }));
+  handle('email:send-test', isTrustedSender, (payload) => {
+    const p = requireObject(payload);
+    return emailService.sendTest(emailText(p.to, 300) ?? '', { password: emailText(p.password, 500) || null });
+  });
+
   handle('queue:overview', isTrustedSender, () => actionQueue.overview());
   handle('queue:save-settings', isTrustedSender, (payload) => actionQueue.saveSettings(requireObject(payload)));
   handle('queue:list', isTrustedSender, (payload) => {

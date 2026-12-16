@@ -32,6 +32,7 @@ const links = [
   { to: '/ai-assistant', label: '11. AI Assistant' },
   { to: '/queue', label: 'Action Queue' },
   { to: '/cloud-api', label: 'WhatsApp API' },
+  { to: '/email', label: 'Email' },
   { to: '/status', label: 'Connection Status' },
 ];
 </script>

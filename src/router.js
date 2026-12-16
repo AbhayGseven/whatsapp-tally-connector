@@ -17,6 +17,7 @@ const CustomerRequests = () => import('./pages/CustomerRequests.vue');
 const ReportsAi = () => import('./pages/ReportsAi.vue');
 const AiAssistant = () => import('./pages/AiAssistant.vue');
 const CloudApi = () => import('./pages/CloudApi.vue');
+const Email = () => import('./pages/Email.vue');
 
 // Hash history works with file:// in the packaged application.
 // Setup order: 2.1 Configure Tally -> 2.2 Connect Company -> 2.3 Connect WhatsApp -> 2.4 Settings.
@@ -37,6 +38,7 @@ const router = createRouter({
     { path: '/ai-assistant', name: 'ai-assistant', component: AiAssistant, meta: { title: 'AI Assistant' } },
     { path: '/queue', name: 'queue', component: ActionQueue, meta: { title: 'Action Queue' } },
     { path: '/cloud-api', name: 'cloud-api', component: CloudApi, meta: { title: 'WhatsApp API' } },
+    { path: '/email', name: 'email', component: Email, meta: { title: 'Email' } },
     { path: '/status', name: 'status', component: ConnectionStatus, meta: { title: 'Connection Status' } },
     { path: '/license', name: 'license', component: License, meta: { title: 'License', open: true } },
     { path: '/:pathMatch(.*)*', redirect: '/tally' },

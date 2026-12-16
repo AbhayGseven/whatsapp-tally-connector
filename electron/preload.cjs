@@ -344,6 +344,14 @@ contextBridge.exposeInMainWorld(
       listLog: (companyId, o) =>
         invoke('as:list-log', { companyId: asString(companyId), page: Number(o?.page) || 1, pageSize: Number(o?.pageSize) || 50, number: asString(o?.number) }),
     }),
+    email: Object.freeze({
+      get: () => invoke('email:get'),
+      save: (settings) => invoke('email:save', settings && typeof settings === 'object' ? { ...settings } : {}),
+      setPassword: (password) => invoke('email:set-password', asString(password)),
+      clear: () => invoke('email:clear'),
+      test: (password) => invoke('email:test', asString(password)),
+      sendTest: (to, password) => invoke('email:send-test', { to: asString(to), password: asString(password) }),
+    }),
     settings: Object.freeze({
       get: (companyId) => invoke('settings:get', asString(companyId)),
       setApiKey: (companyId, apiKey) => invoke('settings:set-api-key', { companyId: asString(companyId), apiKey: asString(apiKey) }),
