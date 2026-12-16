@@ -6,7 +6,7 @@ do exactly this and nothing else. Python 3.8+, standard library only.
 
     from gwt_serials import SerialApi
 
-    api = SerialApi.from_file("serial-api.json")          # or SerialApi(email=..., password=...)
+    api = SerialApi.from_env()                            # the project's .env (see .env.example)
     api.create_serial("712345678", status="Active", plan_start_date="2026-12-15",
                       plan_end_date="2027-12-14", daily_message_limit=2000,
                       customer_name="ABC Traders", max_pcs=1)
@@ -28,6 +28,7 @@ Fields of a serial
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import urllib.error
@@ -36,8 +37,24 @@ import urllib.request
 
 __all__ = ["SerialApi", "SerialApiError"]
 
-DEFAULT_PROJECT = "gseventallysync"
-DEFAULT_API_KEY = "AIzaSyCQ9mUL70wl7QItuC1V8ycpJ8wpWmAPRS4"  # public web key of the project
+# The project's .env (two folders up): FIREBASE_PROJECT_ID, FIREBASE_API_KEY,
+# SERIAL_API_EMAIL, SERIAL_API_PASSWORD. The real environment wins over the file.
+PROJECT_ENV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".env")
+
+
+def read_env(path: str | None = None) -> dict:
+    values = {}
+    try:
+        with open(path or PROJECT_ENV, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip().strip("'\"")
+    except FileNotFoundError:
+        pass
+    return {**values, **{k: v for k, v in os.environ.items() if k in values or k.startswith(("FIREBASE_", "SERIAL_API_"))}}
 FIELDS = {
     "status": str, "plan_start_date": str, "plan_end_date": str, "daily_message_limit": int,
     "customer_name": str, "plan": str, "notes": str, "max_pcs": int,
@@ -57,19 +74,27 @@ class SerialApiError(Exception):
 
 
 class SerialApi:
-    def __init__(self, email: str, password: str, project_id: str = DEFAULT_PROJECT,
-                 api_key: str = DEFAULT_API_KEY, timeout: float = 20):
+    def __init__(self, email: str, password: str, project_id: str, api_key: str, timeout: float = 20):
         self.email, self._password = email, password
         self.project_id, self.api_key, self.timeout = project_id, api_key, timeout
         self._docs = f"https://firestore.googleapis.com/v1/projects/{project_id}/databases/(default)/documents"
         self._token, self._refresh, self._expires = None, None, 0.0
 
     @classmethod
+    def from_env(cls, path: str | None = None) -> "SerialApi":
+        """From the project's .env (or the file given, or the environment)."""
+        env = read_env(path)
+        missing = [k for k in ("FIREBASE_PROJECT_ID", "FIREBASE_API_KEY", "SERIAL_API_EMAIL", "SERIAL_API_PASSWORD") if not env.get(k)]
+        if missing:
+            raise SerialApiError(f"Set {', '.join(missing)} in .env (see .env.example).", 0, "CONFIG")
+        return cls(env["SERIAL_API_EMAIL"], env["SERIAL_API_PASSWORD"], env["FIREBASE_PROJECT_ID"], env["FIREBASE_API_KEY"])
+
+    @classmethod
     def from_file(cls, path: str) -> "SerialApi":
-        """Credentials file: {"email", "password", "project_id"?, "api_key"?}."""
+        """Credentials file: {"email", "password", "project_id", "api_key"}."""
         with open(path, encoding="utf-8") as f:
             c = json.load(f)
-        return cls(c["email"], c["password"], c.get("project_id", DEFAULT_PROJECT), c.get("api_key", DEFAULT_API_KEY))
+        return cls(c["email"], c["password"], c["project_id"], c["api_key"])
 
     # ------------------------------------------------------------------ serials
 

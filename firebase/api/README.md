@@ -13,11 +13,11 @@ manage `serials` and their PC places, and nothing else. Free on the Spark plan.
 | | |
 |---|---|
 | Account e-mail | `serial-api@gseventallysync.firebaseapp.com` |
-| Password | in `~/.config/gseven/serial-api.json` on the Gseven PC (never commit it) |
+| E-mail / password | `SERIAL_API_EMAIL` / `SERIAL_API_PASSWORD` in the project's `.env` (never committed) |
 | Project id | `gseventallysync` |
-| Web API key | `AIzaSyCQ9mUL70wl7QItuC1V8ycpJ8wpWmAPRS4` (public identifier, not a secret) |
+| Web API key | `FIREBASE_API_KEY` in the project's `.env` |
 
-Copy `serial-api.json` to the other server, readable only by that app (`chmod 600`).
+Give the other app these values the same way (its own `.env`, readable only by that app).
 Change the password: `./change-password.sh` (then update the file on the other server).
 Public sign-up is turned off in the project, so nobody can create accounts.
 
@@ -26,7 +26,7 @@ Public sign-up is turned off in the project, so nobody can create accounts.
 ```python
 from gwt_serials import SerialApi, SerialApiError
 
-api = SerialApi.from_file("/path/to/serial-api.json")
+api = SerialApi.from_env()          # reads the project's .env
 
 api.create_serial("712345678", status="Active", plan_start_date="2026-12-15",
                   plan_end_date="2027-12-14", daily_message_limit=2000,
@@ -50,9 +50,9 @@ The login token (1 hour) is fetched and refreshed automatically.
 
 ## Postman
 
-Import `serial-api.postman_collection.json` (Postman → Import). Then Collection →
-Variables → **password**: paste it as *Current value* only (never *Initial value*, so
-it is not shared or exported). Any request logs in by itself; edit the variables
+Run `node firebase/api/postman-env.mjs` (makes `local.postman_environment.json` from
+`.env`, never committed), then Postman → Import both that file and
+`serial-api.postman_collection.json`, and choose the environment top right. Any request logs in by itself; edit the variables
 `serial`, dates and limits instead of the JSON bodies. Folders: Login, Serials
 (create, get, list, renew, block, unblock, change limits, delete), PCs (list, reset),
 Public (what the connector reads without login, and the refused list).
@@ -98,7 +98,7 @@ date is refused by the rules (403 `PERMISSION_DENIED`).
 ```
 AUTH  = https://identitytoolkit.googleapis.com/v1
 DOCS  = https://firestore.googleapis.com/v1/projects/gseventallysync/databases/(default)/documents
-KEY   = AIzaSyCQ9mUL70wl7QItuC1V8ycpJ8wpWmAPRS4
+KEY   = <FIREBASE_API_KEY from .env>
 ```
 
 **1. Log in** (token valid 1 hour; log in again or refresh before it ends)

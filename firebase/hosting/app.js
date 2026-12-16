@@ -7,15 +7,10 @@ import {
   collection, deleteDoc, doc, getDoc, getDocs, getFirestore, onSnapshot, orderBy, query, setDoc,
 } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
 
-const ADMIN = 'dev.gseven@gmail.com'; // must match firestore.rules
-const app = initializeApp({
-  apiKey: 'AIzaSyCQ9mUL70wl7QItuC1V8ycpJ8wpWmAPRS4',
-  authDomain: 'gseventallysync.firebaseapp.com',
-  projectId: 'gseventallysync',
-  storageBucket: 'gseventallysync.firebasestorage.app',
-  messagingSenderId: '1000235130948',
-  appId: '1:1000235130948:web:20b259209e24bd33af5c11',
-});
+// From .env (firebase/scripts/hosting-config.mjs writes it before every deploy).
+import { ADMIN_EMAIL as ADMIN, FIREBASE_CONFIG } from './firebase-config.js';
+
+const app = initializeApp(FIREBASE_CONFIG);
 const auth = getAuth(app);
 const db = getFirestore(app);
 

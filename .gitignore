@@ -10,9 +10,10 @@ release/
 coverage/
 *.tmp
 
-# Secrets
+# Secrets (.env.example is the shared template without secrets)
 .env
 .env.*
+!.env.example
 
 # Local app data: database, WhatsApp sessions (login), PDFs - never on GitHub
 .dev-data/

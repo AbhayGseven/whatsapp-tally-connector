@@ -5,3 +5,5 @@ firebase-debug.log
 serial-api.json
 *.postman_environment.json
 __pycache__/
+# made from .env before deploy
+hosting/firebase-config.js
