@@ -44,12 +44,6 @@ const needsActivation = computed(
   () => ['not_activated', 'invalid', 'tally_mismatch'].includes(license.value.state) || reactivating.value,
 );
 const canCheck = computed(() => activated.value && !license.value.devMode && license.value.state !== 'not_configured');
-// From Firebase (public/settings); before the first check, this app's own sales contact.
-const contact = computed(() => {
-  const c = license.value.salesContact ?? {};
-  const own = status.appInfo?.publisher ?? {};
-  return { phone: c.phone || own.salesPhone || null, email: c.email || own.salesEmail || null };
-});
 const daysLeft = computed(() => {
   const d = license.value.daysLeft;
   if (d === null || d === undefined) return '';
@@ -205,13 +199,6 @@ const checkNow = () =>
     </form>
   </section>
 
-  <section v-if="contact.phone || contact.email" class="card">
-    <h2>Contact sales</h2>
-    <dl>
-      <InfoRow v-if="contact.phone" label="Phone">{{ contact.phone }}</InfoRow>
-      <InfoRow v-if="contact.email" label="E-mail">{{ contact.email }}</InfoRow>
-    </dl>
-  </section>
 </template>
 
 <style scoped>
