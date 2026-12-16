@@ -55,6 +55,17 @@ function fakeFirestore() {
     return transforms.some((t) => t.fieldPath === 'activated_at' && t.setToServerValue === 'REQUEST_TIME');
   }
 
+  // trials/<serial>: once, only for a serial not in serials/, while trials are on.
+  function mayCreateTrial(path, data, transforms) {
+    const m = /^trials\/(\d{6,20})$/.exec(path);
+    if (!m || fs.docs.has(`serials/${m[1]}`)) return false;
+    if (fs.docs.get('public/settings')?.trials_enabled === false) return false;
+    const keys = [...Object.keys(data), ...transforms.map((t) => t.fieldPath)];
+    if (!keys.every((k) => ['machine', 'pc_name', 'app_version', 'started_at'].includes(k))) return false;
+    if (!/^[0-9a-f]{64}$/.test(data.machine ?? '')) return false;
+    return transforms.some((t) => t.fieldPath === 'started_at' && t.setToServerValue === 'REQUEST_TIME');
+  }
+
   fs.fetch = async (url, init = {}) => {
     fs.calls.push({ url, method: init.method });
     if (fs.down) throw new TypeError('fetch failed');
@@ -64,9 +75,11 @@ function fakeFirestore() {
       const path = decodeURIComponent(write.update.name.split('/documents/')[1]);
       const data = Object.fromEntries(Object.entries(write.update.fields).map(([k, v]) => [k, fromValue(v)]));
       if (write.currentDocument?.exists !== false) return denied(); // only "create" is allowed
-      if (!mayCreatePlace(path, data, write.updateTransforms ?? [])) return denied();
+      const transforms = write.updateTransforms ?? [];
+      const isTrial = path.startsWith('trials/');
+      if (!(isTrial ? mayCreateTrial(path, data, transforms) : mayCreatePlace(path, data, transforms))) return denied();
       if (fs.docs.has(path)) return reply(409, { error: { code: 409, status: 'ALREADY_EXISTS' } });
-      fs.docs.set(path, { ...data, activated_at: new Date(clock.now) });
+      fs.docs.set(path, { ...data, [isTrial ? 'started_at' : 'activated_at']: new Date(clock.now) });
       fs.writes.push(path);
       return reply(200, { writeResults: [{}] });
     }
@@ -74,7 +87,7 @@ function fakeFirestore() {
     const path = decodeURIComponent(clean.slice(DOCS.length + 1));
     const parts = path.split('/');
     if (parts.length % 2 !== 0) return denied(); // listing a collection: never allowed
-    const readable = /^serials\/\d+$/.test(path) || /^serials\/\d+\/pcs\/[^/]+$/.test(path) || path === 'public/settings';
+    const readable = /^serials\/\d+$/.test(path) || /^serials\/\d+\/pcs\/[^/]+$/.test(path) || /^trials\/\d+$/.test(path) || path === 'public/settings';
     if (!readable) return denied();
     const data = fs.docs.get(path);
     if (!data) return reply(404, { error: { code: 404, status: 'NOT_FOUND' } });
@@ -181,7 +194,8 @@ test('restart: the saved record is used offline', async () => {
   assert.equal(again.view().state, 'active');
 });
 
-test('an unregistered serial is refused and nothing is saved', async () => {
+test('trials turned off: an unregistered serial is refused and nothing is saved', async () => {
+  firestore.docs.set('public/settings', { ...firestore.docs.get('public/settings'), trials_enabled: false });
   await svc.start();
   tallySerial = '799999999';
   await assert.rejects(svc.activateFromTally(null), /not registered with us\. Please contact our sales team \(\+91 99999 00000\)/);
@@ -444,4 +458,102 @@ test('the old ERPNext license data is removed on start', async () => {
   await svc.start();
   assert.equal(svc.store.has('license.token'), false);
   assert.equal(svc.store.has('license.device_key'), false);
+});
+
+// ------------------------------------------------------------------ free trial
+
+const NEW_SERIAL = '799999999';
+
+test('a new Tally serial gets a 7-day free trial on its first activation', async () => {
+  await svc.start();
+  tallySerial = NEW_SERIAL;
+  const view = await svc.activateFromTally(null);
+  assert.equal(view.state, 'trial');
+  assert.equal(view.usable, true);
+  assert.equal(view.plan, '7-day free trial');
+  assert.equal(view.licenseKey, NEW_SERIAL);
+  assert.equal(view.expiryDate, '2027-01-21', '15 Jan + 6 days: valid through the 7th day');
+  assert.equal(view.daysLeft, 7);
+  assert.equal(view.warning, true, 'the days left always show for a trial');
+  const trial = firestore.docs.get(`trials/${NEW_SERIAL}`);
+  assert.equal(trial.machine, hashMachineId(RAW_MACHINE));
+  assert.ok(trial.started_at instanceof Date, "Google's time");
+  assert.equal(firestore.docs.has(`serials/${NEW_SERIAL}`), false, 'the trial never registers the serial');
+});
+
+test('the trial uses its settings: length and limits', async () => {
+  firestore.docs.set('public/settings', { trial_days: 14, trial_daily_message_limit: 50, trial_max_whatsapp_accounts: 2, trial_api_enabled: false });
+  await svc.start();
+  tallySerial = NEW_SERIAL;
+  const view = await svc.activateFromTally(null);
+  assert.equal(view.plan, '14-day free trial');
+  assert.equal(view.expiryDate, '2027-01-28');
+  assert.equal(svc.dailyMessageLimit(), 50);
+  assert.equal(svc.maxWhatsappAccounts(), 2);
+  assert.equal(svc.apiEnabled(), false);
+});
+
+test('the trial ends after 7 days and cannot be started again (reinstall)', async () => {
+  await svc.start();
+  tallySerial = NEW_SERIAL;
+  await svc.activateFromTally(null);
+  clock.now = Date.UTC(2027, 0, 21, 18, 29); // 21 Jan 23:59 India: last minute
+  assert.equal((await svc.checkNow()).state, 'trial');
+  clock.now = Date.UTC(2027, 0, 21, 18, 31);
+  const ended = await svc.checkNow();
+  assert.equal(ended.state, 'expired');
+  assert.equal(ended.usable, false);
+  assert.match(ended.lastError, /7-day free trial ended on 2027-01-21\. To keep using the connector, buy a subscription\. Please contact our sales team \(\+91 99999 00000\)/);
+  // a reinstall on the same PC: the same ended trial, no new one
+  const again = makeService();
+  await again.start();
+  await assert.rejects(again.activateSerial(NEW_SERIAL), /free trial ended/);
+});
+
+test('one trial per serial: another PC is refused', async () => {
+  await svc.start();
+  tallySerial = NEW_SERIAL;
+  await svc.activateFromTally(null);
+  const other = makeService({ machine: '44444444-0000' });
+  await other.start();
+  await assert.rejects(other.activateSerial(NEW_SERIAL), /already used on another PC/);
+});
+
+test('bought during the trial: the paid plan takes over at the next check', async () => {
+  await svc.start();
+  tallySerial = NEW_SERIAL;
+  await svc.activateFromTally(null);
+  firestore.docs.set(`serials/${NEW_SERIAL}`, {
+    status: 'Active', customer_name: 'New Customer', plan: 'Yearly', plan_start_date: '2027-01-15', plan_end_date: '2028-01-14', daily_message_limit: 1000,
+  });
+  const view = await svc.checkNow();
+  assert.equal(view.state, 'active');
+  assert.equal(view.plan, 'Yearly');
+  assert.equal(view.expiryDate, '2028-01-14');
+  assert.equal(firestore.docs.get(`serials/${NEW_SERIAL}/pcs/1`).machine, hashMachineId(RAW_MACHINE), 'took a PC place');
+});
+
+test('a blocked or removed trial stops the PC', async () => {
+  await svc.start();
+  tallySerial = NEW_SERIAL;
+  await svc.activateFromTally(null);
+  firestore.docs.set(`trials/${NEW_SERIAL}`, { ...firestore.docs.get(`trials/${NEW_SERIAL}`), status: 'Blocked' });
+  assert.equal((await svc.checkNow()).state, 'suspended');
+  firestore.docs.delete(`trials/${NEW_SERIAL}`);
+  assert.equal((await svc.checkNow()).state, 'not_activated');
+});
+
+test('the rules: no trial for a registered serial, a faked start time, or extra fields', async () => {
+  const create = (path, fields, transforms = [{ fieldPath: 'started_at', setToServerValue: 'REQUEST_TIME' }]) =>
+    firestore.fetch(`${DOCS}:commit`, {
+      method: 'POST',
+      body: JSON.stringify({ writes: [{ update: { name: `projects/${PROJECT}/databases/(default)/documents/${path}`, fields }, currentDocument: { exists: false }, updateTransforms: transforms }] }),
+    });
+  const machine = { stringValue: 'a'.repeat(64) };
+  assert.equal((await create(`trials/${SERIAL}`, { machine })).status, 403, 'registered serial: no trial');
+  assert.equal((await create(`trials/${NEW_SERIAL}`, { machine, started_at: { timestampValue: '2030-01-01T00:00:00Z' } }, [])).status, 403, 'start time cannot be faked');
+  assert.equal((await create(`trials/${NEW_SERIAL}`, { machine, trial_days: { integerValue: '365' } })).status, 403, 'no extra fields');
+  assert.equal((await create(`trials/${NEW_SERIAL}`, { machine })).status, 200);
+  assert.equal((await create(`trials/${NEW_SERIAL}`, { machine })).status, 409, 'once only');
+  assert.equal((await firestore.fetch(`${DOCS}/trials`, { method: 'GET' })).status, 403, 'trials cannot be listed');
 });

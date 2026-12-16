@@ -75,3 +75,8 @@ dialog h3 { margin: 18px 0 4px; font-size: 15px; }
   .toolbar input { width: 100%; }
   .brand .muted { display: none; }
 }
+.section-title { margin: 28px 0 4px; font-size: 17px; }
+.badge.converted { background: color-mix(in srgb, var(--info) 13%, transparent); color: var(--info); }
+.actions-cell { display: flex; gap: 6px; justify-content: flex-end; }
+button.danger { color: var(--bad); }
+dialog h3 { margin: 18px 0 8px; font-size: 14px; }

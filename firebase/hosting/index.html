@@ -61,6 +61,21 @@
         </table>
         <p id="empty" class="muted center-text" hidden>No serials yet. Press <b>+ New serial</b>.</p>
       </div>
+
+      <h2 class="section-title">Free trials</h2>
+      <p class="muted small">
+        A Tally serial that is not in the list above gets a free trial on its first activation (one PC, once).
+        <b>Convert to paid</b> adds it above; the PC switches at its next check.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Tally serial</th><th>PC</th><th>Started</th><th>Ends</th><th class="num">Days left</th><th>Status</th><th></th></tr>
+          </thead>
+          <tbody id="trial-rows"></tbody>
+        </table>
+        <p id="trials-empty" class="muted center-text" hidden>No free trials yet.</p>
+      </div>
     </section>
   </main>
 
@@ -124,13 +139,21 @@
   <!-- sales contact (public/settings) -->
   <dialog id="settings-dialog">
     <form id="settings-form" method="dialog">
-      <h2>Sales contact</h2>
+      <h2>Sales contact and free trial</h2>
       <p class="muted small">Shown in the connector when a serial is not registered, blocked or expired.</p>
       <div class="grid">
         <label>Phone <input name="sales_phone" maxlength="60" /></label>
         <label>WhatsApp <input name="sales_whatsapp" maxlength="60" /></label>
         <label class="wide">E-mail <input name="sales_email" type="email" maxlength="120" /></label>
         <label class="wide">Message when expired <input name="sales_message" maxlength="300" placeholder="Please contact our sales team to renew." /></label>
+      </div>
+      <h3>Free trial (Tally serials not in the list)</h3>
+      <div class="grid">
+        <label class="check wide"><input name="trials_enabled" type="checkbox" checked /> Give new Tally serials a free trial</label>
+        <label>Trial length (days) <input name="trial_days" type="number" min="1" max="90" step="1" placeholder="7" /></label>
+        <label>Daily message limit <input name="trial_daily_message_limit" type="number" min="0" step="1" placeholder="0 = no limit" /></label>
+        <label>WhatsApp numbers <input name="trial_max_whatsapp_accounts" type="number" min="1" step="1" placeholder="1" /></label>
+        <label class="check"><input name="trial_api_enabled" type="checkbox" checked /> WhatsApp API allowed</label>
       </div>
       <p id="settings-error" class="error" hidden></p>
       <div class="actions">

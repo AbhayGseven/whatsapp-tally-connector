@@ -29,3 +29,9 @@ export function endOfDay(date, tz = TIME_ZONE) {
   t = guess - offsetMs(t, tz);
   return Math.floor(t / 1000);
 }
+
+// "YYYY-MM-DD" + n days.
+export function addDays(date, n) {
+  const [y, m, d] = date.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+}

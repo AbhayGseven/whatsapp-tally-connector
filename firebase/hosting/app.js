@@ -21,7 +21,10 @@ const db = getFirestore(app);
 
 const $ = (id) => document.getElementById(id);
 let serials = []; // [{ id, ...data }]
+let trials = []; // [{ id, ...data }]
+let trialDays = 7; // public/settings.trial_days
 let stopList = null;
+let stopTrials = null;
 let editing = null; // serial id being edited, or null for a new one
 
 // ------------------------------------------------------------------ dates (India)
@@ -57,6 +60,8 @@ $('sign-out').onclick = () => signOut(auth);
 onAuthStateChanged(auth, (user) => {
   stopList?.();
   stopList = null;
+  stopTrials?.();
+  stopTrials = null;
   $('who-email').textContent = user?.email ?? '';
   $('sign-out').hidden = !user;
   $('signed-out').hidden = Boolean(user);
@@ -75,6 +80,75 @@ function listen() {
     },
     (e) => toast(`Cannot read serials: ${e.message}`, true),
   );
+  stopTrials = onSnapshot(
+    collection(db, 'trials'),
+    (snap) => {
+      trials = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      renderTrials();
+    },
+    (e) => toast(`Cannot read trials: ${e.message}`, true),
+  );
+  getDoc(doc(db, 'public', 'settings'))
+    .then((d) => {
+      trialDays = Math.min(90, Math.max(1, Math.trunc(Number(d.data()?.trial_days)) || 7));
+      renderTrials();
+    })
+    .catch(() => {});
+}
+
+// ------------------------------------------------------------------ free trials
+
+function renderTrials() {
+  const rows = [...trials].sort((a, b) => (b.started_at?.toMillis?.() ?? 0) - (a.started_at?.toMillis?.() ?? 0));
+  $('trial-rows').replaceChildren(
+    ...rows.map((t) => {
+      const start = t.started_at?.toDate ? asText(t.started_at) : '';
+      const end = start ? addDays(start, trialDays - 1) : '';
+      const left = daysLeft(end);
+      const paid = serials.some((s) => s.id === t.id);
+      const state = paid ? 'Converted' : t.status === 'Blocked' ? 'Blocked' : left !== null && left < 1 ? 'Expired' : 'Active';
+      const actions = el('td', { class: 'actions-cell' });
+      if (!paid) {
+        const convert = el('button', { type: 'button', class: 'small primary' }, 'Convert to paid');
+        convert.onclick = () => openSerial(null, t.id);
+        const block = el('button', { type: 'button', class: 'small ghost' }, t.status === 'Blocked' ? 'Unblock' : 'Block');
+        block.onclick = () => setTrialStatus(t.id, t.status === 'Blocked' ? 'Active' : 'Blocked');
+        actions.append(convert, block);
+      }
+      const remove = el('button', { type: 'button', class: 'small ghost danger' }, 'Delete');
+      remove.onclick = () => deleteTrial(t.id);
+      actions.append(remove);
+      return el('tr', {},
+        el('td', { class: 'mono' }, t.id),
+        el('td', {}, t.pc_name || '—'),
+        el('td', {}, pretty(start)),
+        el('td', {}, pretty(end)),
+        el('td', { class: 'num' }, left === null ? '—' : left < 1 ? 'ended' : String(left)),
+        el('td', {}, el('span', { class: `badge ${state.toLowerCase()}` }, state)),
+        actions,
+      );
+    }),
+  );
+  $('trials-empty').hidden = trials.length > 0;
+}
+
+async function setTrialStatus(id, status) {
+  try {
+    await setDoc(doc(db, 'trials', id), { status }, { merge: true });
+    toast(status === 'Blocked' ? `Trial ${id} blocked: its PC stops within an hour.` : `Trial ${id} unblocked.`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function deleteTrial(id) {
+  if (!confirm(`Delete the trial of ${id}?\n\nIts PC stops within an hour, and this Tally serial can start a NEW free trial. To stop it for good, use Block instead.`)) return;
+  try {
+    await deleteDoc(doc(db, 'trials', id));
+    toast(`Trial ${id} deleted.`);
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
 
 // ------------------------------------------------------------------ list
@@ -121,6 +195,7 @@ function render() {
     }),
   );
   $('empty').hidden = serials.length > 0;
+  renderTrials();
 }
 
 // ------------------------------------------------------------------ add / edit
@@ -135,7 +210,8 @@ for (const b of document.querySelectorAll('[data-add]')) {
 }
 for (const b of document.querySelectorAll('[data-close]')) b.onclick = () => b.closest('dialog').close();
 
-async function openSerial(id) {
+// id: an existing serial to edit; newSerial: a new one with this number (Convert to paid)
+async function openSerial(id, newSerial = null) {
   editing = id;
   form.reset();
   $('serial-error').hidden = true;
@@ -157,6 +233,7 @@ async function openSerial(id) {
     form.api_enabled.checked = s.api_enabled !== false;
     loadPcs(id);
   } else {
+    if (newSerial) form.serial.value = newSerial;
     form.plan_start_date.value = today();
     form.plan_end_date.value = addDays(addMonths(today(), 12), -1); // one year, end date included
   }
@@ -262,6 +339,9 @@ $('open-settings').onclick = async () => {
   try {
     const s = (await getDoc(doc(db, 'public', 'settings'))).data() ?? {};
     for (const k of ['sales_phone', 'sales_whatsapp', 'sales_email', 'sales_message']) settingsForm[k].value = s[k] ?? '';
+    settingsForm.trials_enabled.checked = s.trials_enabled !== false;
+    settingsForm.trial_api_enabled.checked = s.trial_api_enabled !== false;
+    for (const k of ['trial_days', 'trial_daily_message_limit', 'trial_max_whatsapp_accounts']) settingsForm[k].value = s[k] ?? '';
   } catch (e) {
     toast(e.message, true);
   }
@@ -274,10 +354,25 @@ settingsForm.onsubmit = async (e) => {
     const v = settingsForm[k].value.trim();
     if (v) data[k] = v;
   }
+  data.trials_enabled = settingsForm.trials_enabled.checked;
+  data.trial_api_enabled = settingsForm.trial_api_enabled.checked;
+  for (const [k, min, max] of [['trial_days', 1, 90], ['trial_daily_message_limit', 0, 1e9], ['trial_max_whatsapp_accounts', 1, 1000]]) {
+    const raw = settingsForm[k].value.trim();
+    if (raw === '') continue;
+    const n = Math.trunc(Number(raw));
+    if (!Number.isFinite(n) || n < min || n > max) {
+      $('settings-error').textContent = `${k.replaceAll('_', ' ')} must be from ${min} to ${max}.`;
+      $('settings-error').hidden = false;
+      return;
+    }
+    data[k] = n;
+  }
   try {
     await setDoc(doc(db, 'public', 'settings'), data);
     $('settings-dialog').close();
-    toast('Sales contact saved.');
+    trialDays = data.trial_days ?? 7;
+    renderTrials();
+    toast('Sales contact and trial settings saved.');
   } catch (e2) {
     $('settings-error').textContent = e2.message;
     $('settings-error').hidden = false;

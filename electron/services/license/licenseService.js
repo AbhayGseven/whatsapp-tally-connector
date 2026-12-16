@@ -7,10 +7,16 @@
 //                             plan, max_pcs (1), max_whatsapp_accounts (1), api_enabled (true)
 //   serials/<serial>/pcs/<n>  a PC's place, n = 1..max_pcs; created once by the PC
 //                             ({machine: hash of this PC's id}); only Gseven can delete it
-//   public/settings           sales contact shown to customers
+//   trials/<serial>           a free trial of a serial that is NOT in serials/: created once
+//                             by the first PC (start = Google's time), that PC only,
+//                             public/settings.trial_days long (default 7)
+//   public/settings           sales contact, trial settings (trials_enabled, trial_days,
+//                             trial_daily_message_limit, trial_max_whatsapp_accounts,
+//                             trial_api_enabled)
 //
 //   activateFromTally  reads the serial from Tally (never typed); a registered, Active
-//                  serial with a current plan and a free PC place activates this PC.
+//                  serial with a current plan and a free PC place activates this PC. A
+//                  serial that is not registered gets the free trial (once, one PC).
 //   check          every hour: the serial and this PC's place are read again, so
 //                  renewals, blocking, expiry and "PC reset" reach the PC.
 //
@@ -19,10 +25,11 @@
 // end date. Times come from Google's replies, so a PC clock set back is noticed.
 // Emits 'change' with view().
 import { EventEmitter } from 'node:events';
-import { asDate, dateIn } from './dates.js';
+import { addDays, asDate, dateIn } from './dates.js';
 import { evaluateLicense } from './evaluate.js';
 import { hashMachineId, normalizeTallySerial } from './crypto.js';
 import { createFirestore } from './firestore.js';
+import { PUBLISHER } from '../publisher.js';
 
 export class LicenseError extends Error {}
 
@@ -43,6 +50,8 @@ const LOCKED_CHECK_S = 10 * 60; // expired / suspended: look for a renewal more 
 const MIN_RETRY_S = 60;
 const MAX_RETRY_S = 30 * 60;
 const MAX_PLACES = 50;
+const TRIAL_DAYS = 7;
+const TRIAL_MAX_DAYS = 90;
 
 export class LicenseService extends EventEmitter {
   #deps = null;
@@ -173,8 +182,17 @@ export class LicenseService extends EventEmitter {
     if (this.#checking) throw new LicenseError('Please wait, the license is being checked.');
     this.#setChecking(true);
     try {
-      const { doc, contact, serverTime } = await this.#readSerial(serial);
-      if (!doc.exists) throw new LicenseError(contactSales('This Tally serial number is not registered with us.', contact));
+      const { doc, contact, serverTime, settings } = await this.#readSerial(serial);
+      if (!doc.exists) {
+        // Not registered: the free trial (started now, or this PC's running one).
+        const trial = await this.#trialRecord(serial, settings, serverTime, contact, { start: true });
+        const refusal = trialRefusal(trial, serverTime, contact);
+        if (refusal) throw new LicenseError(refusal);
+        await this.#accept(trial, serverTime);
+        this.#evaluate(true);
+        this.#scheduleCheck();
+        return this.view();
+      }
       const record = this.#recordFrom(serial, doc.data, serverTime);
       const refusal = refusalOf(record, serverTime, contact);
       if (refusal) throw new LicenseError(refusal);
@@ -237,16 +255,20 @@ export class LicenseService extends EventEmitter {
     try {
       await this.#refreshTallySerial();
       const current = this.#record;
-      const [{ doc, contact, serverTime }, place] = await Promise.all([
-        this.#readSerial(current.serial),
-        this.#firestore.get(`serials/${current.serial}/pcs/${current.slot}`),
-      ]);
-      if (!doc.exists || !place.exists || place.data?.machine !== this.#machineId) {
-        await this.#forget();
-        this.#lastError = 'This PC was removed from the license. Please activate again or contact sales.';
+      if (current.trial) {
+        await this.#checkTrial(current); // the free trial (or the plan bought meanwhile)
       } else {
-        await this.#accept({ ...this.#recordFrom(current.serial, doc.data, serverTime), slot: current.slot }, serverTime);
-        this.#lastError = refusalOf(this.#record, serverTime, contact);
+        const [{ doc, contact, serverTime }, place] = await Promise.all([
+          this.#readSerial(current.serial),
+          this.#firestore.get(`serials/${current.serial}/pcs/${current.slot}`),
+        ]);
+        if (!doc.exists || !place.exists || place.data?.machine !== this.#machineId) {
+          await this.#forget();
+          this.#lastError = 'This PC was removed from the license. Please activate again or contact sales.';
+        } else {
+          await this.#accept({ ...this.#recordFrom(current.serial, doc.data, serverTime), slot: current.slot }, serverTime);
+          this.#lastError = refusalOf(this.#record, serverTime, contact);
+        }
       }
       this.#failures = 0;
     } catch (error) {
@@ -265,7 +287,82 @@ export class LicenseService extends EventEmitter {
     const [doc, settings] = await Promise.all([this.#firestore.get(`serials/${serial}`), this.#firestore.get('public/settings')]);
     const contact = pickContact(settings.data ?? {});
     this.#store().set(KEYS.salesContact, contact);
-    return { doc, contact, serverTime: doc.serverTime ?? settings.serverTime ?? this.#deps.now() };
+    return { doc, contact, settings: settings.data ?? {}, serverTime: doc.serverTime ?? settings.serverTime ?? this.#deps.now() };
+  }
+
+  // ------------------------------------------------------------------ trial
+
+  // The free trial of a serial that is not registered: this PC's trial record. start: create
+  // the trial when there is none yet (the rules allow it once, for an unregistered serial).
+  async #trialRecord(serial, settings, serverTime, contact, { start = false } = {}) {
+    const notRegistered = () => new LicenseError(contactSales('This Tally serial number is not registered with us.', contact));
+    const path = `trials/${serial}`;
+    let trial = await this.#firestore.get(path);
+    if (!trial.exists) {
+      if (!start || settings.trials_enabled === false) throw notRegistered();
+      const info = this.#deps.appInfo ?? {};
+      await this.#firestore.createOnce(
+        path,
+        { machine: this.#machineId, pc_name: String(info.pcName ?? '').slice(0, 100), app_version: String(info.version ?? '').slice(0, 40) },
+        'started_at',
+      );
+      trial = await this.#firestore.get(path); // made now - or by another PC a moment earlier
+      if (!trial.exists) throw notRegistered(); // refused (e.g. trials turned off)
+    }
+    if (trial.data?.machine !== this.#machineId) {
+      throw new LicenseError(contactSales('The free trial of this Tally serial is already used on another PC.', contact));
+    }
+    const started = trial.data.started_at instanceof Date ? trial.data.started_at.getTime() : NaN;
+    if (!Number.isFinite(started)) throw notRegistered();
+    const int = (v, fallback) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Math.trunc(Number(v)) : fallback);
+    const days = Math.min(TRIAL_MAX_DAYS, Math.max(1, int(settings.trial_days, TRIAL_DAYS)));
+    const startDate = dateIn(started);
+    return {
+      v: 1,
+      serial,
+      machine: this.#machineId,
+      trial: true,
+      trialDays: days,
+      status: trial.data.status === 'Blocked' ? 'Blocked' : 'Active',
+      customerName: null,
+      plan: `${days}-day free trial`,
+      startDate,
+      endDate: addDays(startDate, days - 1), // valid through its last day
+      maxPcs: 1,
+      maxWhatsappAccounts: Math.max(1, int(settings.trial_max_whatsapp_accounts, 1)),
+      apiEnabled: settings.trial_api_enabled !== false,
+      dailyMessageLimit: Math.max(0, int(settings.trial_daily_message_limit, 0)),
+      checkedAt: Math.floor(serverTime / 1000),
+      slot: null,
+    };
+  }
+
+  // Hourly check of a trial PC: bought meanwhile (the serial is now in serials/) -> the paid
+  // plan takes over; else the trial is read again (ended / blocked / removed).
+  async #checkTrial(current) {
+    this.#lastError = null;
+    const { doc, contact, settings, serverTime } = await this.#readSerial(current.serial);
+    if (doc.exists) {
+      const record = this.#recordFrom(current.serial, doc.data, serverTime);
+      const slot = await this.#takePlace(current.serial, record.maxPcs);
+      if (slot) {
+        await this.#accept({ ...record, slot }, serverTime);
+        this.#lastError = refusalOf(this.#record, serverTime, contact);
+        return;
+      }
+      this.#lastError = `This Tally serial is already used on ${record.maxPcs} PC(s). Ask sales to reset it for this PC.`;
+    }
+    let trial;
+    try {
+      trial = await this.#trialRecord(current.serial, settings, serverTime, contact);
+    } catch (error) {
+      if (!(error instanceof LicenseError)) throw error;
+      await this.#forget();
+      this.#lastError = 'This PC was removed from the license. Please activate again or contact sales.';
+      return;
+    }
+    await this.#accept(trial, serverTime);
+    this.#lastError ??= trialRefusal(trial, serverTime, contact);
   }
 
   #recordFrom(serial, data, serverTime) {
@@ -274,6 +371,7 @@ export class LicenseService extends EventEmitter {
       v: 1,
       serial,
       machine: this.#machineId,
+      trial: false,
       status: typeof data.status === 'string' ? data.status.trim() : '', // required
       customerName: typeof data.customer_name === 'string' ? data.customer_name.slice(0, 140) : null,
       plan: typeof data.plan === 'string' ? data.plan.slice(0, 140) : null,
@@ -421,13 +519,28 @@ function refusalOf(record, serverTime, contact) {
   return null;
 }
 
+// Why a trial cannot be used now, or null.
+function trialRefusal(trial, serverTime, contact) {
+  if (trial.status === 'Blocked') return contactSales('This free trial is blocked.', contact);
+  if (trial.endDate < dateIn(serverTime)) {
+    return contactSales(`Your ${trial.trialDays}-day free trial ended on ${trial.endDate}. To keep using the connector, buy a subscription.`, contact);
+  }
+  return null;
+}
+
 function contactSales(prefix, contact) {
   return `${prefix} ${contact?.phone ? `Please contact our sales team (${contact.phone}).` : 'Please contact our sales team.'}`;
 }
 
+// The sales contact from Firebase (public/settings); this app's own (publisher.js) when none.
 function pickContact(c) {
   const str = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 300) : null);
-  return { phone: str(c.sales_phone), whatsapp: str(c.sales_whatsapp), email: str(c.sales_email), message: str(c.sales_message) };
+  return {
+    phone: str(c.sales_phone) ?? PUBLISHER.salesPhone ?? null,
+    whatsapp: str(c.sales_whatsapp),
+    email: str(c.sales_email) ?? PUBLISHER.salesEmail ?? null,
+    message: str(c.sales_message),
+  };
 }
 
 export const licenseService = new LicenseService();

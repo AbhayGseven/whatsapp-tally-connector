@@ -39,6 +39,7 @@ export function evaluateLicense({ record, machineId, now, lastSeen = 0, tallySer
     dailyMessageLimit: Number(record.dailyMessageLimit) || 0,
     tallySerial: record.serial,
     slot: record.slot ?? null,
+    trial: record.trial === true,
   };
   const result = (state, extra = {}) => ({ state, usable: false, license, ...extra });
 
@@ -52,5 +53,7 @@ export function evaluateLicense({ record, machineId, now, lastSeen = 0, tallySer
   if (now >= license.validUntil) return result('offline');
 
   const daysLeft = Math.max(0, Math.ceil((expiresAt - now) / DAY_S));
+  // a free trial: 'trial' (the License page says so); its days left always show
+  if (record.trial) return { state: 'trial', usable: true, license, daysLeft, warning: true };
   return { state: 'active', usable: true, license, daysLeft, warning: daysLeft <= WARN_DAYS };
 }

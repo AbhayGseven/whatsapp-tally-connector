@@ -8,7 +8,12 @@ rules_version = '2';
 //   serials/<serial>/pcs/<n>  a PC's place, n = 1..max_pcs. A PC may CREATE a free place
 //                             once (only on an Active serial); only the admin deletes it
 //                             (= "reset this PC").
-//   public/settings           sales contact shown in the app; the admin edits it.
+//   trials/<serial>           a free trial (public/settings: trial_days, default 7) of a
+//                             Tally serial that is NOT in serials/: created ONCE by the
+//                             first PC, its start is Google's time (cannot be faked),
+//                             one PC only; never changed or deleted except by the admin
+//                             (Block, or Convert to paid = add the serial to serials/).
+//   public/settings           sales contact and trial settings; the admin edits it.
 //
 // Admin = this Google account, signed in on the admin page (firebase/hosting).
 // API client = the "Serial API" e-mail/password account another app logs in with
@@ -70,6 +75,28 @@ service cloud.firestore {
           && request.resource.data.get('app_version', '').size() <= 40
           && request.resource.data.activated_at == request.time;
       }
+    }
+
+    match /trials/{serial} {
+      allow get: if true;
+      allow list: if canManage();
+      // the admin may block a trial (status) - nothing else changes
+      allow update: if canManage()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status in ['Active', 'Blocked'];
+      allow delete: if canManage();
+      allow create: if serial.matches('^[0-9]{6,20}$')
+        && !exists(/databases/$(database)/documents/serials/$(serial))
+        && (!exists(/databases/$(database)/documents/public/settings)
+            || get(/databases/$(database)/documents/public/settings).data.get('trials_enabled', true) == true)
+        && request.resource.data.keys().hasOnly(['machine', 'pc_name', 'app_version', 'started_at'])
+        && request.resource.data.machine is string
+        && request.resource.data.machine.matches('^[0-9a-f]{64}$')
+        && request.resource.data.get('pc_name', '') is string
+        && request.resource.data.get('pc_name', '').size() <= 100
+        && request.resource.data.get('app_version', '') is string
+        && request.resource.data.get('app_version', '').size() <= 40
+        && request.resource.data.started_at == request.time;
     }
 
     match /public/settings {
