@@ -17,6 +17,10 @@ const connected = computed(() => status.companies);
 const notAdded = computed(() => store.openCompanies.filter((c) => !c.connectedId));
 const numbersFor = (companyId) => status.whatsapp.accounts.filter((a) => a.companyId === companyId);
 const linkedCount = (companyId) => numbersFor(companyId).filter((a) => a.status === 'connected').length;
+// One WhatsApp number per company: its number (or label) for the row.
+const numberText = (a) => (a.phoneNumber ? `+${String(a.phoneNumber).replace(/^\+/, '')}` : a.label || 'WhatsApp');
+// Companies that still need a WhatsApp number (the "Next" link only then).
+const withoutNumber = computed(() => connected.value.filter((c) => numbersFor(c.id).length === 0));
 
 const syncedLabel = computed(() =>
   store.syncedAt
@@ -122,9 +126,11 @@ onMounted(async () => {
             </div>
             <div class="meta">
               <span v-if="numbersFor(company.id).length === 0" class="warn">No WhatsApp number linked</span>
-              <span v-else :class="linkedCount(company.id) === numbersFor(company.id).length ? 'ok' : 'warn'">
-                WhatsApp: {{ linkedCount(company.id) }} of {{ numbersFor(company.id).length }} connected
-              </span>
+              <template v-else>
+                <span v-for="a in numbersFor(company.id)" :key="a.id" :class="a.status === 'connected' ? 'ok' : 'warn'">
+                  WhatsApp {{ numberText(a) }} · {{ a.status === 'connected' ? 'Connected' : 'Not connected' }}
+                </span>
+              </template>
             </div>
           </div>
           <template v-if="confirmRemove === company.id">
@@ -145,15 +151,20 @@ onMounted(async () => {
             </div>
           </template>
           <div v-else class="actions">
-            <button type="button" class="btn btn--primary" @click="connectWhatsApp(company)">
-              {{ numbersFor(company.id).length ? '+ Add WhatsApp' : 'Connect WhatsApp' }}
+            <!-- One number per company: "Connect" only when it has none; "Reconnect" when its
+                 number is not connected; nothing when it is connected. -->
+            <button v-if="numbersFor(company.id).length === 0" type="button" class="btn btn--primary" @click="connectWhatsApp(company)">
+              Connect WhatsApp
+            </button>
+            <button v-else-if="linkedCount(company.id) === 0" type="button" class="btn btn--warn-outline" @click="connectWhatsApp(company)">
+              Reconnect WhatsApp
             </button>
             <button type="button" class="btn btn--danger-outline" @click="confirmRemove = company.id">Remove</button>
           </div>
         </li>
       </ul>
 
-      <router-link v-if="connected.length" to="/whatsapp" class="btn next">Next: Connect WhatsApp →</router-link>
+      <router-link v-if="withoutNumber.length" to="/whatsapp" class="btn btn--primary next">Next: Connect WhatsApp →</router-link>
     </section>
   </template>
 </template>
@@ -260,8 +271,26 @@ onMounted(async () => {
 }
 .actions {
   display: flex;
+  align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+.actions .btn,
+.next {
+  min-width: 112px;
+  justify-content: center;
+  text-align: center;
+}
+.btn--warn-outline {
+  background: transparent;
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.btn--warn-outline:hover {
+  background: var(--warn-bg);
+}
+.btn--danger-outline:hover {
+  background: #fff5f5;
 }
 .confirm-box {
   flex-basis: 100%;

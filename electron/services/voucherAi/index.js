@@ -38,6 +38,7 @@ import * as qstore from '../queue/store.js';
 import * as store from './store.js';
 import { companyNumberId } from '../voucherApproval/companyNumber.js';
 import { BASES, KINDS, baseOf, canBeOptional, createVoucherAiSource, entriesTotal, familyOf, isSalesSide, lineAmount, rateOn, showDate, voucherTotal } from './tallyVoucher.js';
+import { vaiActivity, vaiTallyLog } from './activity.js';
 import { ALL_TYPES, PHOTO_TEXT, buildMessages, defaultPromptFor, findName, parseAnswer, parseTypeAnswer, similarNames, typeMessages } from './ai.js';
 
 // Photos (order list / bill) sent by a sender are read by the AI too. Bigger ones are not
@@ -59,7 +60,27 @@ export const LIMITS = Object.freeze({
   nameMax: 80,
 });
 export const DEFAULT_HISTORY = 4;
-export const QUIET_MS = 45_000; // wait this long after the last message before reading the chat
+export const QUIET_MS = 45_000; // the longest wait (kept for a fixed quietMs given to init)
+// How long the AI waits after the last message before reading the chat (details often come in
+// parts). Decided from the messages themselves - no setting:
+//   complete-looking voucher (party / item with a quantity, rate or amount ...)   5 s
+//   the answer to a question we asked, or a photo                               10 s
+//   short / unclear ("Sharma Traders", "new order")                             30 s
+export const QUIET = Object.freeze({ complete: 5_000, answer: 10_000, short: 30_000 });
+const VOUCHER_SIGNS = [
+  /\b\d+(?:\.\d+)?\s*(?:pcs|pc|nos|no|bags?|kgs?|kg|box(?:es)?|ltrs?|litres?|mtrs?|meters?|units?|qty|dozen|set|sets|ton|tons|gm|grams?)\b/i, // quantity
+  /(?:@|₹|\brs\.?\s*\d|\brate\b|\bprice\b|\bper\b)/i, // rate
+  /\b(?:sales?|purchase|order|invoice|bill|so|po|party|customer|supplier|ledger|item|qty|quantity|amount|total|gst|discount)\b/i, // voucher words
+  /\b\d{2,}\b/, // a number (amount, quantity ...)
+  /,.*,|\n.*\n/, // a list of details
+];
+export function voucherQuietFor(texts, { asked = false, photo = false } = {}) {
+  const text = texts.map((t) => String(t ?? '')).join('\n').trim();
+  const signs = VOUCHER_SIGNS.filter((re) => re.test(text)).length;
+  if (signs >= 3 || (signs >= 2 && text.length >= 30)) return QUIET.complete;
+  if (asked || photo) return QUIET.answer;
+  return QUIET.short;
+}
 const MASTERS_TTL_MS = 2 * 60_000;
 // A voucher still waiting for details is cancelled when the sender has not replied for
 // this long (checked every 5 minutes). Vouchers waiting for OK are not touched.
@@ -84,6 +105,31 @@ function accountOf(sender) {
 }
 
 const FEATURE = 'voucher-ai';
+
+// The vouchers' own steps (vai_log) in plain words for the activity log.
+const VOUCHER_STEP = {
+  STARTED: { title: 'New voucher started', status: 'ok' },
+  AI: { title: 'AI read the details', status: 'ok' },
+  'TYPE CHOSEN': { title: 'Voucher type chosen', status: 'ok' },
+  'TYPE CHANGED': { title: 'Voucher type changed', status: 'ok' },
+  'ASKED TYPE': { title: 'Asked which voucher type', status: 'wait' },
+  ASKED: { title: 'Asked the sender for details', status: 'wait' },
+  'ASKED TO CANCEL': { title: 'Asked: send details or OK to cancel', status: 'wait' },
+  'CONFIRM ASKED': { title: 'Summary sent - waiting for OK', status: 'wait' },
+  CONFIRMED: { title: 'Sender said OK', status: 'ok' },
+  READY: { title: 'Ready - creating in Tally', status: 'ok' },
+  CREATED: { title: 'Created in Tally', status: 'ok' },
+  PDF: { title: 'Voucher print (PDF)', status: 'ok' },
+  WARNING: { title: 'Warning', status: 'wait' },
+  ERROR: { title: 'Tally error - trying again', status: 'error' },
+  FAILED: { title: 'Failed', status: 'error' },
+  CANCELLED: { title: 'Cancelled', status: 'idle' },
+};
+const chatLabel = (msg) => (msg.isGroup ? msg.chatName || msg.chatId : msg.senderNumber ? `+${msg.senderNumber}` : msg.senderName || msg.chatId);
+// An AI request for the log: photos (base64) are shown as "[photo]".
+const aiRequestText = (messages) =>
+  JSON.stringify(messages, (k, v) => (typeof v === 'string' && v.startsWith('data:image') ? '[photo]' : v), 2);
+const secondsText = (ms) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`);
 const GROUP_JID = /^[\d-]+@g\.us$/;
 
 const YES = new Set(['ok', 'okay', 'k', 'yes', 'y', 'haan', 'han', 'ha', 'haa', 'ji', 'confirm', 'confirmed', 'done', 'theek', 'thik', 'sahi', 'banao', 'create']);
@@ -135,7 +181,7 @@ export class VoucherAiService {
   #ai = null; // companySettingsService: get(companyId), chatJson(companyId, messages)
   #queue = null;
   #now = () => Date.now();
-  #quietMs = QUIET_MS;
+  #quietMs = null; // null: decided per chat (voucherQuietFor); a number: always that long
   #masters = new Map(); // companyId -> { at, data }
   #types = new Map(); // companyId -> { at, list } ("All voucher types")
   #tallyPdf = null; // createTallyPdf (Tally's own print -> PDF), null = text only
@@ -162,7 +208,7 @@ export class VoucherAiService {
     this.#ai = ai;
     this.#queue = queue ?? new InlineQueue();
     if (now) this.#now = now;
-    this.#quietMs = quietMs ?? (this.#queue.inline ? 0 : QUIET_MS);
+    this.#quietMs = quietMs ?? (this.#queue.inline ? 0 : null);
     this.#registerJobs(this.#queue);
     router?.register(FEATURE, (msg) => this.#accept(msg));
     // Messages saved before a restart and not read yet.
@@ -259,7 +305,10 @@ export class VoucherAiService {
     const photo = Boolean(msg.image && msg.downloadImage);
     if (!text && !photo) return false;
     const sender = await this.#match(msg);
-    if (!sender) return false;
+    if (!sender) {
+      this.#noteIgnored(msg);
+      return false;
+    }
     // Voucher Approval replies stay with Voucher Approval.
     if (msg.quotedId && approvalForMessage(msg.quotedId)) return false;
     if (/\bAPR[\s-]?\d/i.test(text)) return false;
@@ -287,7 +336,43 @@ export class VoucherAiService {
         dedupeKey: msg.messageId ? `vai.in:${msg.accountId}:${msg.messageId}` : null,
       })
       .catch((error) => console.error('[voucher-ai] could not queue a message:', error?.message ?? error));
+    vaiActivity.add({
+      companyId: msg.companyId,
+      source: 'whatsapp',
+      title: 'Message received',
+      detail: `From ${sender.name || chatLabel(msg)}${msg.senderName && sender.kind === 'group' ? ` (${msg.senderName})` : ''}: ${photo ? '(photo) ' : ''}${text.slice(0, 160)}${photoFailed ? ' - the photo could not be saved' : ''}`,
+      status: photoFailed ? 'wait' : 'ok',
+    });
     return true;
+  }
+
+  // A message that was not taken: logged only when it looks meant for Voucher with AI (from
+  // a sender of this company that is off / set to another number). Other chats are not logged.
+  #noteIgnored(msg) {
+    try {
+      if (!msg.companyId || !msg.accountId) return;
+      const on = store.getSettings(msg.companyId).enabled;
+      const found = msg.isGroup
+        ? store.findSender(msg.companyId, 'group', msg.chatId)
+        : msg.senderNumber
+          ? store.findSender(msg.companyId, 'number', normalizePhone(msg.senderNumber))
+          : null;
+      if (!found) return;
+      let reason = null;
+      if (!on) reason = 'Voucher with AI is OFF for this company.';
+      else if (!found.enabled) reason = `The sender "${found.name || found.target}" is OFF.`;
+      else if (accountOf(found) !== msg.accountId) {
+        const phone = getAccount(accountOf(found))?.phoneNumber;
+        reason = `It came to another WhatsApp number of the company; this sender is set to "Received on" ${phone ? `+${phone}` : 'another number'}.`;
+      }
+      if (!reason) return;
+      vaiActivity.add(
+        { companyId: msg.companyId, source: 'whatsapp', title: 'Message not read', detail: `From ${found.name || chatLabel(msg)}: ${reason}`, status: 'idle' },
+        { dedupeKey: `ignored:${msg.companyId}:${msg.chatId}:${reason}`, dedupeMs: 5 * 60_000 },
+      );
+    } catch {
+      // the log never stops a message
+    }
   }
 
   // The photo of a message -> file path of the smaller JPEG saved for it.
@@ -305,7 +390,7 @@ export class VoucherAiService {
     return file;
   }
 
-  #queueProcess(senderId, chatId, member = '') {
+  #queueProcess(senderId, chatId, member = '', { runBy = null } = {}) {
     const sender = store.getSender(senderId);
     const who = member ? ` (${store.memberName(senderId, chatId, member) || member})` : '';
     return this.#queue.submit({
@@ -315,6 +400,7 @@ export class VoucherAiService {
       title: `Voucher with AI: read the chat of ${sender?.name || chatId}${who}`,
       payload: { senderId, chatId, ...(member ? { member } : {}) },
       dedupeKey: `vai.process:${senderId}:${chatId}${member ? `:${member}` : ''}`,
+      ...(runBy !== null ? { runBy } : {}),
     });
   }
 
@@ -355,7 +441,7 @@ export class VoucherAiService {
       companyId: sender.companyId,
       feature: FEATURE,
       title: `Voucher with AI: ${pdf ? 'send PDF to' : 'answer'} ${sender.name || chatId}: ${text.split('\n')[0].slice(0, 60)}`,
-      payload: { accountId: accountOf(sender), chatId, text, ...(pdf ? { pdfFile: pdf.file, fileName: pdf.fileName } : {}) },
+      payload: { accountId: accountOf(sender), chatId, text, companyId: sender.companyId, ...(pdf ? { pdfFile: pdf.file, fileName: pdf.fileName } : {}) },
     });
   }
 
@@ -389,22 +475,38 @@ export class VoucherAiService {
       priority: 1, // instant: the sender waits for the answer
       lane: 'whatsapp',
       resources: ({ accountId }) => ({ whatsapp: accountId }),
-      run: async ({ accountId, chatId, text, pdfFile, fileName }) => {
-        if (!accountId) throw new PermanentError('No WhatsApp number to send from.');
-        if (!getAccount(accountId)) throw new PermanentError('The WhatsApp number no longer exists in the app.');
-        let socket = null;
+      run: async ({ accountId, chatId, text, pdfFile, fileName, companyId = null }) => {
+        const first = String(text ?? '').split('\n').find((l) => l.trim() && !l.startsWith('👤')) ?? '';
+        const withPdf = Boolean(pdfFile && fs.existsSync(pdfFile));
+        const note = (status, title, why = '') =>
+          vaiActivity.add(
+            { companyId, source: 'whatsapp', title, detail: `To ${chatId}: ${withPdf ? '(PDF) ' : ''}${first.slice(0, 140)}${why ? ` - ${why}` : ''}`, status, response: text },
+            status === 'wait' ? { dedupeKey: `reply-wait:${accountId}:${chatId}`, dedupeMs: 5 * 60_000 } : {},
+          );
+        const started = Date.now();
         try {
-          socket = this.#whatsapp.getSocket(accountId);
-        } catch {
-          socket = null;
+          if (!accountId) throw new PermanentError('No WhatsApp number to send from.');
+          if (!getAccount(accountId)) throw new PermanentError('The WhatsApp number no longer exists in the app.');
+          let socket = null;
+          try {
+            socket = this.#whatsapp.getSocket(accountId);
+          } catch {
+            socket = null;
+          }
+          if (!socket) throw new WaitError('Waiting for WhatsApp: the number is not connected.');
+          if (withPdf) {
+            await socket.sendMessage(chatId, { document: fs.readFileSync(pdfFile), mimetype: 'application/pdf', fileName: fileName || 'voucher.pdf', caption: text });
+          } else {
+            await socket.sendMessage(chatId, { text });
+          }
+        } catch (error) {
+          const waiting = error instanceof WaitError || isConnectionProblem(error);
+          note(waiting ? 'wait' : 'error', waiting ? 'Answer waiting for WhatsApp' : 'Answer not sent', error?.message ?? String(error));
+          throw error;
         }
-        if (!socket) throw new WaitError('Waiting for WhatsApp: the number is not connected.');
-        if (pdfFile && fs.existsSync(pdfFile)) {
-          await socket.sendMessage(chatId, { document: fs.readFileSync(pdfFile), mimetype: 'application/pdf', fileName: fileName || 'voucher.pdf', caption: text });
-          return 'PDF sent.';
-        }
-        await socket.sendMessage(chatId, { text });
-        return 'Sent.';
+        const ev = note('ok', withPdf ? 'Answer + PDF sent' : 'Answer sent');
+        if (ev) ev.ms = Date.now() - started;
+        return withPdf ? 'PDF sent.' : 'Sent.';
       },
     });
     // The created voucher's Tally print back to the sender.
@@ -493,8 +595,23 @@ export class VoucherAiService {
       this.#cancel(entry, sender, `By the sender: ${fields.text}`);
       return `${entry.code} cancelled by the sender.`;
     }
-    await this.#queueProcess(sender.id, fields.chatId, fields.member ?? '');
+    // Read as soon as this chat's wait is over (an earlier, longer wait is moved up).
+    let runBy = null;
+    if (this.#quietMs === null) {
+      const fresh = store.newMessages(sender.id, fields.chatId, fields.member ?? '');
+      if (fresh.length) runBy = Math.max(...fresh.map((m) => m.createdAt)) + this.#quietOf(fresh, entry);
+    }
+    await this.#queueProcess(sender.id, fields.chatId, fields.member ?? '', { runBy });
     return 'Saved. The chat is read by the AI shortly.';
+  }
+
+  // The wait after the chat's last new message (see voucherQuietFor).
+  #quietOf(fresh, entry) {
+    if (this.#quietMs !== null) return this.#quietMs;
+    return voucherQuietFor(
+      fresh.map((m) => m.text),
+      { asked: Boolean(entry?.question), photo: fresh.some((m) => m.mediaPath) },
+    );
   }
 
   async #mastersOf(company, { fresh = false } = {}) {
@@ -514,15 +631,30 @@ export class VoucherAiService {
     const company = getCompany(sender.companyId);
     const fresh = store.newMessages(sender.id, chatId, member);
     if (!fresh.length) return 'Nothing new to read.';
+    const who = sender.name || chatId;
     if (!company || !store.getSettings(sender.companyId).enabled || !sender.enabled) {
       store.markMessages(fresh.map((m) => m.id), 'skipped');
+      vaiActivity.add({ companyId: sender.companyId, source: 'voucher', title: 'Not read', detail: `${fresh.length} message(s) from ${who}: Voucher with AI or this sender is OFF.`, status: 'idle' });
       return 'Skipped: Voucher with AI is off for this company or sender.';
     }
     // Details often come in parts: wait until the sender has stopped typing for a while.
     const last = Math.max(...fresh.map((m) => m.createdAt));
-    if (this.#now() - last < this.#quietMs) throw new WaitError('Waiting for more messages from this chat (details often come in parts).');
+    const quiet = this.#quietOf(fresh, store.openEntry(sender.id, chatId, member));
+    if (this.#now() - last < quiet) {
+      vaiActivity.add(
+        { companyId: sender.companyId, source: 'voucher', title: 'Waiting for more messages', detail: `${who}: the AI reads the chat ${Math.round(quiet / 1000)} s after the last message (details often come in parts).`, status: 'wait' },
+        { dedupeKey: `quiet:${sender.id}:${chatId}:${member}:${last}` },
+      );
+      throw new WaitError('Waiting for more messages from this chat (details often come in parts).', { retryAt: last + quiet });
+    }
     const keyInfo = await this.#ai.get(sender.companyId);
-    if (!keyInfo?.apiKey?.saved) throw new WaitError(`Waiting for an OpenAI API key: add it for ${company.name} in Settings.`);
+    if (!keyInfo?.apiKey?.saved) {
+      vaiActivity.add(
+        { companyId: sender.companyId, source: 'ai', title: 'No OpenAI API key', detail: `Add the API key for ${company.name} in Settings. The messages wait until then.`, status: 'error' },
+        { dedupeKey: `nokey:${sender.companyId}` },
+      );
+      throw new WaitError(`Waiting for an OpenAI API key: add it for ${company.name} in Settings.`);
+    }
 
     let masters = await this.#mastersOf(company);
     const settings = store.getSettings(sender.companyId);
@@ -578,7 +710,7 @@ export class VoucherAiService {
     });
     let answer;
     try {
-      answer = parseAnswer((await this.#ai.chatJson(sender.companyId, messages)).text);
+      answer = parseAnswer(await this.#askAi(sender, messages, { who, fresh, model: keyInfo?.model?.name, photos: images.length }));
     } catch (error) {
       if (/cannot reach openai/i.test(error?.message ?? '')) throw new WaitError(`Waiting for OpenAI: ${error.message}`);
       // The AI model chosen in Settings cannot read photos (or refused this one): the sender
@@ -684,6 +816,53 @@ export class VoucherAiService {
   // "All voucher types": which voucher this chat wants. A reply to our question ("1", "sales")
   // is read directly; otherwise the AI reads the chat. Known -> { entry } with that type (the
   // voucher is then read as usual); not known -> the sender is asked, { done, message }.
+  // One request to the AI, logged: what was sent, what came back, how long the AI took and
+  // how long after the chat's last message it was read. Errors are passed on unchanged.
+  async #askAi(sender, messages, { who, fresh = [], model = null, photos = 0, purpose = 'voucher' }) {
+    const last = fresh.length ? Math.max(...fresh.map((m) => m.createdAt)) : null;
+    const readAfter = last !== null ? Math.max(0, this.#now() - last) : null;
+    const what = purpose === 'type' ? 'which voucher type' : 'voucher details';
+    const ev = vaiActivity.add({
+      companyId: sender.companyId,
+      source: 'ai',
+      title: purpose === 'type' ? 'AI request: which voucher type' : 'AI request',
+      detail: [`${fresh.length} new message(s) from ${who}`, photos ? `${photos} photo(s)` : '', model ? `model ${model}` : '', readAfter !== null ? `read ${secondsText(readAfter)} after the last message` : '']
+        .filter(Boolean)
+        .join(' · '),
+      status: 'running',
+      request: aiRequestText(messages),
+    });
+    const started = Date.now();
+    let text = '';
+    try {
+      text = (await this.#ai.chatJson(sender.companyId, messages)).text;
+    } catch (error) {
+      const offline = /cannot reach openai/i.test(error?.message ?? '');
+      vaiActivity.finish(ev, {
+        status: offline ? 'wait' : 'error',
+        ms: Date.now() - started,
+        title: offline ? 'AI not reachable' : 'AI request failed',
+        detail: `${who} (${what}): ${error?.message ?? error}`,
+      });
+      throw error;
+    }
+    let said = '';
+    try {
+      const parsed = JSON.parse(String(text).replace(/^```(?:json)?\s*|\s*```$/g, ''));
+      said = [parsed.action, parsed.voucherType || parsed.type, parsed.summary].filter(Boolean).join(' · ');
+    } catch {
+      said = '';
+    }
+    vaiActivity.finish(ev, {
+      status: 'ok',
+      ms: Date.now() - started,
+      title: purpose === 'type' ? 'AI answer: which voucher type' : 'AI answer',
+      detail: `${fresh.length} message(s) from ${who}${readAfter !== null ? ` · read ${secondsText(readAfter)} after the last message` : ''}${said ? ` → ${said.slice(0, 160)}` : ''}`,
+      response: text,
+    });
+    return text;
+  }
+
   async #chooseType(sender, company, chatId, member, entry, fresh) {
     const types = await this.#typesOf(company);
     const ids = fresh.map((m) => m.id);
@@ -705,7 +884,7 @@ export class VoucherAiService {
       let answer;
       try {
         const messages = typeMessages({ types, prompt: sender.prompt, history, newMessages: fresh, today: isoDay(ymd(new Date(this.#now()))) });
-        answer = parseTypeAnswer((await this.#ai.chatJson(sender.companyId, messages)).text);
+        answer = parseTypeAnswer(await this.#askAi(sender, messages, { who: sender.name || chatId, fresh, purpose: 'type' }));
       } catch (error) {
         if (/cannot reach openai/i.test(error?.message ?? '')) throw new WaitError(`Waiting for OpenAI: ${error.message}`);
         throw error;
@@ -1223,6 +1402,61 @@ export class VoucherAiService {
 
   // Removed companies: turned off only. Settings, senders and entries are kept and come
   // back (off) when the same company is added again.
+  // ---------------------------------------------------------------- activity log
+
+  // One list, newest first: WhatsApp messages (received / not read / answers), AI requests,
+  // Tally requests and the vouchers' steps (created, failed, cancelled ...).
+  activityLog(companyId) {
+    const company = getCompany(companyId);
+    const rows = [
+      ...vaiActivity.list(companyId).map((e) => ({ key: `e${e.id}`, ref: { kind: 'event', id: e.id }, at: e.at, source: e.source, title: e.title, detail: e.detail, status: e.status, voucher: null, ms: e.ms, hasBody: e.hasBody })),
+      ...vaiTallyLog.list({ company: company?.name ?? null }).map((e) => ({
+        key: `t${e.id}`,
+        ref: { kind: 'tally', id: e.id },
+        at: e.at,
+        source: 'tally',
+        title: e.name,
+        detail: [e.kind, e.requestId].filter(Boolean).join(' · '),
+        voucher: null,
+        result: e.error || e.summary,
+        status: e.status,
+        ms: e.ms,
+        bytes: e.bytes,
+        hasBody: true,
+      })),
+      ...store.listCompanyLog(companyId, { limit: 300 }).map((l) => ({
+        key: `v${l.id}`,
+        ref: null,
+        at: l.at,
+        source: 'voucher',
+        title: VOUCHER_STEP[l.action]?.title ?? l.action,
+        detail: [l.code, l.voucherType].filter(Boolean).join(' ') + (l.detail ? ` - ${l.detail}` : ''),
+        status: VOUCHER_STEP[l.action]?.status ?? 'idle',
+        voucher: { code: l.code, type: l.voucherType || '', number: l.voucherNumber || '' },
+        note: l.detail || '',
+        ms: null,
+        hasBody: false,
+      })),
+    ];
+    return rows.sort((a, b) => b.at - a.at).slice(0, 600);
+  }
+
+  // A row's full texts: the AI request / answer, or the Tally request / answer XML.
+  activityEntry(ref) {
+    if (ref?.kind === 'tally') {
+      const e = vaiTallyLog.get(ref.id);
+      return e ? { request: e.request, response: e.response, url: e.url, company: e.company, filter: e.filter, error: e.error } : null;
+    }
+    const e = vaiActivity.get(ref?.id);
+    return e ? { request: e.request, response: e.response } : null;
+  }
+
+  // Clears the kept requests and messages; the vouchers' own steps are only hidden on the screen.
+  clearActivity(companyId) {
+    vaiActivity.clear(companyId);
+    vaiTallyLog.clear();
+  }
+
   pruneCompanies() {
     const ids = new Set(listCompanies().map((c) => c.id));
     for (const companyId of store.enabledCompanyIds()) {

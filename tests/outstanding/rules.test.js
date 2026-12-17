@@ -1,8 +1,8 @@
 // Outstanding Reminders: reading Tally's XML, overdue days, who qualifies, the message.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseBills, parseCreditPeriod, parseDebtors, debtorsRequest, billsRequest, amountOf, partyVouchersRequest, parseVoucherDetails } from '../../electron/services/outstanding/tallyBills.js';
-import { evaluate, renderMessage, phoneOf, overdueDays } from '../../electron/services/outstanding/rules.js';
+import { parseBills, parseCreditPeriod, parseDebtors, debtorsRequest, billsRequest, amountOf, partyVouchersRequest, parseVoucherDetails, debtorGroupsRequest } from '../../electron/services/outstanding/tallyBills.js';
+import { evaluate, renderMessage, phoneOf, overdueDays, groupTree, groupFilterOf } from '../../electron/services/outstanding/rules.js';
 
 const D = (y, m, d) => Date.UTC(y, m - 1, d);
 const TODAY = D(2026, 6, 30);
@@ -320,4 +320,30 @@ test('ledger-wise (Tally standard): orders / notes are not in the books; opening
   const text = renderMessage('', { party: 'For Test', company: 'Test', mode: 'ledger', evaluation: e });
   assert.match(text, /Opening \/ earlier balance \| 1-Apr-2026 \| 252 days overdue \| ₹1,200.00/);
   assert.doesNotMatch(text, /Sales Order/);
+});
+
+test('groups: tree order with depth; a ticked group includes all its sub-groups', () => {
+  const groups = [
+    { name: 'Sundry Debtors', parent: 'Current Assets' },
+    { name: 'Retail', parent: 'Sundry Debtors' },
+    { name: 'Dealers', parent: 'Sundry Debtors' },
+    { name: 'North Dealers', parent: 'Dealers' },
+  ];
+  assert.deepEqual(groupTree(groups, ['Walk-in']).map((g) => [g.name, g.depth]), [
+    ['Sundry Debtors', 0], ['Dealers', 1], ['North Dealers', 2], ['Retail', 1], ['Walk-in', 0],
+  ]);
+  assert.equal(groupFilterOf(null, groups), null, 'nothing ticked = all groups');
+  assert.equal(groupFilterOf([], groups), null);
+  assert.deepEqual([...groupFilterOf(['Dealers'], groups)].sort(), ['Dealers', 'North Dealers']);
+  const settings = { minOverdueDays: 0, minAmount: 0, groupFilter: groupFilterOf(['Dealers'], groups) };
+  const today = Date.UTC(2026, 5, 30);
+  const bill = [{ ref: 'A', billDate: null, dueDate: Date.UTC(2026, 0, 1), amount: 100 }];
+  assert.equal(evaluate({ ledger: 'X', group: 'North Dealers', mobile: '9876543210', total: 100, bills: bill }, settings, today).qualifies, true);
+  assert.equal(evaluate({ ledger: 'Y', group: 'Retail', mobile: '9876543210', total: 100, bills: bill }, settings, today).reason, 'Group not selected');
+});
+
+test('the debtor groups request uses the TDL functions $$IsBelongsTo and $$GroupSundryDebtors', () => {
+  const xml = debtorGroupsRequest('Test');
+  assert.ok(xml.includes('>$$IsBelongsTo:$$GroupSundryDebtors<'), xml);
+  assert.ok(debtorsRequest('Test').includes('>$$IsBelongsTo:$$GroupSundryDebtors<'));
 });

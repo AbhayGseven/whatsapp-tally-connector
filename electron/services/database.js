@@ -933,6 +933,16 @@ const MIGRATIONS = [
   //     moved up after waiting long (aged). Adds only what is missing (safe to run twice):
   //     the whatsapp-api branch had it as v50 before master's Voucher Approval 50 / 51.
   migrateQueueOrder,
+  // 53: Outstanding Reminders - reminders only for chosen Tally groups (under Sundry Debtors):
+  //     the chosen groups (JSON list, null = all groups), each customer's group, and the
+  //     company's debtor groups from the last sync (JSON [{ name, parent }]).
+  //     Adds only what is missing (safe to run twice).
+  (database) => {
+    const has = (table, column) => Boolean(database.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column));
+    if (!has('or_settings', 'ledger_groups')) database.exec('ALTER TABLE or_settings ADD COLUMN ledger_groups TEXT');
+    if (!has('or_parties', 'ledger_group')) database.exec('ALTER TABLE or_parties ADD COLUMN ledger_group TEXT');
+    if (!has('or_sync_state', 'debtor_groups')) database.exec('ALTER TABLE or_sync_state ADD COLUMN debtor_groups TEXT');
+  },
 ];
 
 const INSTANT_KINDS = ['as.reply', 'va.send', 'va.reply', 'va.text', 'vai.reply', 'mai.reply', 'cr.reply', 'rai.reply'];

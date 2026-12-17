@@ -11,7 +11,7 @@ import { insertAccount, updateAccount, getDb } from '../../electron/services/dat
 import { TallyError } from '../../electron/services/tallyApi.js';
 import { MessageRouter } from '../../electron/services/messageRouter.js';
 import { ActionQueue } from '../../electron/services/queue/index.js';
-import { VoucherAiService, isConfirm, isCancel } from '../../electron/services/voucherAi/index.js';
+import { VoucherAiService, isConfirm, isCancel, voucherQuietFor } from '../../electron/services/voucherAi/index.js';
 import * as store from '../../electron/services/voucherAi/store.js';
 import { baseOf, createVoucherXml } from '../../electron/services/voucherAi/tallyVoucher.js';
 import { parseAnswer, findName, similarNames } from '../../electron/services/voucherAi/ai.js';
@@ -979,4 +979,64 @@ test('All voucher types: a greeting is ignored; the type can also be answered by
   assert.equal(e.voucherType, 'GST Sales');
   assert.equal(e.voucherBase, 'Sales');
   assert.equal(e.status, 'confirming');
+});
+
+test('activity log: message received, waiting, AI request with read time and answer, voucher steps; Clear keeps the steps', async () => {
+  svc.clearActivity('c1');
+  ai.answer = () => complete;
+  await send('Sharma Traders cement 10 bag');
+  await drain({ wait: 10_000 });
+  await drain();
+  const rows = svc.activityLog('c1');
+  const titles = rows.map((r) => r.title);
+  assert.ok(titles.includes('Message received'), titles.join(' | '));
+  assert.ok(titles.includes('Waiting for more messages'));
+  const answer = rows.find((r) => r.title === 'AI answer');
+  assert.ok(answer, 'AI answer row');
+  assert.equal(answer.source, 'ai');
+  assert.ok(answer.ms !== null, 'how long the AI took');
+  assert.match(answer.detail, /read \d+(\.\d)? s after the last message/);
+  const body = svc.activityEntry(answer.ref);
+  assert.match(body.request, /Sharma Traders/);
+  assert.ok(body.response.length > 0);
+  const step = rows.find((r) => r.title === 'Summary sent - waiting for OK');
+  assert.ok(step, 'voucher step from vai_log');
+  assert.equal(step.voucher.code, 'VAI-000001');
+  assert.ok(rows.every((r, i) => i === 0 || rows[i - 1].at >= r.at), 'newest first');
+
+  svc.clearActivity('c1');
+  const after = svc.activityLog('c1');
+  assert.ok(!after.some((r) => r.source === 'ai' || r.title === 'Message received'));
+  assert.ok(after.some((r) => r.source === 'voucher'), "vouchers' steps stay");
+});
+
+test('quiet time from the messages: complete voucher 5 s, answer / photo 10 s, short 30 s', () => {
+  assert.equal(voucherQuietFor(['Sales order Sharma Traders cement 10 bag @ 350']), 5_000);
+  assert.equal(voucherQuietFor(['Sharma Traders, cement 10 bag, rate 350']), 5_000);
+  assert.equal(voucherQuietFor(['sales order'], { asked: true }), 10_000);
+  assert.equal(voucherQuietFor(['2'], { asked: true }), 10_000);
+  assert.equal(voucherQuietFor([''], { photo: true }), 10_000);
+  assert.equal(voucherQuietFor(['Sharma Traders']), 30_000);
+  assert.equal(voucherQuietFor(['new order']), 30_000);
+});
+
+test('a complete message goes to the AI ~5 s after it; a short one waits, and the details move it up', async () => {
+  ai.answer = () => complete;
+  await send('Sales order Sharma Traders cement 10 bag @ 350');
+  await drain({ wait: 0, rounds: 2 });
+  assert.equal(ai.calls.length, 0, 'not at once');
+  await drain({ wait: 5_000, rounds: 3 });
+  assert.equal(ai.calls.length, 1, 'read after 5 s');
+  assert.equal(lastEntry().status, 'confirming');
+
+  await send('CANCEL');
+  await drain();
+  ai.calls.length = 0;
+  await send('Sharma Traders');
+  await drain({ wait: 6_000, rounds: 3 });
+  assert.equal(ai.calls.length, 0, 'short message: still waiting at 6 s');
+  await send('cement 10 bag @ 350');
+  await drain({ wait: 5_000, rounds: 3 });
+  assert.equal(ai.calls.length, 1, 'both messages read together, ~5 s after the details');
+  assert.match(ai.calls[0][1].content, /Sharma Traders[\s\S]*cement 10 bag/);
 });

@@ -32,7 +32,7 @@ function dbFileIn(dir) {
 
 test('a new database gets everything', () => {
   openDatabase(tempDir());
-  assert.equal(version(), 52);
+  assert.equal(version(), 53);
   const t = tables();
   for (const name of ['as_settings', 'as_pending', 'as_masters', 'api_keys', 'api_jobs', 'api_webhooks', 'api_deliveries', 'rai_settings']) assert.ok(t.has(name), name);
 });
@@ -51,7 +51,7 @@ test('a database of the whatsapp-api branch (API tables as v44) gets the AI Assi
   raw.close();
 
   openDatabase(dir);
-  assert.equal(version(), 52);
+  assert.equal(version(), 53);
   const t = tables();
   assert.ok(t.has('as_settings') && t.has('as_pending') && t.has('as_masters'), 'AI Assistant tables made');
   assert.ok(getDb().prepare("SELECT 1 FROM pragma_table_info('as_messages') WHERE name = 'media_path'").get());
@@ -70,7 +70,7 @@ test('a database of master (v48, AI Assistant) gets the WhatsApp API tables', ()
   raw.close();
 
   openDatabase(dir);
-  assert.equal(version(), 52);
+  assert.equal(version(), 53);
   assert.ok(tables().has('api_keys'));
   assert.equal(getDb().prepare('SELECT name FROM as_people').get().name, 'Owner', 'assistant data kept');
 });
@@ -95,7 +95,7 @@ test('migration 52 (queue order): jobs already waiting get their priority, numbe
   raw.close();
 
   openDatabase(dir);
-  assert.equal(version(), 52);
+  assert.equal(version(), 53);
   const rows = getDb().prepare('SELECT kind, priority, resource, fair_key, fair_rank FROM action_queue ORDER BY id').all();
   assert.deepEqual(rows.map((r) => [r.kind, r.priority]), [['as.reply', 1], ['or.send', 3], ['api.send_text', 2], ['api.send_text', 2], ['vai.post', 2]]);
   assert.equal(rows[0].resource, 'wa:acc1');
@@ -109,7 +109,7 @@ test('migration 52 (queue order): jobs already waiting get their priority, numbe
   again.exec('PRAGMA user_version = 51');
   again.close();
   openDatabase(dir);
-  assert.equal(version(), 52);
+  assert.equal(version(), 53);
   assert.deepEqual(getDb().prepare('SELECT kind, priority, fair_rank FROM action_queue ORDER BY id').all().map((r) => r.priority), [1, 3, 2, 2, 2]);
 });
 
@@ -125,7 +125,7 @@ test("a database of the whatsapp-api branch (queue order as v50) gets master's V
   raw.close();
 
   openDatabase(dir);
-  assert.equal(version(), 52);
+  assert.equal(version(), 53);
   const has = (table, column) => Boolean(getDb().prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column));
   assert.ok(has('va_settings', 'date_from') && has('va_type_sync', 'date_to'), "master's 50 / 51 ran");
   assert.equal(getDb().prepare('SELECT priority FROM action_queue').get().priority, 1, 'the queue job kept its priority');

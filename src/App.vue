@@ -40,7 +40,7 @@ const ICONS = {
 };
 
 // Pages hidden from the menu for now (still under testing). To show one again, remove it here.
-const HIDDEN = new Set(['/ai-assistant', '/voucher-ai', '/reports-ai', '/outstanding', '/customer-requests']);
+const HIDDEN = new Set(['/ai-assistant', '/reports-ai', '/customer-requests']);
 
 // The menu: groups (by what they do) that open and close like a dropdown.
 const allGroups = [

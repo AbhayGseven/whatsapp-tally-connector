@@ -1,5 +1,5 @@
 <script setup>
-import { computed, reactive, ref, toRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, reactive, ref, toRef, watch } from 'vue';
 import { useStatusStore } from '../stores/status.js';
 import { useSelectionStore } from '../stores/selection.js';
 
@@ -43,7 +43,39 @@ const settings = reactive({
   sendFromHour: 9,
   sendToHour: 21,
   attachPdf: true,
+  ledgerGroups: [], // Tally groups whose customers get reminders ([] = all groups)
 });
+// ---- Tally groups (under Sundry Debtors), from the last sync: [{ name, parent, depth, customers }]
+const groups = ref([]);
+const groupMode = ref('all'); // 'all' | 'some'
+const groupChosen = (name) => settings.ledgerGroups.includes(name);
+// A group inside a chosen group is in by itself (its parent's tick covers it).
+const groupImplied = (g) => {
+  let parent = g.parent;
+  const seen = new Set();
+  while (parent && !seen.has(parent)) {
+    if (groupChosen(parent)) return true;
+    seen.add(parent);
+    parent = groups.value.find((x) => x.name === parent)?.parent ?? null;
+  }
+  return false;
+};
+function setGroupMode(mode) {
+  groupMode.value = mode;
+  if (mode === 'all') settings.ledgerGroups = [];
+}
+function toggleGroup(name, on) {
+  settings.ledgerGroups = on ? [...new Set([...settings.ledgerGroups, name])] : settings.ledgerGroups.filter((g) => g !== name);
+}
+// Groups chosen earlier that are no longer in Tally (renamed / deleted).
+const missingGroups = computed(() => settings.ledgerGroups.filter((g) => groups.value.length && !groups.value.some((x) => x.name === g)));
+async function refreshGroups() {
+  try {
+    groups.value = (await api().getSettings(companyId.value)).groups ?? [];
+  } catch {
+    // keeps the list it has
+  }
+}
 // "Remind the same customer every" is entered in DAYS (1, 2, 0.5, 1.25 ...); it is saved
 // in hours (days x 24), rounded to whole minutes.
 // Sync interval is entered in hours (points allowed) and saved as whole minutes.
@@ -67,9 +99,12 @@ const minutesText = (m) => {
 };
 const syncState = ref(null);
 const settingsMsg = ref(null);
+// False until this company's settings came: ON/OFF is not shown before (no OFF flash).
+const settingsLoaded = ref(false);
 const saving = ref(false);
 
 function applySettings(s) {
+  settingsLoaded.value = true;
   Object.assign(settings, {
     enabled: s.enabled,
     syncIntervalMin: s.syncIntervalMin,
@@ -86,15 +121,41 @@ function applySettings(s) {
     sendFromHour: s.sendFromHour,
     sendToHour: s.sendToHour,
     attachPdf: s.attachPdf !== false,
+    ledgerGroups: Array.isArray(s.ledgerGroups) ? [...s.ledgerGroups] : [],
   });
+  groups.value = s.groups ?? [];
+  groupMode.value = settings.ledgerGroups.length ? 'some' : 'all';
   // Stored in hours; shown in days (e.g. 24 h -> 1, 36 h -> 1.5, 12 h -> 0.5).
   syncHours.value = Math.round((s.syncIntervalMin / 60) * 10000) / 10000;
   sendDays.value = Math.round((s.sendIntervalHours / 24) * 10000) / 10000;
   syncState.value = s.syncState;
+  markSaved();
+  nextTick(markSaved); // after the hours / days boxes have updated the settings
 }
-const sendIntervalText = () => `${sendDays.value} day(s) (${minutesText(sendMinutesOf.value)})`;
+
+// ---- auto-save: every change is saved ~1 s after the last edit (no Save button).
+const AUTO_SAVE_MS = 900;
+let autoTimer = null;
+let savedKey = '';
+let flashTimer = null;
+const snapshot = () => JSON.stringify(settings);
+function markSaved() {
+  clearTimeout(autoTimer);
+  autoTimer = null;
+  savedKey = snapshot();
+}
+function flash(text) {
+  settingsMsg.value = { tone: 'ok', text };
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => {
+    if (settingsMsg.value?.text === text) settingsMsg.value = null;
+  }, 2500);
+}
 
 async function loadSettings() {
+  settingsLoaded.value = false;
+  clearTimeout(autoTimer);
+  autoTimer = null;
   settingsMsg.value = null;
   try {
     applySettings(await api().getSettings(companyId.value));
@@ -103,23 +164,64 @@ async function loadSettings() {
   }
 }
 
-async function saveSettings() {
+// Saves the form now (plus patch, e.g. { enabled }). The form is not reloaded, so typing
+// is never overwritten.
+async function persist(patch = {}) {
+  clearTimeout(autoTimer);
+  autoTimer = null;
+  const id = companyId.value;
+  // Plain copy: reactive objects cannot cross the Electron bridge.
+  // Plain list too (a reactive array cannot cross the bridge either).
+  const saved = await api().saveSettings(id, { ...settings, ledgerGroups: [...settings.ledgerGroups], ...patch });
+  if (id === companyId.value) {
+    Object.assign(settings, patch);
+    savedKey = snapshot();
+    syncState.value = saved.syncState;
+  }
+  return saved;
+}
+
+watch(settings, () => {
+  if (snapshot() === savedKey) return;
+  clearTimeout(autoTimer);
+  autoTimer = setTimeout(autoSave, AUTO_SAVE_MS);
+});
+
+async function autoSave() {
+  if (snapshot() === savedKey) return;
   saving.value = true;
+  try {
+    await persist();
+    flash('Settings saved.');
+    loadPreview();
+  } catch (error) {
+    clearTimeout(flashTimer);
+    settingsMsg.value = { tone: 'bad', text: error.message };
+  } finally {
+    saving.value = false;
+  }
+}
+
+const toggling = ref(false);
+async function toggleCompany() {
+  const on = !settings.enabled;
+  if (!on && !window.confirm(`Turn Outstanding Reminders OFF for ${company.value?.name ?? 'this company'}? Nothing is synced or sent until it is on again.`)) return;
+  toggling.value = true;
+  clearTimeout(flashTimer);
   settingsMsg.value = null;
   try {
-    // Plain copy: reactive objects cannot cross the Electron bridge.
-    applySettings(await api().saveSettings(companyId.value, { ...settings }));
+    const saved = await persist({ enabled: on });
     settingsMsg.value = {
       tone: 'ok',
-      text: settings.enabled
-        ? `Settings saved. Tally is synced every ${syncHours.value} hour(s) (${settings.syncIntervalMin} min); reminders go every ${sendIntervalText()} per customer${settings.testMode ? ' — TEST MODE: only to your test number' : ''}.`
-        : 'Settings saved. Reminders are off for this company.',
+      text: on
+        ? `Outstanding Reminders is ON for this company${saved.testMode ? ' — TEST MODE: only to your test number' : ''}.`
+        : 'Outstanding Reminders is OFF for this company.',
     };
     loadPreview();
   } catch (error) {
     settingsMsg.value = { tone: 'bad', text: error.message };
   } finally {
-    saving.value = false;
+    toggling.value = false;
   }
 }
 
@@ -135,8 +237,10 @@ const busyLedger = ref(null);
 const openLedger = ref(null);
 const showAll = ref(false);
 
+const groupView = ref(''); // customers list: '' = all groups
 const rows = computed(() => {
-  const list = preview.value?.rows ?? [];
+  let list = preview.value?.rows ?? [];
+  if (groupView.value) list = list.filter((r) => (r.group ?? '') === groupView.value);
   return showAll.value ? list : list.filter((r) => r.qualifies || r.skipped);
 });
 
@@ -156,6 +260,7 @@ async function syncNow() {
   try {
     preview.value = await api().syncNow(companyId.value);
     syncState.value = preview.value.syncState;
+    refreshGroups(); // the sync also read the company's groups
     const s = preview.value.summary;
     previewMsg.value = { tone: 'ok', text: `Synced from Tally: ${s.customers} customer(s) with outstanding, ${s.qualifying} match the reminder settings.` };
   } catch (error) {
@@ -319,12 +424,108 @@ const day = (ms) => {
   return `${d.getUTCDate()}-${MONTHS[d.getUTCMonth()]}-${d.getUTCFullYear()}`;
 };
 const overdueText = (days) => (days === null || days === undefined ? '—' : days > 0 ? `${days} days overdue` : days === 0 ? 'Due today' : `Due in ${-days} days`);
+// ---------------------------------------------------------------- activity log
+// Everything Outstanding Reminders did, newest first: Tally syncs (how long, how many
+// customers), reminders sent / failed / skipped / waiting (time of Tally, PDF and WhatsApp)
+// and each request sent to Tally. Live (every 2 s) while open.
+const logOpen = ref(false);
+const logRows = ref([]);
+const logFilter = ref('all');
+const logDetail = ref(null);
+const logError = ref(null);
+let logTimer = null;
+const LOG_CLEARED_KEY = (id) => `wtc.or.logClearedAt.${id}`;
+const logClearedAt = ref(0);
+function readLogClearedAt() {
+  try {
+    logClearedAt.value = Number(localStorage.getItem(LOG_CLEARED_KEY(companyId.value))) || 0;
+  } catch {
+    logClearedAt.value = 0;
+  }
+}
+async function loadLog() {
+  if (!companyId.value) return;
+  try {
+    logRows.value = await api().activityLog(companyId.value);
+    logError.value = null;
+  } catch (error) {
+    logError.value = error.message;
+  }
+}
+function stopLogTimer() {
+  clearInterval(logTimer);
+  logTimer = null;
+}
+function toggleLog() {
+  logOpen.value = !logOpen.value;
+  stopLogTimer();
+  if (logOpen.value) {
+    readLogClearedAt();
+    loadLog();
+    logTimer = setInterval(loadLog, 2000);
+  }
+}
+async function clearLog() {
+  if (!window.confirm('Clear the activity log? It starts empty from now. The reminder log is not changed.')) return;
+  try {
+    await api().clearActivity(companyId.value);
+    logClearedAt.value = Date.now();
+    try {
+      localStorage.setItem(LOG_CLEARED_KEY(companyId.value), String(logClearedAt.value));
+    } catch {
+      // storage not available: cleared for this session only
+    }
+    logDetail.value = null;
+    loadLog();
+  } catch (error) {
+    logError.value = error.message;
+  }
+}
+const LOG_FILTERS = [
+  { value: 'all', label: 'All' },
+  { value: 'sync', label: 'Syncs' },
+  { value: 'reminder', label: 'Reminders' },
+  { value: 'tally', label: 'Tally requests' },
+];
+const SOURCE = { sync: 'Sync', reminder: 'Reminder', tally: 'Tally' };
+const RESULT = { ok: 'OK', running: 'Running…', wait: 'Waiting', idle: 'Info', error: 'Failed', timeout: 'Timed out', 'tally-error': 'Tally error' };
+const logVisible = computed(() => logRows.value.filter((r) => r.at >= logClearedAt.value));
+const logShown = computed(() => (logFilter.value === 'all' ? logVisible.value : logVisible.value.filter((r) => r.source === logFilter.value)));
+async function openLogRow(row) {
+  if (logDetail.value?.key === row.key) {
+    logDetail.value = null;
+    return;
+  }
+  if (!row.ref || !row.hasBody) {
+    logDetail.value = { key: row.key, row };
+    return;
+  }
+  try {
+    // Plain values: a Vue (reactive) object cannot cross the Electron bridge.
+    const full = await api().activityEntry({ kind: row.ref.kind, id: row.ref.id });
+    logDetail.value = { key: row.key, row, ...(full ?? { request: '', response: '(no longer kept)' }) };
+  } catch (error) {
+    logError.value = error.message;
+  }
+}
+const size = (bytes) => (bytes === null || bytes === undefined ? '' : bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(1)} MB`);
+const copyText = (text) => navigator.clipboard?.writeText(text ?? '');
+const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const took = (ms) => (ms === null || ms === undefined ? '—' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
+watch(companyId, () => {
+  logDetail.value = null;
+  readLogClearedAt();
+  if (logOpen.value) loadLog();
+});
+onBeforeUnmount(stopLogTimer);
 </script>
 
 <template>
   <header class="page-header">
-    <h1>Outstanding Reminders</h1>
-    <span class="muted">Customers' pending bills in Tally → payment reminder on WhatsApp</span>
+    <div>
+      <h1>Outstanding Reminders</h1>
+      <p class="muted page-sub">Customers' pending bills in Tally → payment reminder on WhatsApp.</p>
+    </div>
   </header>
 
   <section v-if="companies.length === 0" class="card empty">
@@ -341,18 +542,42 @@ const overdueText = (days) => (days === null || days === undefined ? '—' : day
     </div>
 
     <!-- ============================== SETTINGS ============================== -->
-    <section class="card">
-      <h2>Settings · {{ company?.name }}</h2>
-      <p v-if="settingsMsg" class="alert" :class="`alert--${settingsMsg.tone}`">{{ settingsMsg.text }}</p>
-
-      <form class="settings" @submit.prevent="saveSettings">
-        <label class="enable" :class="{ on: settings.enabled }">
-          <input v-model="settings.enabled" type="checkbox" />
-          <span>
-            <strong>Enable Outstanding Reminders</strong> for this company
-            <span class="help block">{{ settings.enabled ? 'On — Tally is synced and due reminders are sent automatically.' : 'Off — nothing is synced or sent automatically.' }}</span>
+    <section class="card company" :class="{ off: !settings.enabled }">
+      <header class="bar">
+        <div class="bar__title">
+          <h2>{{ company?.name }}</h2>
+          <span class="muted small">
+            <template v-if="companyNumber">Sends from <span class="mono">{{ numberLabel(companyNumber) }}</span></template>
+            <router-link v-else to="/whatsapp" class="warn-link">No WhatsApp number – connect one</router-link>
+            · Last sync: {{ time(syncState?.lastSyncAt) }}
           </span>
-        </label>
+        </div>
+        <button
+          type="button"
+          class="switch"
+          :class="{ on: settings.enabled, pending: !settingsLoaded }"
+          role="switch"
+          :aria-checked="settings.enabled"
+          :disabled="toggling"
+          @click="toggleCompany"
+        >
+          <span class="switch__knob" />
+          <span class="switch__text">{{ settings.enabled ? 'Company ON' : 'Company OFF' }}</span>
+        </button>
+      </header>
+
+      <p v-if="settingsMsg" class="alert msg" :class="`alert--${settingsMsg.tone}`">
+        {{ settingsMsg.text }}
+        <button type="button" class="msg__close" aria-label="Close" @click="settingsMsg = null">×</button>
+      </p>
+      <p v-if="!companyNumber" class="note note--connect">
+        <span>Connect a WhatsApp number for this company first.</span>
+      </p>
+      <p v-else-if="settingsLoaded && !settings.enabled" class="note note--connect">
+        <span>OFF: nothing is synced from Tally and no reminder is sent for this company.</span>
+      </p>
+
+      <form class="settings" @submit.prevent="autoSave">
 
         <!-- Schedule -->
         <fieldset class="group">
@@ -364,10 +589,7 @@ const overdueText = (days) => (days === null || days === undefined ? '—' : day
                 <input v-model.number="syncHours" type="number" min="0.02" max="24" step="any" class="num" required aria-label="Hours" />
                 <span>hours</span>
               </span>
-              <span class="help">
-                <template v-if="syncMinutesOf >= 1">= {{ syncMinutesOf }} minutes. </template>
-                Default 1 hour. Only reads Tally, never sends.
-              </span>
+              <span v-if="syncMinutesOf >= 1" class="help">= {{ syncMinutesOf }} minutes</span>
             </label>
 
             <div class="field">
@@ -376,14 +598,7 @@ const overdueText = (days) => (days === null || days === undefined ? '—' : day
                 <input v-model.number="sendDays" type="number" min="0.001" max="30" step="any" class="num" required aria-label="Days" />
                 <span>days</span>
               </span>
-              <span class="help">
-                <template v-if="sendMinutesOf >= 1">= {{ minutesText(sendMinutesOf) }}. </template>
-                <template v-else>Enter days, e.g. 1 or 0.5. </template>
-                Default 1 day.
-                <template v-if="sendMinutesOf >= 1 && sendMinutesOf < settings.syncIntervalMin">
-                  Tally is then read every {{ sendMinutesOf }} min, just before each reminder.
-                </template>
-              </span>
+              <span v-if="sendMinutesOf >= 1" class="help">= {{ minutesText(sendMinutesOf) }}</span>
             </div>
 
             <div class="field">
@@ -397,7 +612,6 @@ const overdueText = (days) => (days === null || days === undefined ? '—' : day
                   <option v-for="h in HOURS.slice(1)" :key="h" :value="h">{{ hourLabel(h) }}</option>
                 </select>
               </span>
-              <span class="help">Reminders due outside these hours wait for the next run inside them.</span>
             </div>
           </div>
         </fieldset>
@@ -414,7 +628,7 @@ const overdueText = (days) => (days === null || days === undefined ? '—' : day
                 <span>to</span>
                 <input v-model.number="settings.maxAmount" type="number" min="0" step="1" class="num wide-num" placeholder="Max" title="Maximum (0 = no limit)" />
               </span>
-              <span class="help">Reminder only when overdue is between these. Empty = no limit (all customers).</span>
+              <span class="help">Empty = no limit</span>
             </label>
 
             <label class="field">
@@ -423,67 +637,83 @@ const overdueText = (days) => (days === null || days === undefined ? '—' : day
                 <input v-model.number="settings.minOverdueDays" type="number" min="0" max="3650" class="num" required />
                 <span>days</span>
               </span>
-              <span class="help">Reminder starts this many days after the bill's due date. 0 = from the next day.</span>
+              <span class="help">After the due date · 0 = from the next day</span>
             </label>
+          </div>
 
-            <div class="field">
-              <span class="label">Customer's number</span>
-              <span class="info">The <strong>mobile number in the customer's ledger</strong> in Tally. Customers without one are skipped.</span>
+          <div class="field groups-field">
+            <span class="label">Tally groups</span>
+            <div class="choices">
+              <label class="choice" :class="{ on: groupMode === 'all' }">
+                <input type="radio" :checked="groupMode === 'all'" @change="setGroupMode('all')" />
+                <span><strong>All groups</strong><span class="help block">Every customer under Sundry Debtors</span></span>
+              </label>
+              <label class="choice" :class="{ on: groupMode === 'some' }">
+                <input type="radio" :checked="groupMode === 'some'" @change="setGroupMode('some')" />
+                <span><strong>Only selected groups</strong><span class="help block">Reminders go only to customers of these groups</span></span>
+              </label>
             </div>
+            <template v-if="groupMode === 'some'">
+              <p v-if="!groups.length" class="help">The groups appear after the first sync. Click <strong>Sync now</strong> below.</p>
+              <div v-else class="group-list">
+                <label
+                  v-for="g in groups"
+                  :key="g.name"
+                  class="group-item"
+                  :class="{ on: groupChosen(g.name) || groupImplied(g) }"
+                  :style="{ paddingLeft: `${10 + g.depth * 20}px` }"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="groupChosen(g.name) || groupImplied(g)"
+                    :disabled="groupImplied(g)"
+                    @change="toggleGroup(g.name, $event.target.checked)"
+                  />
+                  <span>{{ g.name }}</span>
+                  <span class="muted small">{{ g.customers ? `${g.customers} owe` : '' }}</span>
+                </label>
+              </div>
+              <span v-if="groups.length && !settings.ledgerGroups.length" class="help warn">Tick at least one group. Until then reminders go to all groups.</span>
+              <span v-if="missingGroups.length" class="help warn">Not in Tally any more: {{ missingGroups.join(', ') }}. <button type="button" class="link" @click="settings.ledgerGroups = settings.ledgerGroups.filter((g) => !missingGroups.includes(g))">Remove</button></span>
+              <span v-if="groups.length" class="help">A ticked group includes its sub-groups.</span>
+            </template>
           </div>
         </fieldset>
 
         <!-- Message -->
         <fieldset class="group">
           <legend>Message &amp; sending</legend>
-          <div class="cols">
-            <label class="field">
-              <span class="label">Send reminders from</span>
-              <input :value="companyNumber ? numberLabel(companyNumber) : 'No WhatsApp number'" class="full" readonly disabled />
-              <span v-if="!companyNumber" class="help warn">
-                No WhatsApp number linked to this company. <router-link to="/whatsapp">Connect WhatsApp</router-link>
-              </span>
-            </label>
-
-            <div class="field span2">
+          <div class="field">
               <span class="label">Message shows</span>
               <div class="choices">
                 <label class="choice" :class="{ on: settings.mode === 'billwise' }">
                   <input v-model="settings.mode" type="radio" value="billwise" />
-                  <span><strong>Bill-wise</strong><span class="help block">Each overdue bill with its voucher: type, no., date, items</span></span>
+                  <span><strong>Bill-wise</strong><span class="help block">Each overdue bill with its details</span></span>
                 </label>
                 <label class="choice" :class="{ on: settings.mode === 'ledger' }">
                   <input v-model="settings.mode" type="radio" value="ledger" />
-                  <span><strong>Ledger-wise</strong><span class="help block">Ledger balance with the overdue entries</span></span>
+                  <span><strong>Ledger-wise</strong><span class="help block">Ledger balance with overdue entries</span></span>
                 </label>
               </div>
               <label v-if="settings.mode === 'ledger'" class="check pdf-check">
                 <input v-model="settings.attachPdf" type="checkbox" />
-                <span>
-                  <strong>Attach bill PDF</strong> — add the Tally print of each overdue bill
-                  <span class="help block">Paid bills are skipped. Part-paid bills show only the balance due. If no PDF can be made, the text is sent.</span>
-                </span>
+                <span><strong>Attach bill PDF</strong> — Tally print of each overdue bill</span>
               </label>
               <label v-if="settings.mode === 'billwise'" class="check pdf-check">
                 <input v-model="settings.attachPdf" type="checkbox" />
-                <span>
-                  <strong>Attach bill PDF</strong> — the reminder goes as one message: a PDF of the customer's due bills (Tally's invoice print, one bill per page) with the reminder text under it
-                  <span class="help block">Up to 10 bills in the PDF. Bills without an invoice in Tally (e.g. opening balances) are only listed in the text. If no PDF can be made, the reminder goes as text.</span>
-                </span>
+                <span><strong>Attach bill PDF</strong> — due bills in one PDF (up to 10)</span>
               </label>
-            </div>
           </div>
 
           <div class="test-box" :class="{ on: settings.testMode }">
             <label class="check">
               <input v-model="settings.testMode" type="checkbox" />
-              <span><strong>Test mode</strong> — send every reminder to my test number instead of the customer</span>
+              <span><strong>Test mode</strong> — send reminders only to my test number</span>
             </label>
             <label v-if="settings.testMode" class="unit-row">
               <span>Test number</span>
               <input v-model="settings.testNumber" type="tel" placeholder="+91 98765 43210" class="tel" />
             </label>
-            <span class="help">Keep this on until the messages look right, then turn it off to send to customers.</span>
           </div>
 
           <label class="field">
@@ -494,17 +724,14 @@ const overdueText = (days) => (days === null || days === undefined ? '—' : day
               maxlength="1000"
               placeholder="Dear {party},&#10;&#10;This is a payment reminder from *{company}*.&#10;&#10;{bills}&#10;&#10;*Total due: {amount}*&#10;&#10;Kindly arrange the payment at the earliest.&#10;Please ignore if already paid."
             ></textarea>
-            <span class="help">
-              Empty = the standard message. Placeholders: {party} {company} {amount} (overdue) {total} (all outstanding) {days} {count} {bills}.
-              {bills} = the overdue bills (bill-wise) or the ledger balance with its overdue entries (ledger-wise). *text* shows in bold on WhatsApp.
-            </span>
+            <span class="help">Empty = standard message · {party} {company} {amount} {total} {days} {count} {bills} · *bold*</span>
           </label>
         </fieldset>
 
         <div class="footer">
-          <button type="submit" class="btn btn--primary" :disabled="saving">{{ saving ? 'Saving…' : 'Save settings' }}</button>
           <span class="muted small">
-            Last sync: {{ time(syncState?.lastSyncAt) }} · Last reminder sent: {{ time(syncState?.lastSendAt) }}
+            <template v-if="saving">Saving… · </template>
+            Last reminder sent: {{ time(syncState?.lastSendAt) }}
             <template v-if="syncState?.sendNote"><br />{{ syncState.sendNote }}</template>
           </span>
         </div>
@@ -516,11 +743,8 @@ const overdueText = (days) => (days === null || days === undefined ? '—' : day
     <section class="card">
       <div class="head">
         <h2>Customers with outstanding · {{ company?.name }}</h2>
-        <button type="button" class="btn" :disabled="syncing" @click="syncNow">{{ syncing ? 'Reading Tally…' : 'Sync now' }}</button>
+        <button type="button" class="btn" :disabled="syncing" @click="syncNow">{{ syncing ? 'Syncing (Action Queue)…' : 'Sync now' }}</button>
       </div>
-      <p class="muted small">
-        From the last sync ({{ time(preview?.syncState?.lastSyncAt) }}). "Sync now" only reads Tally — nothing is sent.
-      </p>
       <p v-if="previewMsg" class="alert" :class="`alert--${previewMsg.tone}`">{{ previewMsg.text }}</p>
 
       <div v-if="preview?.summary?.customers" class="stats">
@@ -531,10 +755,16 @@ const overdueText = (days) => (days === null || days === undefined ? '—' : day
         <div><span class="stat" :class="{ warn: preview.summary.noMobile }">{{ preview.summary.noMobile }}</span><span class="sub">no mobile in ledger</span></div>
       </div>
 
-      <label v-if="preview?.rows?.length" class="check show-all">
-        <input v-model="showAll" type="checkbox" />
-        <span>Show all customers with outstanding (not only those who get a reminder)</span>
-      </label>
+      <div v-if="preview?.rows?.length" class="list-tools">
+        <label class="check show-all">
+          <input v-model="showAll" type="checkbox" />
+          <span>Show all customers with outstanding (not only those who get a reminder)</span>
+        </label>
+        <select v-if="groups.length" v-model="groupView" aria-label="Group">
+          <option value="">All groups</option>
+          <option v-for="g in groups" :key="g.name" :value="g.name">{{ '  '.repeat(g.depth) + g.name }}</option>
+        </select>
+      </div>
 
       <p v-if="!preview?.syncState?.lastSyncAt" class="muted empty-rules">Not synced yet. Click <strong>Sync now</strong> to read the outstanding from Tally.</p>
       <p v-else-if="rows.length === 0" class="muted empty-rules">
@@ -558,7 +788,7 @@ const overdueText = (days) => (days === null || days === undefined ? '—' : day
             <template v-for="r in rows" :key="r.ledger">
               <tr class="row" :class="{ open: openLedger === r.ledger, off: r.skipped }" tabindex="0"
                 @click="openLedger = openLedger === r.ledger ? null : r.ledger" @keydown.enter="openLedger = openLedger === r.ledger ? null : r.ledger">
-                <td><strong>{{ r.ledger }}</strong></td>
+                <td><strong>{{ r.ledger }}</strong><div v-if="r.group" class="sub">{{ r.group }}</div></td>
                 <td class="nowrap">
                   <template v-if="r.phone">+{{ r.phone }}</template>
                   <span v-else class="warn-text">{{ r.mobile ? `Invalid: ${r.mobile}` : 'None' }}</span>
@@ -713,10 +943,349 @@ const overdueText = (days) => (days === null || days === undefined ? '—' : day
         </div>
       </nav>
     </section>
+
+    <!-- ============================== ACTIVITY LOG ============================== -->
+    <section class="card log-card">
+      <div class="head">
+        <button type="button" class="log-toggle" :aria-expanded="logOpen" @click="toggleLog">
+          <svg class="log-toggle__chevron" :class="{ open: logOpen }" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
+          <h2>Activity log · {{ company?.name }}</h2>
+        </button>
+        <span v-if="logOpen" class="log-actions">
+          <span class="muted small">Live · {{ logShown.length }} entr{{ logShown.length === 1 ? 'y' : 'ies' }}</span>
+          <button type="button" class="btn btn--sm btn--danger-line" :disabled="!logVisible.length" @click="clearLog">Clear logs</button>
+        </span>
+      </div>
+      <p class="muted small">Tally syncs and how long they took, reminders sent / failed / skipped, and each request to Tally. Click a row for details.</p>
+
+      <template v-if="logOpen">
+        <div class="log-filters">
+          <button
+            v-for="f in LOG_FILTERS"
+            :key="f.value"
+            type="button"
+            class="log-chip"
+            :class="{ on: logFilter === f.value }"
+            @click="logFilter = f.value"
+          >
+            {{ f.label }}
+          </button>
+        </div>
+        <p v-if="logError" class="alert alert--bad">{{ logError }}</p>
+        <p v-if="!logShown.length" class="muted small">Nothing yet. Click Sync now, or wait for the next scheduled sync.</p>
+        <div v-else class="table-wrap">
+          <table class="table log-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>What happened</th>
+                <th>Took</th>
+                <th>Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="row in logShown" :key="row.key">
+                <tr class="log-row" :class="{ open: logDetail?.key === row.key }" @click="openLogRow(row)">
+                  <td class="mono">{{ clock(row.at) }}<div class="muted small">{{ new Date(row.at).toLocaleDateString() }}</div></td>
+                  <td>
+                    <span class="log-src" :class="`log-src--${row.source}`">{{ SOURCE[row.source] ?? row.source }}</span>
+                    <strong>{{ row.title }}</strong>
+                    <div class="muted small log-lines" :class="{ mono: row.source === 'tally' }">{{ row.detail }}</div>
+                  </td>
+                  <td class="mono" :class="{ slow: row.ms >= 10000 }">{{ took(row.ms) }}</td>
+                  <td>
+                    <span class="log-badge" :class="`log-badge--${row.status}`">{{ RESULT[row.status] ?? row.status }}</span>
+                    <div v-if="row.result || row.bytes" class="muted small">{{ row.result }}<template v-if="row.bytes !== null && row.bytes !== undefined"> · {{ size(row.bytes) }}</template></div>
+                  </td>
+                </tr>
+
+                <!-- details -->
+                <tr v-if="logDetail?.key === row.key" class="log-detail">
+                  <td colspan="4">
+                    <div class="log-meta">
+                      <span><span class="muted">When:</span> {{ new Date(row.at).toLocaleString() }}</span>
+                      <template v-if="row.source === 'tally'">
+                        <span v-if="logDetail.url"><span class="muted">Address:</span> <span class="mono">{{ logDetail.url }}</span></span>
+                        <span v-if="logDetail.company"><span class="muted">Company:</span> {{ logDetail.company }}</span>
+                        <span v-if="logDetail.filter"><span class="muted">Filter:</span> <span class="mono">{{ logDetail.filter }}</span></span>
+                      </template>
+                    </div>
+                    <div v-if="row.source === 'tally' && row.hasBody" class="log-xml">
+                      <div>
+                        <div class="log-xml__head">
+                          <strong>Request sent to Tally</strong>
+                          <button type="button" class="btn btn--sm btn--link" @click.stop="copyText(logDetail.request)">Copy</button>
+                        </div>
+                        <pre>{{ logDetail.request || '(no body: a plain check that Tally is running)' }}</pre>
+                      </div>
+                      <div>
+                        <div class="log-xml__head">
+                          <strong>Tally's answer</strong>
+                          <button type="button" class="btn btn--sm btn--link" @click.stop="copyText(logDetail.response)">Copy</button>
+                        </div>
+                        <pre>{{ logDetail.response || logDetail.error || (row.status === 'running' ? 'Waiting…' : '(nothing)') }}</pre>
+                      </div>
+                    </div>
+                    <template v-else>
+                      <pre v-if="row.detail" class="log-text">{{ row.detail }}</pre>
+                      <template v-if="row.hasBody && logDetail.response">
+                        <div class="log-xml__head">
+                          <strong>Message sent</strong>
+                          <button type="button" class="btn btn--sm btn--link" @click.stop="copyText(logDetail.response)">Copy</button>
+                        </div>
+                        <pre class="log-text">{{ logDetail.response }}</pre>
+                      </template>
+                      <p v-if="!row.detail && !row.hasBody" class="muted small">No text.</p>
+                    </template>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+      </template>
+    </section>
   </template>
 </template>
 
 <style scoped>
+/* ---- Tally groups */
+.groups-field {
+  margin-top: 14px;
+}
+.group-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: 4px 0;
+}
+.group-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+.group-item:hover {
+  background: var(--bg);
+}
+.group-item.on span:first-of-type {
+  font-weight: 600;
+}
+.group-item input {
+  accent-color: var(--accent);
+}
+.group-item .small {
+  margin-left: auto;
+}
+.list-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+/* ---- activity log (as in Voucher with AI) */
+.card.log-card {
+  padding: 18px 22px;
+}
+.log-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+.log-toggle h2 {
+  margin: 0;
+}
+.log-toggle__chevron {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  transition: transform 0.15s;
+}
+.log-toggle__chevron.open {
+  transform: rotate(90deg);
+}
+.log-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.btn--danger-line {
+  border-color: var(--bad);
+  color: var(--bad);
+  background: transparent;
+}
+.btn--danger-line:not(:disabled):hover {
+  background: var(--bad-bg, #fdecec);
+}
+.log-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 10px;
+}
+.log-chip {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.log-chip.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.log-src {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  background: var(--idle-bg);
+  color: var(--muted);
+  vertical-align: 1px;
+}
+.log-src--tally {
+  background: #e8effa;
+  color: #2a67b1;
+}
+.log-src--sync {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.log-src--reminder {
+  background: #fff4e0;
+  color: #9a5b00;
+}
+.log-text {
+  margin: 0;
+  padding: 10px;
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.log-table td {
+  vertical-align: top;
+}
+.log-row {
+  cursor: pointer;
+}
+.log-row:hover td,
+.log-row.open td {
+  background: var(--idle-bg);
+}
+.log-table .slow {
+  color: var(--bad);
+  font-weight: 700;
+}
+.log-badge {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--idle-bg);
+  color: var(--muted);
+}
+.log-badge--ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.log-badge--wait,
+.log-badge--running {
+  background: #fff4e0;
+  color: #9a5b00;
+}
+.log-badge--error,
+.log-badge--timeout,
+.log-badge--tally-error {
+  background: var(--bad-bg, #fdecec);
+  color: var(--bad);
+}
+.log-detail td {
+  background: var(--bg);
+}
+.log-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  font-size: 12.5px;
+  margin-bottom: 8px;
+}
+.log-xml {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.log-xml__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  margin-bottom: 4px;
+}
+.log-xml pre {
+  margin: 0;
+  max-height: 320px;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+@media (max-width: 800px) {
+  .log-xml {
+    grid-template-columns: 1fr;
+  }
+}
+.btn--link {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  padding-left: 6px;
+  padding-right: 6px;
+}
+.btn--link:not(:disabled):hover {
+  color: var(--fg);
+  text-decoration: underline;
+}
+.btn--link:disabled {
+  background: transparent;
+  border-color: transparent;
+}
+.log-lines {
+  white-space: pre-line;
+}
 /* ---- company dropdown */
 .company-pick {
   display: flex;
@@ -741,25 +1310,118 @@ const overdueText = (days) => (days === null || days === undefined ? '—' : day
   gap: 16px;
   margin-top: 6px;
 }
-.enable {
+.page-sub {
+  margin: 2px 0 0;
+  font-size: 13px;
+}
+/* ---- company card: title bar with the ON/OFF switch (as in Master with AI) */
+.card.company {
+  padding: 0;
+  overflow: hidden;
+}
+.card.company .settings {
+  margin-top: 0;
+  padding: 16px 20px 20px;
+}
+.bar {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 12px;
-  padding: 12px 14px;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.bar__title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.bar__title h2 {
+  margin: 0;
+  font-size: 15px;
+}
+.warn-link {
+  color: var(--warn);
+  font-weight: 600;
+}
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   border: 1px solid var(--line);
+  background: var(--idle-bg);
+  border-radius: 999px;
+  padding: 3px 12px 3px 3px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.switch:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.switch__knob {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: transform 0.15s;
+}
+.switch.pending {
+  visibility: hidden;
+}
+.switch.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.msg {
+  margin: 16px 20px 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
   border-radius: 10px;
-  font-size: 14px;
+}
+.msg__close {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
   cursor: pointer;
 }
-.enable.on {
-  border-color: var(--ok);
-  background: var(--ok-bg);
+.msg__close:hover {
+  background: color-mix(in srgb, currentColor 12%, transparent);
 }
-.enable input {
-  margin-top: 2px;
-  width: 18px;
-  height: 18px;
-  accent-color: var(--accent);
+.note--connect {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 20px 0;
+  padding: 12px 16px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--warn);
+  background: var(--warn-bg);
+  border: 1px solid color-mix(in srgb, var(--warn) 25%, transparent);
+  border-radius: 10px;
 }
 .block {
   display: block;
@@ -907,13 +1569,26 @@ const overdueText = (days) => (days === null || days === undefined ? '—' : day
   padding: 0 4px;
   color: var(--muted);
 }
-.empty {
+.card.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 36px 24px;
   text-align: center;
-  padding: 32px;
+  overflow: visible;
 }
-.empty .btn {
-  display: inline-block;
-  margin-top: 10px;
+.card.empty p {
+  margin: 0;
+  font-size: 14px;
+  color: var(--muted);
+}
+.card.empty .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 9px 20px;
   text-decoration: none;
 }
 .tabs {

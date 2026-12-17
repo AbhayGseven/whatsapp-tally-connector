@@ -36,7 +36,13 @@ import * as store from './store.js';
 
 const minutes = (n) => (n === 1 ? 'minute' : `${n} minutes`);
 
-export class WaitError extends Error {}
+// retryAt (optional): try again at this time instead of after "waitRetryMinutes".
+export class WaitError extends Error {
+  constructor(message, { retryAt = null } = {}) {
+    super(message);
+    this.retryAt = Number.isFinite(retryAt) ? retryAt : null;
+  }
+}
 export class PermanentError extends Error {}
 export class QueueError extends Error {}
 
@@ -200,13 +206,18 @@ export class ActionQueue extends EventEmitter {
   // again after it Failed - the user presses Retry (or fixes the cause) instead.
   // fairKey: whose turn it is among normal jobs (the WhatsApp API passes 'key:<api key id>';
   // default: the feature).
-  enqueue({ kind, companyId = null, feature = null, title, payload = {}, dedupeKey = null, replace = false, skipIfFailed = false, fairKey = null }) {
+  // runBy (optional): the same action already waiting is moved up to run no later than this.
+  enqueue({ kind, companyId = null, feature = null, title, payload = {}, dedupeKey = null, replace = false, skipIfFailed = false, fairKey = null, runBy = null }) {
     const def = this.#handlers.get(kind);
     if (!def) throw new QueueError(`Unknown action: ${kind}.`);
     const now = this.#now();
     const existing = store.activeByKey(dedupeKey);
     if (existing) {
       if (replace && existing.status === 'pending') store.replacePayload(existing.id, payload, title ?? existing.title, now);
+      if (Number.isFinite(runBy) && existing.status === 'pending' && existing.nextAttemptAt && existing.nextAttemptAt > runBy) {
+        store.updateJob(existing.id, { nextAttemptAt: Math.max(runBy, now) }, now);
+        this.#changed();
+      }
       return existing;
     }
     if (skipIfFailed && dedupeKey) {
@@ -462,7 +473,8 @@ export class ActionQueue extends EventEmitter {
         store.updateJob(job.id, { status: 'pending', attempts: job.attempts }, this.#now());
         const text = errorText(error);
         // Same reason as before -> not logged again.
-        this.#wait({ ...latest, waitReason: job.waitReason }, error instanceof WaitError ? text : `Connection problem: ${text}`, this.#now() + this.#waitMs());
+        const until = error instanceof WaitError && error.retryAt !== null ? error.retryAt : this.#now() + this.#waitMs();
+        this.#wait({ ...latest, waitReason: job.waitReason }, error instanceof WaitError ? text : `Connection problem: ${text}`, until);
         return;
       }
       this.#fail({ ...latest, attempts }, errorText(error), {

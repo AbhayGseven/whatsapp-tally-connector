@@ -21,7 +21,17 @@ export const DEFAULT_SETTINGS = Object.freeze({
   sendFromHour: 9,
   sendToHour: 21,
   attachPdf: true, // bill-wise: send each overdue bill's Tally invoice print too
+  ledgerGroups: null, // Tally groups whose customers get reminders (null = all groups)
 });
+
+const jsonList = (text) => {
+  try {
+    const v = JSON.parse(text);
+    return Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+};
 
 function mapSettings(row) {
   if (!row) return { ...DEFAULT_SETTINGS };
@@ -40,6 +50,7 @@ function mapSettings(row) {
     sendFromHour: row.send_from_hour,
     sendToHour: row.send_to_hour,
     attachPdf: row.attach_pdf !== 0,
+    ledgerGroups: row.ledger_groups ? jsonList(row.ledger_groups) : null,
   };
 }
 
@@ -52,17 +63,18 @@ export function saveSettings(companyId, patch) {
   db()
     .prepare(
       `INSERT INTO or_settings (company_id, enabled, sync_interval_min, send_interval_hours, min_amount, max_amount, min_overdue_days, mode,
-         sender_session_id, message_template, test_mode, test_number, send_from_hour, send_to_hour, attach_pdf, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         sender_session_id, message_template, test_mode, test_number, send_from_hour, send_to_hour, attach_pdf, ledger_groups, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (company_id) DO UPDATE SET enabled = excluded.enabled, sync_interval_min = excluded.sync_interval_min,
          send_interval_hours = excluded.send_interval_hours, min_amount = excluded.min_amount, max_amount = excluded.max_amount, min_overdue_days = excluded.min_overdue_days,
          mode = excluded.mode, sender_session_id = excluded.sender_session_id, message_template = excluded.message_template,
          test_mode = excluded.test_mode, test_number = excluded.test_number, send_from_hour = excluded.send_from_hour,
-         send_to_hour = excluded.send_to_hour, attach_pdf = excluded.attach_pdf, updated_at = excluded.updated_at`,
+         send_to_hour = excluded.send_to_hour, attach_pdf = excluded.attach_pdf, ledger_groups = excluded.ledger_groups, updated_at = excluded.updated_at`,
     )
     .run(
       companyId, s.enabled ? 1 : 0, s.syncIntervalMin, s.sendIntervalHours, s.minAmount, s.maxAmount ?? 0, s.minOverdueDays, s.mode === 'ledger' ? 'total' : s.mode,
-      s.senderSessionId ?? null, s.messageTemplate ?? null, s.testMode ? 1 : 0, s.testNumber ?? null, s.sendFromHour, s.sendToHour, s.attachPdf === false ? 0 : 1, now(),
+      s.senderSessionId ?? null, s.messageTemplate ?? null, s.testMode ? 1 : 0, s.testNumber ?? null, s.sendFromHour, s.sendToHour, s.attachPdf === false ? 0 : 1,
+      Array.isArray(s.ledgerGroups) && s.ledgerGroups.length ? JSON.stringify(s.ledgerGroups) : null, now(),
     );
   return getSettings(companyId);
 }
@@ -81,6 +93,17 @@ export function getSyncState(companyId) {
     lastError: row?.last_error ?? null,
     sendNote: row?.send_note ?? null,
   };
+}
+
+// The company's groups under Sundry Debtors from the last sync: [{ name, parent }].
+export function getDebtorGroups(companyId) {
+  const row = db().prepare('SELECT debtor_groups FROM or_sync_state WHERE company_id = ?').get(companyId);
+  return (row?.debtor_groups ? jsonList(row.debtor_groups) : null) ?? [];
+}
+
+export function saveDebtorGroups(companyId, groups) {
+  db().prepare('INSERT INTO or_sync_state (company_id) VALUES (?) ON CONFLICT (company_id) DO NOTHING').run(companyId);
+  db().prepare('UPDATE or_sync_state SET debtor_groups = ? WHERE company_id = ?').run(JSON.stringify(groups ?? []), companyId);
 }
 
 export function saveSyncState(companyId, patch) {
@@ -103,11 +126,11 @@ export function replaceParties(companyId, evaluations, syncedAt = now()) {
   try {
     d.prepare('DELETE FROM or_parties WHERE company_id = ?').run(companyId);
     const insert = d.prepare(
-      `INSERT INTO or_parties (company_id, ledger, mobile_raw, phone, total, overdue_amount, max_overdue_days, bills, synced_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO or_parties (company_id, ledger, ledger_group, mobile_raw, phone, total, overdue_amount, max_overdue_days, bills, synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (const e of evaluations) {
-      insert.run(companyId, e.ledger, e.mobileRaw, e.phone, e.total, e.overdueAmount, e.maxOverdueDays, JSON.stringify(e.bills), syncedAt);
+      insert.run(companyId, e.ledger, e.group ?? null, e.mobileRaw, e.phone, e.total, e.overdueAmount, e.maxOverdueDays, JSON.stringify(e.bills), syncedAt);
     }
     d.exec('COMMIT');
   } catch (error) {
@@ -122,6 +145,7 @@ export function listParties(companyId) {
     .all(companyId)
     .map((r) => ({
       ledger: r.ledger,
+      group: r.ledger_group ?? null,
       mobile: r.mobile_raw,
       total: r.total,
       bills: JSON.parse(r.bills).map(({ overdueDays, ...b }) => b), // overdue days are worked out again for today

@@ -382,3 +382,55 @@ test('settings: Tally requests every N minutes (default 1, 1 to 60)', () => {
   assert.throws(() => q.saveSettings({ tallyRequestsEveryMin: 61 }), /Tally requests: every/);
   q.saveSettings({ tallyRequestsEveryMin: 1 });
 });
+
+test('WaitError with retryAt: tried again at that time; without it after "waitRetryMinutes" (unchanged)', async () => {
+  const q = makeQueue();
+  const runs = { exact: 0, plain: 0 };
+  let readyAt = null;
+  q.register('t.exact', {
+    lane: 'incoming',
+    run: () => {
+      runs.exact += 1;
+      if (clock < readyAt) throw new WaitError('Not yet', { retryAt: readyAt });
+      return 'read';
+    },
+  });
+  q.register('t.plain', {
+    lane: 'incoming',
+    run: () => {
+      runs.plain += 1;
+      if (runs.plain === 1) throw new WaitError('Not yet');
+      return 'ok';
+    },
+  });
+  readyAt = clock + 5_000;
+  const exact = q.enqueue({ kind: 't.exact', title: 'exact', payload: {} });
+  const plain = q.enqueue({ kind: 't.plain', title: 'plain', payload: {} });
+  await q.tick();
+  assert.equal(q.get(exact.id).nextAttemptAt, readyAt);
+  advance(5_000);
+  await q.tick();
+  assert.equal(q.get(exact.id).status, 'done', 'run at retryAt, not after a minute');
+  assert.equal(q.get(plain.id).status, 'pending', 'no retryAt: still the usual 1 minute');
+  advance(56_000);
+  await q.tick();
+  assert.equal(q.get(plain.id).status, 'done');
+});
+
+test('runBy: the same waiting action is moved up, never later', async () => {
+  const q = makeQueue();
+  let readyAt = clock + 30_000;
+  q.register('t.read', { lane: 'incoming', run: () => { if (clock < readyAt) throw new WaitError('Not yet', { retryAt: readyAt }); return 'read'; } });
+  const job = q.enqueue({ kind: 't.read', title: 'read', payload: {}, dedupeKey: 'k' });
+  await q.tick();
+  assert.equal(q.get(job.id).nextAttemptAt, readyAt);
+  q.enqueue({ kind: 't.read', title: 'read', payload: {}, dedupeKey: 'k', runBy: clock + 60_000 });
+  assert.equal(q.get(job.id).nextAttemptAt, readyAt, 'not moved later');
+  readyAt = clock + 5_000;
+  const again = q.enqueue({ kind: 't.read', title: 'read', payload: {}, dedupeKey: 'k', runBy: readyAt });
+  assert.equal(again.id, job.id, 'still one job');
+  assert.equal(q.get(job.id).nextAttemptAt, readyAt);
+  advance(5_000);
+  await q.tick();
+  assert.equal(q.get(job.id).status, 'done');
+});

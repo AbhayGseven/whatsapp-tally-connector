@@ -13,12 +13,12 @@ let clock = new Date(2026, 5, 30, 11, 0, 0).getTime(); // 30-Jun-2026 11:00 loca
 const advance = (ms) => (clock += ms);
 
 // ---------------------------------------------------------------- fake Tally
-const tally = { up: true, open: ['Test'], ledgers: [], bills: new Map(), requests: [] };
+const tally = { up: true, open: ['Test'], ledgers: [], bills: new Map(), requests: [], groups: [] };
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
-function setCustomer(name, { mobile = null, billWise = true, bills = [] }) {
+function setCustomer(name, { mobile = null, billWise = true, bills = [], group = 'Sundry Debtors' }) {
   tally.ledgers = tally.ledgers.filter((l) => l.name !== name);
   const total = bills.reduce((s, b) => s + b.amount, 0);
-  tally.ledgers.push({ name, mobile, billWise, closing: -total });
+  tally.ledgers.push({ name, mobile, billWise, closing: -total, group });
   tally.bills.set(name, bills);
 }
 const tallyClient = {
@@ -31,9 +31,13 @@ const tallyClient = {
     const company = body.match(/<SVCURRENTCOMPANY>([^<]*)<\/SVCURRENTCOMPANY>/)[1];
     tally.requests.push({ company, id: body.match(/<ID>([^<]+)<\/ID>/)[1] });
     if (!tally.open.includes(company)) throw new Error(`Tally would block: ${company} is not open`);
+    if (body.includes('<ID>WATCDebtorGroups</ID>')) {
+      const xml = tally.groups.map((g) => `<GROUP NAME="${esc(g.name)}"><PARENT>${esc(g.parent)}</PARENT></GROUP>`).join('');
+      return `<ENVELOPE><BODY><DATA><COLLECTION>${xml}</COLLECTION></DATA></BODY></ENVELOPE>`;
+    }
     if (body.includes('<ID>WATCDebtors</ID>')) {
       const xml = tally.ledgers
-        .map((l) => `<LEDGER NAME="${esc(l.name)}"><PARENT>Sundry Debtors</PARENT>${l.mobile ? `<LEDGERMOBILE>${l.mobile}</LEDGERMOBILE>` : ''}
+        .map((l) => `<LEDGER NAME="${esc(l.name)}"><PARENT>${esc(l.group)}</PARENT>${l.mobile ? `<LEDGERMOBILE>${l.mobile}</LEDGERMOBILE>` : ''}
           <ISBILLWISEON>${l.billWise ? 'Yes' : 'No'}</ISBILLWISEON><CLOSINGBALANCE>${l.closing ? l.closing.toFixed(2) : ''}</CLOSINGBALANCE></LEDGER>`)
         .join('');
       return `<ENVELOPE><BODY><DESC><CMPINFO><LEDGER>9</LEDGER></CMPINFO></DESC><DATA><COLLECTION>${xml}</COLLECTION></DATA></BODY></ENVELOPE>`;
@@ -95,6 +99,7 @@ beforeEach(() => {
   tally.ledgers = [];
   tally.bills = new Map();
   tally.requests = [];
+  tally.groups = [];
   connected = true;
   setCustomer('ABC Traders', {
     mobile: '98765 43210',
@@ -396,6 +401,40 @@ test('bill-wise + "Attach bill PDF": ONE message - a PDF of the due bills with t
   save({ mode: 'billwise' });
 });
 
+test('Tally hangs on an invoice print (e.g. an "Error in TDL" box): PDFs pause 30 min, reminders go as text', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  let calls = 0;
+  const tallyPdf = {
+    exportMany: async (_config, _company, vouchers) => {
+      calls += 1;
+      return { file: null, results: vouchers.map(() => ({ ok: false, error: 'Tally did not answer at http://localhost:9000 within 120 s.' })) };
+    },
+  };
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'or-hang-'));
+  const svc2 = new OutstandingReminderService();
+  svc2.init({ tallyClient, getTallyConfig: () => ({ host: 'localhost', port: 9000 }), whatsapp, now: () => clock, sendGapMs: 0, tallyPdf, dataDir, start: false });
+  save({ enabled: true, testMode: false, minAmount: 0, minOverdueDays: 0, mode: 'billwise', attachPdf: true, sendIntervalHours: 24, senderSessionId: 'acc1' });
+  setCustomer('Hang Party', { mobile: '9855555555', bills: [{ ref: 'Inv 301', date: '20260401', amount: 1000, masterId: 701 }] });
+  const b1 = sent.length;
+  const r1 = await svc2.sendNow('c1', 'Hang Party');
+  assert.equal(r1.status, 'SENT', 'the reminder still goes');
+  assert.deepEqual(sent.slice(b1).map((m) => m.isPdf), [false], 'as text');
+  assert.equal(calls, 1);
+  assert.ok(svc2.activityLog('c1').some((row) => row.title === 'Invoice PDF paused'), 'a note in the activity log');
+
+  // Within 30 min: Tally is not asked for the print again.
+  advance(25 * HOUR);
+  const r2 = await svc2.sendNow('c1', 'Hang Party');
+  assert.equal(calls, 2, 'a day later the pause is over: asked again');
+  clock += 10 * 60_000;
+  const r3 = await svc2.sendNow('c1', 'Hang Party');
+  assert.equal(calls, 2, 'paused: not asked');
+  assert.match(r3.bills[0].pdfError, /^PDF paused till /);
+  assert.equal(r2.status, 'SENT');
+});
+
 test('ledger-wise + PDF: only the overdue pending entries (FIFO, after the rules) are printed - a paid entry never', async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');
@@ -440,6 +479,92 @@ test('ledger-wise + PDF: only the overdue pending entries (FIFO, after the rules
   assert.deepEqual(printed, [[702]], 'a paid entry is never printed');
   assert.doesNotMatch(r2.message, /#701/);
   save({ mode: 'billwise' });
+});
+
+test('activity log: each sync (with time taken and counts), each reminder (steps timed) and a failed sync', async () => {
+  svc.clearActivity('c1');
+  save({ enabled: true, minAmount: 1000, minOverdueDays: 30, mode: 'billwise', senderSessionId: 'acc1', testMode: true, testNumber: '9000000001', sendIntervalHours: 24 });
+  advance(25 * HOUR);
+  await svc.runCycle('c1');
+
+  const log = svc.activityLog('c1');
+  const sync = log.find((r) => r.source === 'sync' && r.title === 'Scheduled sync');
+  assert.ok(sync, 'the sync is logged');
+  assert.equal(sync.status, 'ok');
+  assert.ok(Number.isFinite(sync.ms), 'with the time it took');
+  assert.match(sync.detail, /customer\(s\) with outstanding · 2 match the settings/);
+
+  const sentRows = log.filter((r) => r.source === 'reminder' && r.ref.kind === 'event' && r.title.startsWith('Reminder sent (test)'));
+  assert.equal(sentRows.length, 2, 'one row per reminder');
+  assert.match(sentRows[0].detail, /REM-\d+ · .+ → \+919000000001/);
+  assert.match(sentRows[0].detail, /WhatsApp \d/, 'time of each step');
+  assert.ok(sentRows[0].hasBody);
+  assert.match(svc.activityEntry(sentRows[0].ref).response, /^\[TEST - would go to/, 'the message sent');
+
+  // Tally down: the failed sync is logged with the reason.
+  tally.up = false;
+  advance(HOUR);
+  await svc.runCycle('c1', { send: false });
+  const failed = svc.activityLog('c1').find((r) => r.source === 'sync' && r.title === 'Sync now');
+  assert.equal(failed.status, 'error');
+  assert.ok(failed.detail.length > 0);
+
+  // App restarted (the live log is gone): the reminders still show, from the reminder log.
+  svc.clearActivity('c1');
+  const after = svc.activityLog('c1').filter((r) => r.source !== 'tally');
+  assert.ok(after.length >= 2 && after.every((r) => r.ref.kind === 'reminder'), 'only the saved reminders are left');
+  assert.match(after[0].title, /^Reminder sent \(test\)/);
+  assert.match(after[0].detail, /REM-\d+ · .+ → \+919000000001/);
+  assert.match(svc.activityEntry(after[0].ref).response, /^\[TEST - would go to/);
+});
+
+
+test('Tally groups: Tally is asked for the bills of the ticked groups only (with sub-groups); only they get reminders', async () => {
+  tally.groups = [
+    { name: 'Sundry Debtors', parent: 'Current Assets' },
+    { name: 'Delhi Parties', parent: 'Sundry Debtors' },
+    { name: 'Retail', parent: 'Sundry Debtors' },
+    { name: 'North Delhi', parent: 'Delhi Parties' },
+  ];
+  setCustomer('ABC Traders', { mobile: '98765 43210', group: 'North Delhi', bills: [{ ref: 'Inv 101', date: '20260401', credit: '30 Days', amount: 12000 }] });
+  setCustomer('XYZ Ltd', { mobile: '9811111111', group: 'Retail', bills: [{ ref: 'S-9', date: '20260520', amount: 3000 }] });
+  save({ enabled: true, minAmount: 0, minOverdueDays: 0, mode: 'billwise', senderSessionId: 'acc1', testMode: false, sendIntervalHours: 24, ledgerGroups: ['Delhi Parties'] });
+  advance(48 * HOUR);
+  const before = sent.length;
+  tally.requests = [];
+  await svc.runCycle('c1');
+  // Less work for Tally: the groups first (light), the customers, then bills ONLY for Delhi Parties' customers.
+  const ids = tally.requests.map((r) => r.id);
+  assert.equal(ids[0], 'WATCDebtorGroups', 'groups are read first');
+  assert.equal(ids.filter((id) => id === 'WATCLedgerBills').length, 1, 'bills of ABC only (Retail is not asked)');
+  assert.equal(ids.filter((id) => id === 'WATCPartyVouchers').length, 1, 'voucher details of ABC only');
+  const to = sent.slice(before).map((m) => m.jid);
+  assert.ok(to.includes(`${ABC}@s.whatsapp.net`), 'North Delhi is inside Delhi Parties');
+  assert.ok(!to.includes(`${XYZ}@s.whatsapp.net`), 'Retail was not ticked');
+
+  // The screen: the groups as a tree with how many owe, each customer's group and the reason.
+  const groups = svc.getSettings('c1').groups;
+  assert.deepEqual(groups.map((g) => `${'-'.repeat(g.depth)}${g.name}`), ['Sundry Debtors', '-Delhi Parties', '--North Delhi', '-Retail']);
+  assert.equal(groups.find((g) => g.name === 'North Delhi').customers, 1);
+  assert.equal(groups.find((g) => g.name === 'Retail').customers, 0, 'not read: no count');
+  const rows = svc.preview('c1').rows;
+  assert.equal(rows.find((r) => r.ledger === 'ABC Traders').group, 'North Delhi');
+  assert.ok(!rows.some((r) => r.ledger === 'XYZ Ltd'), 'other groups are not read, so not listed');
+  assert.match(svc.activityLog('c1').find((r) => r.source === 'sync').detail, /2 in other groups not read/);
+
+  // All groups again (empty list): the next sync reads everyone.
+  save({ ledgerGroups: [] });
+  assert.equal(svc.getSettings('c1').ledgerGroups, null);
+  await svc.runCycle('c1', { send: false });
+  assert.equal(svc.preview('c1').rows.find((r) => r.ledger === 'XYZ Ltd').group, 'Retail');
+});
+
+test('Tally groups list not available: the customers\' own groups are used, the sync goes on', async () => {
+  tally.groups = null; // the fake Tally then fails this request
+  setCustomer('ABC Traders', { mobile: '98765 43210', group: 'Delhi Parties', bills: [{ ref: 'Inv 101', date: '20260401', amount: 12000 }] });
+  const r = await svc.runCycle('c1', { send: false });
+  assert.equal(r.ok, true);
+  assert.ok(svc.getSettings('c1').groups.some((g) => g.name === 'Delhi Parties'));
 });
 
 test('a removed company is turned off; its settings, parties and reminder log are kept', async () => {

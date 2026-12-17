@@ -160,8 +160,7 @@ const typeLabel = (key) => config.value?.types.find((t) => t.key === key)?.label
 
 const entries = ref({ total: 0, rows: [] });
 const page = ref(1);
-const PAGE_SIZES = [10, 20, 50, 100];
-const pageSize = ref(10);
+const pageSize = ref(10); // 10 per page, like Voucher with AI
 const statusFilter = ref('');
 const openEntry = ref(null);
 const entryMsg = ref(null);
@@ -360,7 +359,8 @@ async function openLogRow(row) {
     return;
   }
   try {
-    const full = await api().activityEntry(row.ref);
+    // Plain values: a Vue (reactive) object cannot cross the Electron bridge.
+    const full = await api().activityEntry({ kind: row.ref.kind, id: row.ref.id });
     logDetail.value = { key: row.key, row, ...(full ?? { request: '', response: '(no longer kept)' }) };
   } catch (error) {
     logError.value = error.message;
@@ -423,7 +423,9 @@ onBeforeUnmount(stopLogTimer);
           {{ settingsMsg.text }}
           <button type="button" class="msg__close" aria-label="Close" @click="settingsMsg = null">×</button>
         </p>
-        <p v-if="!config.settings.enabled" class="note">OFF: no message is read for this company. Each sender below also has its own ON/OFF.</p>
+        <p v-if="!config.settings.enabled" class="note note--connect">
+          <span>OFF: no message is read for this company. Each sender below also has its own ON/OFF.</span>
+        </p>
       </section>
 
       <!-- ============================== SENDERS ============================== -->
@@ -435,7 +437,9 @@ onBeforeUnmount(stopLogTimer);
           </div>
           <button type="button" class="btn btn--sm btn--primary" :disabled="!config.accounts.length" @click="openSender()">+ Add sender</button>
         </header>
-        <p v-if="!config.accounts.length" class="note">Connect a WhatsApp number for this company first (3. Connect WhatsApp).</p>
+        <p v-if="!config.accounts.length" class="note note--connect">
+          <span>Connect a WhatsApp number for this company first.</span>
+        </p>
 
         <div v-if="editing" class="sender-form">
           <h3>{{ editing.id ? 'Edit sender' : 'Add sender' }}</h3>
@@ -657,25 +661,17 @@ onBeforeUnmount(stopLogTimer);
         </div>
         <p v-else class="empty-row muted">Nothing yet. Masters appear here as soon as a sender writes.</p>
 
-        <div v-if="entries.total > PAGE_SIZES[0]" class="pager">
-          <span class="muted small">Showing {{ shownFrom }}–{{ shownTo }} of {{ entries.total }} masters</span>
-          <div class="pager__pages">
-            <button type="button" class="btn btn--sm" :disabled="page <= 1" title="First page" @click="page = 1">«</button>
-            <button type="button" class="btn btn--sm" :disabled="page <= 1" @click="page -= 1">‹ Prev</button>
+        <nav v-if="entries.total" class="pager" aria-label="Master pages">
+          <span class="muted small">Showing {{ shownFrom }}–{{ shownTo }} of {{ entries.total }} master(s)</span>
+          <div v-if="pages > 1" class="pages">
+            <button type="button" class="page-btn" :disabled="page <= 1" aria-label="Previous page" @click="page -= 1">‹ Prev</button>
             <template v-for="(p, i) in pageButtons" :key="`${p}-${i}`">
-              <span v-if="p === '…'" class="muted small">…</span>
-              <button v-else type="button" class="btn btn--sm" :class="{ 'btn--primary': p === page }" :aria-current="p === page ? 'page' : null" @click="page = p">{{ p }}</button>
+              <span v-if="p === '…'" class="gap">…</span>
+              <button v-else type="button" class="page-btn" :class="{ on: p === page }" :aria-current="p === page ? 'page' : undefined" @click="page = p">{{ p }}</button>
             </template>
-            <button type="button" class="btn btn--sm" :disabled="page >= pages" @click="page += 1">Next ›</button>
-            <button type="button" class="btn btn--sm" :disabled="page >= pages" title="Last page" @click="page = pages">»</button>
+            <button type="button" class="page-btn" :disabled="page >= pages" aria-label="Next page" @click="page += 1">Next ›</button>
           </div>
-          <label class="muted small pager__size">
-            Rows per page
-            <select v-model.number="pageSize">
-              <option v-for="n in PAGE_SIZES" :key="n" :value="n">{{ n }}</option>
-            </select>
-          </label>
-        </div>
+        </nav>
       </section>
 
       <!-- ============================== ACTIVITY LOG ============================== -->
@@ -1075,18 +1071,46 @@ select {
   padding: 8px 12px;
   border-radius: 8px;
 }
-.msg {
-  margin: 12px 20px 0;
+.note--connect {
   display: flex;
+  align-items: center;
   gap: 10px;
+  margin: 16px 20px;
+  padding: 12px 16px;
+  line-height: 1.4;
+  border: 1px solid color-mix(in srgb, var(--warn) 25%, transparent);
+  border-radius: 10px;
+}
+.msg {
+  margin: 16px 20px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+  border-radius: 10px;
 }
 .msg__close {
   margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
   border: 0;
+  border-radius: 6px;
   background: none;
   color: inherit;
   font-size: 16px;
+  line-height: 1;
   cursor: pointer;
+}
+.msg__close:hover {
+  background: color-mix(in srgb, currentColor 12%, transparent);
 }
 
 .always {
@@ -1297,13 +1321,17 @@ select {
 /* sender form */
 .sender-form {
   margin: 14px 20px;
-  padding: 14px 16px;
-  border: 1px solid var(--accent);
+  padding: 16px;
   border-radius: 10px;
   background: var(--bg);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
+}
+.sender-form input:not([type='checkbox']):not([type='radio']),
+.sender-form select,
+.sender-form textarea {
+  background: var(--surface);
 }
 .sender-form h3 {
   margin: 0;
@@ -1442,10 +1470,41 @@ select {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px;
   padding: 12px 20px; border-top: 1px solid var(--line);
 }
-.pager__pages { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-.pager__pages .btn { min-width: 32px; }
-.pager__size { display: inline-flex; align-items: center; gap: 6px; }
-.pager__size select { padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+.pages {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.page-btn {
+  font: inherit;
+  font-size: 12.5px;
+  min-width: 32px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--fg);
+  cursor: pointer;
+}
+.page-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.page-btn.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.page-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.gap {
+  padding: 0 4px;
+  color: var(--muted);
+}
 
 /* entry detail */
 .detail td {

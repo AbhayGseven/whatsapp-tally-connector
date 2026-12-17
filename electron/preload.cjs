@@ -165,11 +165,16 @@ contextBridge.exposeInMainWorld(
             sendFromHour: Number(s?.sendFromHour),
             sendToHour: Number(s?.sendToHour),
             attachPdf: s?.attachPdf !== false,
+            // Tally groups whose customers get reminders (empty / null = all groups).
+            ledgerGroups: Array.isArray(s?.ledgerGroups) ? s.ledgerGroups.map((g) => asString(g)).filter(Boolean) : null,
           },
         }),
       preview: (companyId) => invoke('or:preview', asString(companyId)),
       syncNow: (companyId) => invoke('or:sync-now', asString(companyId)),
       sendNow: (companyId, ledger) => invoke('or:send-now', { companyId: asString(companyId), ledger: asString(ledger) }),
+      activityLog: (companyId) => invoke('or:activity-log', asString(companyId)),
+      activityEntry: (ref) => invoke('or:activity-entry', { kind: asString(ref?.kind), id: Number(ref?.id) }),
+      clearActivity: (companyId) => invoke('or:activity-clear', asString(companyId)),
       setSkip: (companyId, ledger, skip) =>
         invoke('or:set-skip', { companyId: asString(companyId), ledger: asString(ledger), skip: skip === true }),
       listReminders: (companyId, f) =>
@@ -241,6 +246,9 @@ contextBridge.exposeInMainWorld(
         invoke('vai:list-entries', { companyId: asString(companyId), page: Number(o?.page) || 1, pageSize: Number(o?.pageSize) || 10, status: asString(o?.status) }),
       getEntry: (companyId, entryId) => invoke('vai:get-entry', { companyId: asString(companyId), entryId: Number(entryId) }),
       cancelEntry: (companyId, entryId) => invoke('vai:cancel-entry', { companyId: asString(companyId), entryId: Number(entryId) }),
+      activityLog: (companyId) => invoke('vai:activity-log', asString(companyId)),
+      activityEntry: (ref) => invoke('vai:activity-entry', { kind: asString(ref?.kind), id: Number(ref?.id) }),
+      clearActivity: (companyId) => invoke('vai:activity-clear', asString(companyId)),
     }),
     mai: Object.freeze({
       getConfig: (companyId) => invoke('mai:get-config', asString(companyId)),

@@ -69,7 +69,27 @@ export class MaiError extends Error {}
 
 export const LIMITS = Object.freeze({ historyMin: 0, historyMax: 20, promptMax: 20_000, nameMax: 80, masterNameMax: 100 });
 export const DEFAULT_HISTORY = 4;
-export const QUIET_MS = 45_000;
+export const QUIET_MS = 45_000; // the longest wait (kept for a fixed quietMs given to init)
+// How long the AI waits after the last message before reading the chat (details often come in
+// parts). Decided from the messages themselves - no setting:
+//   complete-looking message (name + GSTIN / PIN / mobile / group ...)  5 s
+//   the answer to a question we asked                                  10 s
+//   short / unclear ("new party", "Ramesh")                             30 s
+export const QUIET = Object.freeze({ complete: 5_000, answer: 10_000, short: 30_000 });
+const DETAIL_SIGNS = [
+  /\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b/i, // GSTIN
+  /\b[1-9]\d{5}\b/, // PIN code
+  /(?:\+?91[\s-]?)?\b[6-9]\d{9}\b/, // mobile
+  /\b(?:group|under|unit|uom|hsn|sac|gst|rate|address|state|credit|days|pan|godown|category|parent)\b/i,
+  /,.*,/, // a list of details
+];
+export function quietFor(texts, { asked = false } = {}) {
+  const text = texts.map((t) => String(t ?? '')).join('\n').trim();
+  const signs = DETAIL_SIGNS.filter((re) => re.test(text)).length;
+  if (signs >= 2 || (signs >= 1 && text.length >= 30)) return QUIET.complete;
+  if (asked) return QUIET.answer;
+  return QUIET.short;
+}
 const MASTERS_TTL_MS = 2 * 60_000;
 const IDLE_CANCEL_MS = 2 * 60 * 60_000;
 const IDLE_CHECK_MS = 5 * 60_000;
@@ -185,7 +205,7 @@ export class MasterAiService {
   #ai = null;
   #queue = null;
   #now = () => Date.now();
-  #quietMs = QUIET_MS;
+  #quietMs = null; // null: decided per chat (quietFor); a number: always that long
   #masters = new Map(); // companyId -> { at, data }
   #version = 0;
   #idleCancelMs = IDLE_CANCEL_MS;
@@ -200,7 +220,7 @@ export class MasterAiService {
     this.#queue = queue ?? new InlineQueue();
     if (now) this.#now = now;
     if (idleCancelMs) this.#idleCancelMs = idleCancelMs;
-    this.#quietMs = quietMs ?? (this.#queue.inline ? 0 : QUIET_MS);
+    this.#quietMs = quietMs ?? (this.#queue.inline ? 0 : null);
     this.#registerJobs(this.#queue);
     router?.register(FEATURE, (msg) => this.#accept(msg));
     if (start) {
@@ -351,7 +371,7 @@ export class MasterAiService {
     }
   }
 
-  #queueProcess(senderId, chatId, member = '') {
+  #queueProcess(senderId, chatId, member = '', { runBy = null } = {}) {
     const sender = store.getSender(senderId);
     const who = member ? ` (${store.memberName(senderId, chatId, member) || member})` : '';
     return this.#queue.submit({
@@ -361,6 +381,7 @@ export class MasterAiService {
       title: `Master with AI: read the chat of ${sender?.name || chatId}${who}`,
       payload: { senderId, chatId, ...(member ? { member } : {}) },
       dedupeKey: `mai.process:${senderId}:${chatId}${member ? `:${member}` : ''}`,
+      ...(runBy !== null ? { runBy } : {}),
     });
   }
 
@@ -541,8 +562,19 @@ export class MasterAiService {
       for (const entry of toCancel) this.#cancel(entry, sender, `By the sender: ${fields.text}`);
       return `${toCancel.map((e) => e.code).join(', ')} cancelled by the sender.`;
     }
-    await this.#queueProcess(sender.id, fields.chatId, member);
+    let runBy = null;
+    if (this.#quietMs === null) {
+      const fresh = store.newMessages(sender.id, fields.chatId, member);
+      if (fresh.length) runBy = Math.max(...fresh.map((m) => m.createdAt)) + this.#quietOf(fresh, open);
+    }
+    await this.#queueProcess(sender.id, fields.chatId, member, { runBy });
     return 'Saved. The chat is read by the AI shortly.';
+  }
+
+  // The wait after the chat's last new message (see quietFor).
+  #quietOf(fresh, open) {
+    if (this.#quietMs !== null) return this.#quietMs;
+    return quietFor(fresh.map((m) => m.text), { asked: open.some((e) => e.status === 'collecting' && e.question) });
   }
 
   async #mastersOf(company, { fresh = false } = {}) {
@@ -569,12 +601,13 @@ export class MasterAiService {
       return 'Skipped: Master with AI is off for this company or sender.';
     }
     const last = Math.max(...fresh.map((m) => m.createdAt));
-    if (this.#now() - last < this.#quietMs) {
+    const quiet = this.#quietOf(fresh, store.openEntries(sender.id, chatId, member));
+    if (this.#now() - last < quiet) {
       maiActivity.add(
-        { companyId: sender.companyId, source: 'master', title: 'Waiting for more messages', detail: `${who}: details often come in parts - the AI reads the chat ${Math.round(this.#quietMs / 1000)} s after the last message.`, status: 'wait' },
+        { companyId: sender.companyId, source: 'master', title: 'Waiting for more messages', detail: `${who}: the AI reads the chat ${Math.round(quiet / 1000)} s after the last message (details often come in parts).`, status: 'wait' },
         { dedupeKey: `quiet:${sender.id}:${chatId}:${member}:${last}` },
       );
-      throw new WaitError('Waiting for more messages from this chat (details often come in parts).');
+      throw new WaitError('Waiting for more messages from this chat (details often come in parts).', { retryAt: last + quiet });
     }
     const keyInfo = await this.#ai.get(sender.companyId);
     if (!keyInfo?.apiKey?.saved) {

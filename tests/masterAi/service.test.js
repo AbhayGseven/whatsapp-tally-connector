@@ -8,7 +8,7 @@ import { insertAccount, updateAccount, getDb } from '../../electron/services/dat
 import { TallyError } from '../../electron/services/tallyApi.js';
 import { MessageRouter } from '../../electron/services/messageRouter.js';
 import { ActionQueue } from '../../electron/services/queue/index.js';
-import { MasterAiService, codesIn, isAllWord, isNewWord } from '../../electron/services/masterAi/index.js';
+import { MasterAiService, codesIn, isAllWord, isNewWord, quietFor } from '../../electron/services/masterAi/index.js';
 import * as store from '../../electron/services/masterAi/store.js';
 import * as vaiStore from '../../electron/services/voucherAi/store.js';
 import { createMasterXml, dutyHeadOf, findExisting, gstFormatOf, parseCompany, isValidGstin, looksAlike, nameKey, parseGroups, parseLedgers, stateName } from '../../electron/services/masterAi/tallyMaster.js';
@@ -719,3 +719,36 @@ test('activity log: message received, AI request + answer, master steps; Clear k
   assert.ok(!after.some((r) => r.source === 'ai' || r.title === 'Message received'));
   assert.ok(after.some((r) => r.source === 'master'), 'masters\' steps stay');
 });
+
+test('quiet time from the messages: complete 5 s, answer 10 s, short 30 s', () => {
+  assert.equal(quietFor(['New customer Verma Electricals GST 07ABCDE1234F1Z2, 12 Main Road Karol Bagh 110005, 9811122334']), 5_000);
+  assert.equal(quietFor(['Ledger Office Rent under Indirect Expenses']), 5_000);
+  assert.equal(quietFor(['Sundry Debtors'], { asked: true }), 10_000);
+  assert.equal(quietFor(['new party']), 30_000);
+  assert.equal(quietFor(['Ramesh']), 30_000);
+});
+
+test('a complete message goes to the AI ~5 s after it, a short one waits ~30 s', async () => {
+  ai.answer = () => party;
+  await send('New customer Verma Electricals GST 07ABCDE1234F1Z2, 12 Main Road Karol Bagh 110005, 9811122334, 30 days credit');
+  await drain({ wait: 0, rounds: 2 });
+  assert.equal(ai.calls.length, 0, 'not at once');
+  await drain({ wait: 5_000, rounds: 3 });
+  assert.equal(ai.calls.length, 1, 'read after 5 s');
+  assert.equal(lastEntry().status, 'confirming');
+
+  ai.calls.length = 0;
+  await send('CANCEL');
+  await drain();
+  ai.answer = () => ({ action: 'none', reply: 'Please send the details.' });
+  await send('new party');
+  await drain({ wait: 6_000, rounds: 3 });
+  assert.equal(ai.calls.length, 0, 'short message: still waiting at 6 s');
+  // the full details arrive: read ~5 s after them, not 30 s after the first message
+  ai.answer = () => party;
+  await send('Verma Electricals GST 07ABCDE1234F1Z2, 12 Main Road Karol Bagh 110005, 9811122334');
+  await drain({ wait: 5_000, rounds: 3 });
+  assert.equal(ai.calls.length, 1, 'both messages read together');
+  assert.match(JSON.stringify(ai.calls[0]), /new party[\s\S]*Verma Electricals/);
+});
+

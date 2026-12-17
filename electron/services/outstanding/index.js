@@ -23,14 +23,19 @@ import { appState } from '../appState.js';
 import { companyNumberId } from '../voucherApproval/companyNumber.js';
 import * as store from './store.js';
 import { createOutstandingSource } from './tallyBills.js';
-import { evaluate, phoneOf, renderMessage, todayUtc } from './rules.js';
+import { evaluate, groupFilterOf, groupTree, phoneOf, renderMessage, todayUtc } from './rules.js';
 import { InlineQueue, PermanentError, WaitError } from '../queue/index.js';
+import { orActivity, orTallyLog } from './activity.js';
 
 // Reminders always go from the company's own WhatsApp number (one number per company);
 // it is not chosen on the screen, so a saved choice is not used.
+// groupFilter: the chosen Tally groups with their sub-groups (null = all groups).
 function settingsOf(companyId) {
-  return { ...store.getSettings(companyId), senderSessionId: companyNumberId(companyId) };
+  const s = { ...store.getSettings(companyId), senderSessionId: companyNumberId(companyId) };
+  return { ...s, groupFilter: groupFilterOf(s.ledgerGroups, store.getDebtorGroups(companyId)) };
 }
+
+const PDF_PAUSE_MS = 30 * 60_000;
 
 export class OrError extends Error {}
 
@@ -46,6 +51,7 @@ export const LIMITS = Object.freeze({
 });
 
 const errorText = (error) => (error instanceof Error ? error.message : String(error));
+const secs = (ms) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
 
 // How often a company's run (sync + send due reminders) happens: every sync
 // interval, or more often when reminders are set shorter (e.g. sync 5 min,
@@ -73,6 +79,7 @@ const sameCompany = (company, open) =>
   (company.guid && open.guid === company.guid) || open.name.toLowerCase() === company.name.toLowerCase();
 
 export class OutstandingReminderService {
+  #pdfPausedUntil = new Map(); // companyId -> time: Tally hung on an invoice print, text only till then
   #ctx = null; // { client, getTallyConfig, whatsapp, source, now, sendGapMs, tallyPdf, pdfDir }
   #timers = new Map();
   #locks = new Map(); // companyId -> promise: one sync/send at a time per company
@@ -161,19 +168,52 @@ export class OutstandingReminderService {
 
   // Reads the outstanding from Tally and saves it. Throws when Tally or the
   // company is not available (nothing is changed then).
-  async #sync(company) {
-    const config = this.#ctx.getTallyConfig();
-    if (!config) throw new OrError('Tally is not configured.');
-    const open = await this.#ctx.client.listOpenCompanies(config);
-    // Never ask Tally about a company that is not open: Tally can block on it.
-    if (!open.some((o) => sameCompany(company, o))) throw new OrError(`${company.name} is not open in Tally.`);
-    const settings = settingsOf(company.id);
-    const customers = await this.#ctx.source.fetch(config, company.name, { ledgerWise: settings.mode === 'ledger' });
-    const today = todayUtc(this.#now());
-    const evaluations = customers.map((c) => evaluate(c, settings, today));
-    store.replaceParties(company.id, evaluations, this.#now());
-    store.saveSyncState(company.id, { lastSyncAt: this.#now(), lastError: null });
-    return { customers, evaluations };
+  // why: shown in the activity log ('Scheduled sync', 'Sync now', 'Sync before Send now').
+  async #sync(company, { why = 'Scheduled sync' } = {}) {
+    const started = Date.now();
+    const event = orActivity.add({ companyId: company.id, source: 'sync', title: why, detail: 'Reading customers\u2019 pending bills from Tally…', status: 'running' });
+    try {
+      const config = this.#ctx.getTallyConfig();
+      if (!config) throw new OrError('Tally is not configured.');
+      const open = await this.#ctx.client.listOpenCompanies(config);
+      // Never ask Tally about a company that is not open: Tally can block on it.
+      if (!open.some((o) => sameCompany(company, o))) throw new OrError(`${company.name} is not open in Tally.`);
+      // 1. The groups under Sundry Debtors (one light request), FIRST: with "only selected
+      //    groups" the bills are then asked only for those groups' customers. Not available ->
+      //    the groups known from earlier syncs are used; the sync goes on either way.
+      let groups = null;
+      try {
+        groups = typeof this.#ctx.source.debtorGroups === 'function' ? await this.#ctx.source.debtorGroups(config, company.name) : null;
+      } catch {
+        groups = null;
+      }
+      if (groups) store.saveDebtorGroups(company.id, groupTree(groups).map(({ name, parent }) => ({ name, parent })));
+      const settings = settingsOf(company.id);
+      // 2. The customers and their bills - only for the chosen groups.
+      const stats = {};
+      const customers = await this.#ctx.source.fetch(config, company.name, { ledgerWise: settings.mode === 'ledger', onlyGroups: settings.groupFilter, stats });
+      // Groups seen on customers but not in the list (the list was not available).
+      store.saveDebtorGroups(company.id, groupTree(store.getDebtorGroups(company.id), customers.map((c) => c.group)).map(({ name, parent }) => ({ name, parent })));
+      const today = todayUtc(this.#now());
+      const evaluations = customers.map((c) => evaluate(c, settings, today));
+      store.replaceParties(company.id, evaluations, this.#now());
+      store.saveSyncState(company.id, { lastSyncAt: this.#now(), lastError: null });
+      const matching = evaluations.filter((e) => e.qualifies).length;
+      orActivity.finish(event, {
+        status: 'ok',
+        ms: Date.now() - started,
+        detail: `${customers.length} customer(s) with outstanding · ${matching} match the settings${stats.otherGroups ? ` · ${stats.otherGroups} in other groups not read (only selected groups)` : ''}`,
+      });
+      return { customers, evaluations };
+    } catch (error) {
+      orActivity.finish(event, { status: 'error', ms: Date.now() - started, detail: errorText(error) });
+      throw error;
+    }
+  }
+
+  // A plain note in the activity log; the same note is not repeated for 30 minutes.
+  #note(companyId, title, detail, status = 'idle') {
+    orActivity.add({ companyId, source: 'reminder', title, detail, status }, { dedupeKey: `note:${companyId}:${title}:${detail}`, dedupeMs: 30 * 60_000 });
   }
 
   // One scheduled run: sync, then send the reminders that are due.
@@ -184,14 +224,18 @@ export class OutstandingReminderService {
       const settings = settingsOf(companyId);
       let synced;
       try {
-        synced = await this.#sync(company);
+        synced = await this.#sync(company, { why: send ? 'Scheduled sync' : 'Sync now' });
       } catch (error) {
         store.saveSyncState(companyId, { lastError: errorText(error) });
         this.#publish();
         return { ok: false, error: errorText(error) };
       }
       const result = { ok: true, customers: synced.customers.length, sent: 0, failed: 0 };
-      if (send && settings.enabled) Object.assign(result, await this.#sendDue(company, synced.customers));
+      if (send && settings.enabled) {
+        Object.assign(result, await this.#sendDue(company, synced.customers));
+        const note = store.getSyncState(companyId).sendNote;
+        if (note && !result.queued) this.#note(companyId, 'Reminders', note);
+      }
       this.#publish();
       return result;
     });
@@ -253,16 +297,22 @@ export class OutstandingReminderService {
 
   // ---------------------------------------------------------------- action queue
 
-  #queueCycle(companyId) {
+  // send: false = "Sync now" (reads Tally only). A run of this company already waiting or
+  // running in the queue is used instead of a second one.
+  #cycleJob(companyId, { send = true } = {}) {
     const company = getCompany(companyId);
-    return this.#queue.submit({
+    return {
       kind: 'or.cycle',
       companyId,
       feature: 'outstanding',
-      title: `Read outstanding from Tally - ${company?.name ?? companyId}`,
-      payload: { companyId },
+      title: `${send ? 'Read outstanding from Tally' : 'Sync now: read outstanding from Tally'} - ${company?.name ?? companyId}`,
+      payload: { companyId, send },
       dedupeKey: `or.cycle:${companyId}`,
-    });
+    };
+  }
+
+  #queueCycle(companyId) {
+    return this.#queue.submit(this.#cycleJob(companyId));
   }
 
   // After a fresh sync: one queued job per customer who is due. A customer already
@@ -307,6 +357,10 @@ export class OutstandingReminderService {
     store.saveSyncState(company.id, {
       sendNote: queued ? `Last run: ${queued} reminder(s) put in the action queue.` : 'No reminder due right now.',
     });
+    if (queued) {
+      const names = [...due];
+      orActivity.add({ companyId: company.id, source: 'reminder', title: `${queued} reminder(s) queued`, detail: names.slice(0, 15).join(', ') + (names.length > 15 ? ` and ${names.length - 15} more` : ''), status: 'ok' });
+    }
     return { sent: 0, failed: 0, queued };
   }
 
@@ -315,10 +369,12 @@ export class OutstandingReminderService {
     // queue the reminders that are due.
     queue.register('or.cycle', {
       lane: 'tally',
-      timeoutMs: 10 * 60_000,
+      // Each Tally request waits for its turn (Action Queue "Tally requests" limit), so a
+      // company with many customers takes longer: up to an hour.
+      timeoutMs: 60 * 60_000,
       resources: ({ companyId }) => ({ tally: companyId }),
-      run: async ({ companyId }) => {
-        const r = await this.runCycle(companyId);
+      run: async ({ companyId, send = true }) => {
+        const r = await this.runCycle(companyId, { send: send !== false });
         if (!r.ok) throw new Error(r.error);
         return `${r.customers} customers read from Tally, ${r.queued ?? 0} reminder(s) queued.`;
       },
@@ -336,40 +392,53 @@ export class OutstandingReminderService {
         // Bill-wise reads the invoices, ledger-wise with PDF the ledger statement: wait for Tally too.
         return { whatsapp: settings.senderSessionId, tally: settings.mode === 'billwise' || settings.attachPdf ? companyId : null };
       },
-      run: async ({ companyId, ledger, customer, syncedAt }, job) => {
-        const company = getCompany(companyId);
-        if (!company) return 'Skipped: the company was removed.';
-        const settings = settingsOf(companyId);
-        if (!settings.enabled) return 'Skipped: Outstanding Reminders is off.';
-        if (!settings.senderSessionId) throw new PermanentError('No WhatsApp number is linked to this company.');
-        if (!getAccount(settings.senderSessionId)) {
-          throw new PermanentError('The WhatsApp number that sends reminders was removed from the app. Connect a WhatsApp number for this company.');
+      run: async (payload, job) => {
+        try {
+          const result = await this.#runSend(payload, job);
+          if (typeof result === 'string' && result.startsWith('Skipped')) this.#note(payload.companyId, `Reminder skipped: ${payload.ledger}`, result.replace(/^Skipped: /, ''));
+          return result;
+        } catch (error) {
+          if (error instanceof WaitError) this.#note(payload.companyId, `Reminder waiting: ${payload.ledger}`, error.message, 'wait');
+          else if (error instanceof PermanentError) this.#note(payload.companyId, `Reminder not sent: ${payload.ledger}`, error.message, 'error');
+          throw error;
         }
-        if (!this.#inSendingHours(settings)) {
-          return `Skipped: outside sending hours (${settings.sendFromHour}:00 - ${settings.sendToHour}:00). It is queued again at the next run inside the hours.`;
-        }
-        if (settings.testMode && !phoneOf(settings.testNumber)) throw new PermanentError('Test mode is on but no test number is set.');
-        const staleMs = Math.max(2 * runEveryMs(settings), 30 * 60_000);
-        if (this.#now() - (syncedAt ?? 0) > staleMs) return 'Skipped: the Tally data is old. It is queued again after the next sync.';
-        const e = evaluate(customer, settings, todayUtc(this.#now()));
-        if (!e.qualifies || store.skippedLedgers(companyId).has(e.ledger)) return 'Skipped: no longer due.';
-        const last = store.lastAttempt(companyId, ledger, settings.testMode);
-        // This job's own earlier failed try (e.g. WhatsApp dropped while sending) may be tried again.
-        const ownFailedTry = last?.status === 'FAILED' && last.at >= job.createdAt;
-        if (last && !ownFailedTry && this.#now() - last.at < settings.sendIntervalHours * 3_600_000) {
-          return 'Skipped: already sent within the sending interval.';
-        }
-        const socket = this.#socket(settings);
-        if (!socket) throw new WaitError('Waiting for WhatsApp: the sending number is not connected.');
-        const entry = await this.#exclusive(companyId, () => this.#sendOne(company, e, settings, socket, 'auto'));
-        if (entry.status === 'SENT') store.saveSyncState(companyId, { lastSendAt: this.#now() });
-        this.#publish();
-        // Not sent: the queue decides - a connection problem waits, a real error (e.g. not on
-        // WhatsApp, no mobile number) is tried up to "Tries before Failed" times.
-        if (entry.status !== 'SENT') throw new Error(`${entry.code ?? ''} not sent: ${entry.error ?? 'unknown error'}`.trim());
-        return `${entry.code ?? 'Reminder'} sent to +${entry.sentTo}.`;
       },
     });
+  }
+
+  // One queued customer's reminder (see 'or.send' above).
+  async #runSend({ companyId, ledger, customer, syncedAt }, job) {
+    const company = getCompany(companyId);
+    if (!company) return 'Skipped: the company was removed.';
+    const settings = settingsOf(companyId);
+    if (!settings.enabled) return 'Skipped: Outstanding Reminders is off.';
+    if (!settings.senderSessionId) throw new PermanentError('No WhatsApp number is linked to this company.');
+    if (!getAccount(settings.senderSessionId)) {
+      throw new PermanentError('The WhatsApp number that sends reminders was removed from the app. Connect a WhatsApp number for this company.');
+    }
+    if (!this.#inSendingHours(settings)) {
+      return `Skipped: outside sending hours (${settings.sendFromHour}:00 - ${settings.sendToHour}:00). It is queued again at the next run inside the hours.`;
+    }
+    if (settings.testMode && !phoneOf(settings.testNumber)) throw new PermanentError('Test mode is on but no test number is set.');
+    const staleMs = Math.max(2 * runEveryMs(settings), 30 * 60_000);
+    if (this.#now() - (syncedAt ?? 0) > staleMs) return 'Skipped: the Tally data is old. It is queued again after the next sync.';
+    const e = evaluate(customer, settings, todayUtc(this.#now()));
+    if (!e.qualifies || store.skippedLedgers(companyId).has(e.ledger)) return 'Skipped: no longer due.';
+    const last = store.lastAttempt(companyId, ledger, settings.testMode);
+    // This job's own earlier failed try (e.g. WhatsApp dropped while sending) may be tried again.
+    const ownFailedTry = last?.status === 'FAILED' && last.at >= job.createdAt;
+    if (last && !ownFailedTry && this.#now() - last.at < settings.sendIntervalHours * 3_600_000) {
+      return 'Skipped: already sent within the sending interval.';
+    }
+    const socket = this.#socket(settings);
+    if (!socket) throw new WaitError('Waiting for WhatsApp: the sending number is not connected.');
+    const entry = await this.#exclusive(companyId, () => this.#sendOne(company, e, settings, socket, 'auto'));
+    if (entry.status === 'SENT') store.saveSyncState(companyId, { lastSendAt: this.#now() });
+    this.#publish();
+    // Not sent: the queue decides - a connection problem waits, a real error (e.g. not on
+    // WhatsApp, no mobile number) is tried up to "Tries before Failed" times.
+    if (entry.status !== 'SENT') throw new Error(`${entry.code ?? ''} not sent: ${entry.error ?? 'unknown error'}`.trim());
+    return `${entry.code ?? 'Reminder'} sent to +${entry.sentTo}.`;
   }
 
   // Bill-wise: adds the voucher behind each overdue bill (type, number, date,
@@ -387,7 +456,51 @@ export class OutstandingReminderService {
   }
 
   async #sendOne(company, evaluation, settings, socket, trigger) {
-    const e = await this.#withVoucherDetails(company, evaluation, settings);
+    const started = Date.now();
+    const steps = []; // "Tally details 0.8 s", "Number check 0.3 s", "PDF 3.1 s", "WhatsApp 1.2 s"
+    const test = settings.testMode ? ' (test)' : '';
+    const manual = trigger === 'manual' ? ' · Send now' : '';
+    // Shown at once (live), then updated after each step and finished as sent / failed.
+    const event = orActivity.add({
+      companyId: company.id,
+      source: 'reminder',
+      title: `Sending reminder${test}${manual}`,
+      detail: `${evaluation.ledger}\nStarted…`,
+      status: 'running',
+    });
+    const step = async (name, fn) => {
+      const t = Date.now();
+      orActivity.finish(event, { detail: [evaluation.ledger, steps.join(' · '), `${name}…`].filter(Boolean).join('\n'), ms: t - started });
+      try {
+        return await fn();
+      } finally {
+        steps.push(`${name} ${secs(Date.now() - t)}`);
+      }
+    };
+    const e = settings.mode === 'billwise' && evaluation.overdueBills.length
+      ? await step('Tally details', () => this.#withVoucherDetails(company, evaluation, settings))
+      : evaluation;
+    const entry = await this.#sendSteps(company, e, settings, socket, trigger, step);
+    const ok = entry.status === 'SENT';
+    const pdfBills = (entry.bills ?? []).filter((b) => b.pdf === 'sent').length;
+    const pdfFailed = (entry.bills ?? []).filter((b) => b.pdf === 'failed').length;
+    const pdfNames = (entry.bills ?? []).filter((b) => b.pdf === 'sent').map((b) => b.ref).slice(0, 10).join(', ');
+    orActivity.finish(event, {
+      title: `${ok ? 'Reminder sent' : 'Reminder failed'}${test}${manual}`,
+      detail: [
+        [entry.code, entry.ledger].filter(Boolean).join(' · ') + (entry.sentTo ? ` → +${entry.sentTo}` : ''),
+        ok ? null : entry.error,
+        pdfBills || pdfFailed ? `PDF: ${pdfBills} bill(s)${pdfNames ? ` (${pdfNames})` : ''}${pdfFailed ? `, ${pdfFailed} not printed` : ''}` : null,
+        steps.length ? steps.join(' · ') : null,
+      ].filter(Boolean).join('\n'),
+      status: ok ? 'ok' : 'error',
+      ms: Date.now() - started,
+      response: entry.message ?? '',
+    });
+    return entry;
+  }
+
+  async #sendSteps(company, e, settings, socket, trigger, step) {
     const target = settings.testMode ? phoneOf(settings.testNumber) : e.phone;
     let message = renderMessage(settings.messageTemplate, { party: e.ledger, company: company.name, mode: settings.mode, evaluation: e });
     if (settings.testMode) message = `[TEST - would go to ${e.ledger}${e.phone ? ` (+${e.phone})` : ''}]\n\n${message}`;
@@ -411,7 +524,7 @@ export class OutstandingReminderService {
     };
     try {
       if (!target) throw new Error('No mobile number in the ledger.');
-      const [found] = (await socket.onWhatsApp(target)) ?? [];
+      const [found] = (await step('Number check', () => socket.onWhatsApp(target))) ?? [];
       if (!found?.exists) throw new Error(`+${target} is not on WhatsApp.`);
       // Bill-wise with "Attach bill PDFs": ONE message - the PDF of the due bills with
       // the reminder text under it (like Voucher Approval). No PDF possible -> text only.
@@ -420,25 +533,27 @@ export class OutstandingReminderService {
       // rules), each as its Tally print - a fully paid entry is never sent.
       if ((settings.mode === 'billwise' || settings.mode === 'ledger') && settings.attachPdf && entry.bills.length) {
         const bills = settings.mode === 'ledger' ? entry.bills.map(ledgerVoucher) : entry.bills;
-        pdf = await this.#billsPdf(company, bills);
+        pdf = await step('PDF', () => this.#billsPdf(company, bills));
         entry.bills = pdf.bills;
       }
       const docName = 'Pending bills';
       let result;
       try {
-        if (pdf?.file) {
-          const safe = String(e.ledger).replace(/[\\/:*?"<>|]/g, '-').trim();
-          const doc = { document: fs.readFileSync(pdf.file), mimetype: 'application/pdf', fileName: `${docName} - ${safe}.pdf` };
-          if (message.length <= LIMITS.captionMax) {
-            result = await socket.sendMessage(found.jid, { ...doc, caption: message });
+        await step('WhatsApp', async () => {
+          if (pdf?.file) {
+            const safe = String(e.ledger).replace(/[\\/:*?"<>|]/g, '-').trim();
+            const doc = { document: fs.readFileSync(pdf.file), mimetype: 'application/pdf', fileName: `${docName} - ${safe}.pdf` };
+            if (message.length <= LIMITS.captionMax) {
+              result = await socket.sendMessage(found.jid, { ...doc, caption: message });
+            } else {
+              // Too long for a WhatsApp caption: the text, then the PDF right after it.
+              result = await socket.sendMessage(found.jid, { text: message });
+              await socket.sendMessage(found.jid, { ...doc, caption: `${docName} - ${e.ledger}` });
+            }
           } else {
-            // Too long for a WhatsApp caption: the text, then the PDF right after it.
             result = await socket.sendMessage(found.jid, { text: message });
-            await socket.sendMessage(found.jid, { ...doc, caption: `${docName} - ${e.ledger}` });
           }
-        } else {
-          result = await socket.sendMessage(found.jid, { text: message });
-        }
+        });
       } finally {
         if (pdf?.file) {
           try {
@@ -473,23 +588,58 @@ export class OutstandingReminderService {
       }
     }
     if (wanted.length === 0) return { file: null, bills: marked };
+    // Tally did not answer an invoice print a short while ago (e.g. an error box such as
+    // "Error in TDL" is open on Tally's screen): no more prints till the pause ends.
+    const pausedUntil = this.#pdfPausedUntil.get(company.id) ?? 0;
+    if (pausedUntil > this.#now()) {
+      const till = new Date(pausedUntil).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+      for (const b of wanted) Object.assign(b, { pdf: 'failed', pdfError: `PDF paused till ${till}: Tally did not answer the last invoice print. Check Tally's screen for an error box and press OK.` });
+      return { file: null, bills: marked };
+    }
     const file = path.join(this.#ctx.pdfDir, `${company.id}-${Date.now()}.pdf`);
     try {
       fs.mkdirSync(this.#ctx.pdfDir, { recursive: true });
       const { file: made, results } = await this.#ctx.tallyPdf.exportMany(config, company.name, wanted.map((b) => b.voucher), file);
       wanted.forEach((b, n) => Object.assign(b, results[n]?.ok ? { pdf: 'sent' } : { pdf: 'failed', pdfError: results[n]?.error ?? 'Not printed.' }));
+      this.#pausePdfIfHung(company, results.map((r) => r?.error));
       return { file: made, bills: marked };
     } catch (error) {
       for (const b of wanted) Object.assign(b, { pdf: 'failed', pdfError: errorText(error) });
+      this.#pausePdfIfHung(company, [errorText(error)]);
       return { file: null, bills: marked };
     }
+  }
+
+  // An invoice print Tally did not answer (it waits on an error box such as "Error in TDL",
+  // or is busy): PDFs for this company stop for 30 minutes so Tally is not asked again and
+  // again; reminders still go, as text.
+  #pausePdfIfHung(company, errors) {
+    if (!errors.some((e) => /did not answer|still busy/i.test(String(e ?? '')))) return;
+    const until = this.#now() + PDF_PAUSE_MS;
+    this.#pdfPausedUntil.set(company.id, until);
+    const till = new Date(until).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+    this.#note(
+      company.id,
+      'Invoice PDF paused',
+      `Tally did not answer an invoice print. Look at Tally's screen: if an error box is open (e.g. "Error in TDL"), press OK. Reminders go as text (no PDF) till ${till}.`,
+      'error',
+    );
   }
 
   // ---------------------------------------------------------------- settings
 
   getSettings(companyId) {
     requireCompany(companyId);
-    return { ...settingsOf(companyId), syncState: store.getSyncState(companyId) };
+    const { groupFilter, ...settings } = settingsOf(companyId);
+    return { ...settings, groups: this.#groupsOf(companyId), syncState: store.getSyncState(companyId) };
+  }
+
+  // The company's debtor groups (tree order) with how many customers owe in each (last sync).
+  #groupsOf(companyId) {
+    const parties = store.listParties(companyId);
+    const count = new Map();
+    for (const p of parties) count.set(p.group ?? '', (count.get(p.group ?? '') ?? 0) + 1);
+    return groupTree(store.getDebtorGroups(companyId), parties.map((p) => p.group)).map((g) => ({ ...g, customers: count.get(g.name) ?? 0 }));
   }
 
   saveSettings(companyId, input = {}) {
@@ -540,6 +690,13 @@ export class OutstandingReminderService {
       if (raw && !phone) throw new OrError('Test number is not a valid mobile number.');
       patch.testNumber = phone;
     }
+    if ('ledgerGroups' in input) {
+      const list = input.ledgerGroups;
+      if (list === null || list === undefined || (Array.isArray(list) && list.length === 0)) patch.ledgerGroups = null; // all groups
+      else if (!Array.isArray(list) || list.length > 500 || list.some((g) => typeof g !== 'string' || !g.trim() || g.length > 200)) {
+        throw new OrError('Groups: choose the groups again.');
+      } else patch.ledgerGroups = [...new Set(list.map((g) => g.trim()))];
+    }
     if ('sendFromHour' in input) int('sendFromHour', 0, 23, 'Sending starts at (hour)');
     if ('sendToHour' in input) int('sendToHour', 1, 24, 'Sending ends at (hour)');
     const next = { ...settingsOf(companyId), ...patch };
@@ -571,6 +728,7 @@ export class OutstandingReminderService {
       if (e.qualifies && !skipped) nextAt = lastAttempt ? Math.max(lastAttempt + intervalMs, this.#now()) : this.#now();
       return {
         ledger: e.ledger,
+        group: e.group,
         mobile: e.mobileRaw,
         phone: e.phone,
         total: e.total,
@@ -602,6 +760,15 @@ export class OutstandingReminderService {
   // "Sync now": reads Tally (no sending), also when the feature is off.
   async syncNow(companyId) {
     requireCompany(companyId);
+    // Through the Action Queue like the timed sync (its Tally limits apply; never two syncs of
+    // one company at once). A timed sync already waiting / running is used instead.
+    if (!this.#queue.inline && this.#queue.started) {
+      const outcome = await this.#queue.run(this.#cycleJob(companyId, { send: false }), { timeoutMs: 20 * 60_000 });
+      if (outcome.status !== 'done') {
+        throw new OrError(outcome.status === 'pending' ? 'The sync is still waiting in the Action Queue (see Action Queue). The list updates when it is done.' : outcome.error || `The sync is ${outcome.status} in the Action Queue.`);
+      }
+      return this.preview(companyId);
+    }
     const result = await this.runCycle(companyId, { send: false });
     if (!result.ok) throw new OrError(result.error);
     return this.preview(companyId);
@@ -620,7 +787,7 @@ export class OutstandingReminderService {
       if (settings.testMode && !phoneOf(settings.testNumber)) throw new OrError('Test mode is on: enter and save the test number first.');
       let synced;
       try {
-        synced = await this.#sync(company);
+        synced = await this.#sync(company, { why: `Sync before Send now (${ledger})` });
       } catch (error) {
         store.saveSyncState(companyId, { lastError: errorText(error) });
         this.#publish();
@@ -631,7 +798,7 @@ export class OutstandingReminderService {
       const today = todayUtc(this.#now());
       // Manual: the amount limit does not apply; list the overdue bills, or all
       // pending bills when none is overdue yet.
-      let e = evaluate(customer, { ...settings, minAmount: 0, maxAmount: 0 }, today);
+      let e = evaluate(customer, { ...settings, minAmount: 0, maxAmount: 0, groupFilter: null }, today);
       if (e.overdueBills.length === 0) {
         const all = customer.bills.filter((b) => b.amount > 0).map((b) => ({ ...b, overdueDays: b.dueDate === null ? null : Math.round((today - b.dueDate) / 86_400_000) }));
         e = { ...e, overdueBills: all, overdueAmount: Math.min(customer.total, all.reduce((s, b) => s + b.amount, 0)) };
@@ -662,6 +829,83 @@ export class OutstandingReminderService {
     const r = store.getReminder(id);
     if (!r || r.companyId !== companyId) throw new OrError('Reminder not found.');
     return r;
+  }
+
+  // ---------------------------------------------------------------- activity log
+
+  // One list, newest first: syncs, reminders (sent / failed / skipped / waiting) and the
+  // requests sent to Tally for this company.
+  activityLog(companyId) {
+    const company = requireCompany(companyId);
+    const rows = [
+      ...orActivity.list(companyId).map((e) => ({ key: `e${e.id}`, ref: { kind: 'event', id: e.id }, at: e.at, source: e.source, title: e.title, detail: e.detail, status: e.status, ms: e.ms, hasBody: e.hasBody })),
+      // Reminders from the reminder log (database): still there after the app restarted.
+      // A reminder that also has its live row (with the step times) is shown once.
+      ...this.#savedReminderRows(companyId, orActivity.list(companyId)),
+      ...orTallyLog.list({ company: company.name }).map((e) => ({
+        key: `t${e.id}`,
+        ref: { kind: 'tally', id: e.id },
+        at: e.at,
+        source: 'tally',
+        title: e.name,
+        detail: [e.kind, e.requestId].filter(Boolean).join(' · '),
+        result: e.error || e.summary,
+        status: e.status,
+        ms: e.ms,
+        bytes: e.bytes,
+        hasBody: true,
+      })),
+    ];
+    return rows.sort((a, b) => b.at - a.at).slice(0, 600);
+  }
+
+  #savedReminderRows(companyId, events) {
+    const live = new Set();
+    for (const e of events) for (const code of String(e.detail ?? '').match(/REM-\d+/g) ?? []) live.add(code);
+    return store
+      .listReminders(companyId, { limit: 300 })
+      .filter((r) => !live.has(r.code))
+      .map((r) => {
+        const ok = r.status === 'SENT';
+        const pdf = (r.bills ?? []).filter((b) => b.pdf === 'sent');
+        const notPrinted = (r.bills ?? []).filter((b) => b.pdf === 'failed').length;
+        return {
+          key: `r${r.id}`,
+          ref: { kind: 'reminder', id: r.id },
+          at: r.createdAt,
+          source: 'reminder',
+          title: `${ok ? 'Reminder sent' : 'Reminder failed'}${r.test ? ' (test)' : ''}${r.trigger === 'manual' ? ' · Send now' : ''}`,
+          detail: [
+            `${r.code} · ${r.ledger}${r.sentTo ? ` → +${r.sentTo}` : ''}${r.senderNumber ? ` (from +${r.senderNumber})` : ''}`,
+            ok ? null : r.error,
+            pdf.length || notPrinted ? `PDF: ${pdf.length} bill(s)${pdf.length ? ` (${pdf.slice(0, 10).map((b) => b.ref).join(', ')})` : ''}${notPrinted ? `, ${notPrinted} not printed` : ''}` : 'Text only (no PDF)',
+          ].filter(Boolean).join('\n'),
+          status: ok ? 'ok' : 'error',
+          ms: null,
+          hasBody: Boolean(r.message),
+        };
+      });
+  }
+
+  // A row's full texts: the reminder message, or the Tally request / answer XML.
+  activityEntry(ref) {
+    if (ref?.kind === 'reminder') {
+      const r = store.getReminder(ref.id);
+      return r ? { request: '', response: r.message ?? '' } : null;
+    }
+    if (ref?.kind === 'tally') {
+      const e = orTallyLog.get(ref.id);
+      return e ? { request: e.request, response: e.response, url: e.url, company: e.company, filter: e.filter, error: e.error } : null;
+    }
+    const e = orActivity.get(ref?.id);
+    return e ? { request: e.request, response: e.response } : null;
+  }
+
+  // Clears the kept events and Tally requests (the reminder log in the database stays).
+  clearActivity(companyId) {
+    requireCompany(companyId);
+    orActivity.clear(companyId);
+    orTallyLog.clear();
   }
 
   // Removed companies: turned off only. Settings, parties, skip list and log are kept and

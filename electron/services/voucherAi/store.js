@@ -307,3 +307,14 @@ export const listLog = (entryId) =>
     .prepare('SELECT * FROM vai_log WHERE entry_id = ? ORDER BY id')
     .all(entryId)
     .map((r) => ({ id: r.id, at: r.at, action: r.action, detail: r.detail }));
+
+// All vouchers' steps of a company, newest first (for the activity log).
+export const listCompanyLog = (companyId, { limit = 300 } = {}) =>
+  db()
+    .prepare(
+      `SELECT l.id, l.at, l.action, l.detail, e.code, e.voucher_type, e.voucher_number
+         FROM vai_log l JOIN vai_entries e ON e.id = l.entry_id
+        WHERE e.company_id = ? ORDER BY l.id DESC LIMIT ?`,
+    )
+    .all(companyId, limit)
+    .map((r) => ({ id: r.id, at: r.at, action: r.action, detail: r.detail, code: r.code, voucherType: r.voucher_type, voucherNumber: r.voucher_number }));

@@ -38,6 +38,8 @@ import { outstandingReminderService } from './services/outstanding/index.js';
 import { voucherAiService } from './services/voucherAi/index.js';
 import { masterAiService } from './services/masterAi/index.js';
 import { maiTallyLog } from './services/masterAi/activity.js';
+import { vaiTallyLog } from './services/voucherAi/activity.js';
+import { orTallyLog } from './services/outstanding/activity.js';
 import { customerRequestsService } from './services/customerRequests/index.js';
 import { reportsAiService } from './services/reportsAi/index.js';
 import { assistantService } from './services/assistant/index.js';
@@ -375,7 +377,7 @@ function startServices() {
   // Registered on the router BEFORE Voucher Approval: it takes only messages of its own
   // senders and leaves approval replies to Voucher Approval.
   voucherAiService.init({
-    tallyClient: createTallyClient({ timeoutMs: 30_000 }),
+    tallyClient: createTallyClient({ timeoutMs: 30_000, fetch: vaiTallyLog.wrapFetch() }),
     getTallyConfig: () => tallyService.getConfig(),
     whatsapp: whatsappService,
     router: messageRouter,
@@ -462,7 +464,18 @@ function startServices() {
   tallyService.on('companies-changed', () => customerRequestsService.pruneCompanies());
   // Feature 2: Outstanding Reminders - syncs customers' pending bills, sends reminders.
   outstandingReminderService.init({
-    tallyClient: createTallyClient({ timeoutMs: 30_000 }),
+    // Its OWN TallyGuard (nothing shared with Voucher Approval): one request at a time, within
+    // the Action Queue "Tally requests" limit (N every M min), and after a timeout nothing more
+    // until Tally answers - a big sync cannot flood Tally. 120 s: each request gets its full
+    // time once it is sent (waiting for its turn does not count).
+    tallyClient: createTallyClient({
+      timeoutMs: 120_000,
+      fetch: new TallyGuard({
+        requestsPerMinute: () => actionQueue.getSettings().tallyRequestsPerMinute,
+        requestWindowMinutes: () => actionQueue.getSettings().tallyRequestsEveryMin,
+        requestTimeoutMs: 120_000,
+      }).wrapFetch(orTallyLog.wrapFetch()),
+    }),
     getTallyConfig: () => tallyService.getConfig(),
     whatsapp: whatsappService,
     renderPdf: renderVoucherPdf, // bill-wise reminders: each bill's Tally invoice print

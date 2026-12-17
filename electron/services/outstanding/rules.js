@@ -64,6 +64,46 @@ export function fifoBills(debits, total, creditDays = 0, openingDate = null) {
 // One customer from Tally -> what the screens and the sender need.
 // Overdue bills = bills at least `minOverdueDays` past due (a bill without a
 // date counts only when minOverdueDays is 0).
+// ---------------------------------------------------------------- Tally groups
+
+// The debtor groups as a tree, in display order: [{ name, parent, depth }]. groups: from
+// Tally ([{ name, parent }]); names: more group names (e.g. customers' groups) not in it.
+// A group whose parent is not in the list is a top group (e.g. Sundry Debtors itself).
+export function groupTree(groups = [], names = []) {
+  const byName = new Map();
+  for (const g of groups) if (g?.name && !byName.has(g.name)) byName.set(g.name, { name: g.name, parent: g.parent ?? null });
+  for (const n of names) if (n && !byName.has(n)) byName.set(n, { name: n, parent: null });
+  for (const g of byName.values()) if (g.parent && !byName.has(g.parent)) g.parent = null;
+  const children = new Map();
+  for (const g of byName.values()) children.set(g.parent, [...(children.get(g.parent) ?? []), g]);
+  const out = [];
+  const walk = (parent, depth, seen) => {
+    for (const g of (children.get(parent) ?? []).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (seen.has(g.name)) continue; // a loop in the data: never forever
+      seen.add(g.name);
+      out.push({ name: g.name, parent: g.parent, depth });
+      walk(g.name, depth + 1, seen);
+    }
+  };
+  walk(null, 0, new Set());
+  return out;
+}
+
+// The chosen groups with all their sub-groups (a Set), or null = all groups.
+export function groupFilterOf(selected, groups = []) {
+  if (!Array.isArray(selected) || selected.length === 0) return null;
+  const children = new Map();
+  for (const g of groups) if (g?.parent) children.set(g.parent, [...(children.get(g.parent) ?? []), g.name]);
+  const set = new Set();
+  const add = (name) => {
+    if (set.has(name)) return;
+    set.add(name);
+    for (const c of children.get(name) ?? []) add(c);
+  };
+  for (const name of selected) add(name);
+  return set;
+}
+
 export function evaluate(customer, settings, today) {
   const bills = customer.bills.map((b) => ({ ...b, overdueDays: overdueDays(b.dueDate, today) }));
   const minDays = settings.minOverdueDays ?? 0;
@@ -80,12 +120,15 @@ export function evaluate(customer, settings, today) {
   const phone = phoneOf(customer.mobile);
   let reason = null;
   if (customer.total <= 0.005) reason = 'Nothing outstanding';
+  // settings.groupFilter: Set of the chosen groups and their sub-groups (null = all groups).
+  else if (settings.groupFilter && !settings.groupFilter.has(customer.group ?? '')) reason = 'Group not selected';
   else if (overdue.length === 0) reason = minDays > 0 ? `No bill ${minDays}+ days overdue` : 'No bill due yet';
   else if (overdueAmount + 0.005 < (settings.minAmount ?? 0)) reason = `Overdue ${money(overdueAmount)} is below ${money(settings.minAmount)}`;
   else if ((settings.maxAmount ?? 0) > 0 && overdueAmount - 0.005 > settings.maxAmount) reason = `Overdue ${money(overdueAmount)} is above ${money(settings.maxAmount)}`;
   else if (!phone) reason = customer.mobile ? 'Mobile number in ledger is not valid' : 'No mobile number in ledger';
   return {
     ledger: customer.ledger,
+    group: customer.group ?? null,
     mobileRaw: customer.mobile ?? null,
     phone,
     total: customer.total,

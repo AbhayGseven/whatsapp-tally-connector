@@ -180,6 +180,28 @@ export function ledgerEntriesRequest(company, ledger) {
 }
 
 // The company's "Books beginning from" date: an opening balance dates from then.
+// The groups under Sundry Debtors (all levels): name and parent. Light (no ledgers, no bills).
+export function debtorGroupsRequest(company) {
+  return envelope(
+    company,
+    'WATCDebtorGroups',
+    `<COLLECTION NAME="WATCDebtorGroups" ISMODIFY="No"><TYPE>Group</TYPE>
+      <FETCH>NAME, PARENT</FETCH>
+      <FILTER>WATCIsDebtorGroup</FILTER></COLLECTION>
+    <SYSTEM TYPE="Formulae" NAME="WATCIsDebtorGroup">$$IsBelongsTo:$$GroupSundryDebtors</SYSTEM>`,
+  );
+}
+
+// -> [{ name, parent }]
+export function parseDebtorGroups(xml) {
+  const groups = [];
+  for (const m of dataPart(check(xml)).matchAll(/(<GROUP\b[^>]*>)([\s\S]*?)<\/GROUP>/gi)) {
+    const name = (attr(m[1], 'NAME') || childText(m[2], 'NAME')).trim();
+    if (name) groups.push({ name, parent: childText(m[2], 'PARENT').trim() || null });
+  }
+  return groups;
+}
+
 export function companyBooksRequest(company) {
   return envelope(
     company,
@@ -301,8 +323,13 @@ export function createOutstandingSource(client) {
   return {
     // ledgerWise: the balance of each ledger is split into its pending entries by FIFO
     // (Tally's standard for a running account) instead of reading bill-wise bills.
-    async fetch(config, company, { ledgerWise = false } = {}) {
-      const debtors = parseDebtors(await client.postXml(config, debtorsRequest(company)));
+    // onlyGroups: Set of Tally groups (with their sub-groups) - the bills are asked ONLY for
+    // customers in them (no request at all for the others: less work for Tally). null = all.
+    // stats (optional): gets otherGroups = how many owing customers were left out.
+    async fetch(config, company, { ledgerWise = false, onlyGroups = null, stats = null } = {}) {
+      const all = parseDebtors(await client.postXml(config, debtorsRequest(company)));
+      const debtors = onlyGroups ? all.filter((l) => onlyGroups.has(l.group ?? '')) : all;
+      if (stats) stats.otherGroups = all.filter((l) => -l.closingBalance > 0.005).length - debtors.filter((l) => -l.closingBalance > 0.005).length;
       const customers = [];
       // Ledger-wise: Tally's voucher types (to leave out non-accounting vouchers such as
       // orders) and the books beginning date (the date of an opening balance), once per
@@ -338,9 +365,14 @@ export function createOutstandingSource(client) {
         }
         // Bill-wise off (or no bills found): the whole balance, without a date.
         if (bills.length === 0) bills = [{ ref: 'On account', billDate: null, dueDate: null, amount: total }];
-        customers.push({ ledger: ledger.name, mobile: ledger.mobile, total, billWise: ledger.billWise, bills });
+        customers.push({ ledger: ledger.name, group: ledger.group, mobile: ledger.mobile, total, billWise: ledger.billWise, bills });
       }
       return customers;
+    },
+
+    // The groups under Sundry Debtors (for "reminders only for these groups").
+    async debtorGroups(config, company) {
+      return parseDebtorGroups(await client.postXml(config, debtorGroupsRequest(company)));
     },
 
     // Bill name -> the voucher it came from (type, number, date, items), for one customer.

@@ -208,3 +208,17 @@ test('laptop off 2 days, remind every 1 day: ONE reminder per customer after sta
   await drain();
   assert.equal(toAbc(), 3, 'the next reminder one day later');
 });
+
+test('"Sync now" job (send: false) only reads Tally through the queue - nothing is queued or sent; a timed run joins it', async () => {
+  tally.requests = [];
+  const job = queue.enqueue({ kind: 'or.cycle', companyId: 'c1', feature: 'outstanding', title: 'Sync now', payload: { companyId: 'c1', send: false }, dedupeKey: 'or.cycle:c1' });
+  // A timed run while it waits: the same job, not a second one.
+  const again = queue.enqueue({ kind: 'or.cycle', companyId: 'c1', feature: 'outstanding', title: 'Read outstanding', payload: { companyId: 'c1' }, dedupeKey: 'or.cycle:c1' });
+  assert.equal(again.id, job.id);
+  await drain();
+  assert.equal(queue.get(job.id).status, 'done');
+  assert.ok(tally.requests.some((r) => r.id === 'WATCDebtors'), 'Tally was read');
+  assert.equal(queue.list({ status: 'pending', companyId: 'c1', feature: 'outstanding' }).filter((j) => j.kind === 'or.send').length, 0, 'no reminder queued');
+  assert.equal(sent.length, 0);
+  assert.ok(svc.preview('c1').syncState.lastSyncAt, 'the list is updated');
+});

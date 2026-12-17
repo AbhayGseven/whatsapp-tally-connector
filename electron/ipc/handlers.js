@@ -270,6 +270,15 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRu
     const { companyId, entryId } = requireObject(payload);
     return voucherAiService.cancelEntry(vaiCompany(companyId), entryId);
   });
+  handle('vai:activity-log', isTrustedSender, (companyId) => voucherAiService.activityLog(vaiCompany(companyId)));
+  handle('vai:activity-entry', isTrustedSender, (payload) => {
+    const { kind, id } = requireObject(payload);
+    return voucherAiService.activityEntry({ kind: kind === 'tally' ? 'tally' : 'event', id: Number(id) });
+  });
+  handle('vai:activity-clear', isTrustedSender, (companyId) => {
+    voucherAiService.clearActivity(vaiCompany(companyId));
+    return true;
+  });
 
   // ---- Feature 4: Master with AI (settings and senders per company, entries).
   const maiCompany = (id) => {
@@ -496,6 +505,15 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRu
   handle('or:send-now', isTrustedSender, (payload) => {
     const { companyId, ledger } = requireObject(payload);
     return outstandingReminderService.sendNow(vaCompany(companyId), orLedger(ledger));
+  });
+  handle('or:activity-log', isTrustedSender, (companyId) => outstandingReminderService.activityLog(vaCompany(companyId)));
+  handle('or:activity-entry', isTrustedSender, (payload) => {
+    const { kind, id } = requireObject(payload);
+    return outstandingReminderService.activityEntry({ kind: kind === 'tally' || kind === 'reminder' ? kind : 'event', id: Number(id) });
+  });
+  handle('or:activity-clear', isTrustedSender, (companyId) => {
+    outstandingReminderService.clearActivity(vaCompany(companyId));
+    return true;
   });
   handle('or:set-skip', isTrustedSender, (payload) => {
     const { companyId, ledger, skip } = requireObject(payload);
