@@ -15,6 +15,12 @@ rules_version = '2';
 //                             (Block, or Convert to paid = add the serial to serials/).
 //   public/settings           sales contact and trial settings; the admin edits it.
 //
+// Your own access token (outside software): Create / Update / Delete of serials and trials
+// are allowed in ONE documents:commit request that also writes keychecks/<what>_<serial>
+// = {token: <your token>, at: Google's time}. The token's SHA-256 must be in tokenHashes()
+// and "at" must be this request's time (an old key check cannot be used again); key checks
+// can never be read. Read and List are public. See firebase/api/README.md.
+//
 // Admin = this Google account, signed in on the admin page (firebase/hosting).
 // API client = the e-mail/password API accounts another app logs in with (isApiClient:
 // Serial API, tally@gseven.in; firebase/api): the same serial CRUD as the admin, nothing else.
@@ -37,8 +43,40 @@ service cloud.firestore {
         && request.auth.token.firebase.sign_in_provider == 'password';
     }
 
+    // PUBLIC API SWITCH. true: anyone - no login, no token - may create, update, delete
+    // and list serials, reset PCs and list / block / delete free trials (the data checks
+    // below still apply). That means anyone can give a Tally a free licence or delete
+    // customers. false: only the admin and the API accounts (login) may do that.
+    // Change it, then: firebase deploy --only firestore:rules
+    function publicApi() {
+      return false;
+    }
+
+    // YOUR ACCESS TOKENS - only their SHA-256 (hex). Kept by firebase/scripts/api-token.mjs
+    // from .env (LICENCE_API_TOKENS); never the tokens themselves.
+    function tokenHashes() {
+      return ['8a4986f28c2d347b16f1fa53d8266d5392ba1383569a93e7a5492f0171ba4e4f', '4454597f4d1c50a45ac104edcaf90116eaaa30d0cb0b4254b0c7cf318fd9fef5']; // TOKEN-HASHES
+    }
+
+    function validKeyCheck(d) {
+      return d.keys().hasOnly(['token', 'at'])
+        && d.token is string && d.token.size() <= 200
+        && hashing.sha256(d.token).toHexString().lower() in tokenHashes()
+        && d.at == request.time;
+    }
+
+    // This request also wrote a valid key check for it (keychecks/<id>, at = now).
+    function keyed(id) {
+      return getAfter(/databases/$(database)/documents/keychecks/$(id)).data.at == request.time;
+    }
+
+    match /keychecks/{id} {
+      allow read, delete: if false;
+      allow create, update: if id.matches('^(serials|trials)_[0-9]{6,20}$') && validKeyCheck(request.resource.data);
+    }
+
     function canManage() {
-      return isAdmin() || isApiClient();
+      return publicApi() || isAdmin() || isApiClient();
     }
 
     function validSerial(data) {
@@ -58,13 +96,16 @@ service cloud.firestore {
     }
 
     match /serials/{serial} {
-      allow get: if true;
-      allow list, delete: if canManage();
-      allow create, update: if canManage() && serial.matches('^[0-9]{6,20}$') && validSerial(request.resource.data);
+      allow get, list: if true; // public
+      allow delete: if canManage() || keyed('serials_' + serial);
+      allow create, update: if (canManage() || keyed('serials_' + serial))
+        && serial.matches('^[0-9]{6,20}$') && validSerial(request.resource.data);
 
       match /pcs/{slot} {
         allow get: if true;
-        allow list, delete: if canManage();
+        allow list: if canManage();
+        // reset a PC: the admin / API accounts, or your token (key check for this serial)
+        allow delete: if canManage() || keyed('serials_' + serial);
         allow update: if false;
         allow create: if slot.matches('^[1-9][0-9]?$')
           && int(slot) <= get(/databases/$(database)/documents/serials/$(serial)).data.get('max_pcs', 1)
@@ -81,13 +122,18 @@ service cloud.firestore {
     }
 
     match /trials/{serial} {
-      allow get: if true;
-      allow list: if canManage();
-      // the admin may block a trial (status) - nothing else changes
-      allow update: if canManage()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
-        && request.resource.data.status in ['Active', 'Blocked'];
-      allow delete: if canManage();
+      allow get, list: if true; // public
+      // Gseven edits: status (block / unblock), trial_days (this trial's length, instead of
+      // public/settings.trial_days) and notes - machine, PC and start never change
+      allow update: if (canManage() || keyed('trials_' + serial))
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'trial_days', 'notes'])
+        && request.resource.data.get('status', 'Active') in ['Active', 'Blocked']
+        && (!('trial_days' in request.resource.data)
+            || (request.resource.data.trial_days is int
+                && request.resource.data.trial_days >= 1 && request.resource.data.trial_days <= 90))
+        && (!('notes' in request.resource.data)
+            || (request.resource.data.notes is string && request.resource.data.notes.size() <= 1000));
+      allow delete: if canManage() || keyed('trials_' + serial);
       allow create: if serial.matches('^[0-9]{6,20}$')
         && !exists(/databases/$(database)/documents/serials/$(serial))
         && (!exists(/databases/$(database)/documents/public/settings)

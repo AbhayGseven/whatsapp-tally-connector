@@ -13,6 +13,8 @@ const values = [
   ['api_key', requireEnv('FIREBASE_API_KEY'), 'default'],
   ['email', requireEnv('SERIAL_API_EMAIL'), 'default'],
   ['password', requireEnv('SERIAL_API_PASSWORD'), 'secret'],
+  // your own access token (the first in LICENCE_API_TOKENS) for Create / Update / Delete
+  ['access_token', (process.env.LICENCE_API_TOKENS || '').split(',')[0].split(':').slice(1).join(':'), 'secret'],
 ];
 const file = path.join(path.dirname(fileURLToPath(import.meta.url)), 'local.postman_environment.json');
 const env = {

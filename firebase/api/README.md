@@ -8,6 +8,16 @@ manage `serials` and their PC places, and nothing else. Free on the Spark plan.
 - **Python**: use `gwt_serials.py` (one file, standard library only), see below.
 - **Any other language**: the HTTP calls are in *REST reference*.
 
+> **Your own access token (current setup):** Read and List are public. Create / Update /
+> Delete need your token: send ONE `POST .../documents:commit` with two writes - a key check
+> `keychecks/<serials|trials>_<serial>` = `{"token": "<your token>"}` with
+> `"updateTransforms": [{"fieldPath": "at", "setToServerValue": "REQUEST_TIME"}]`, then the
+> change. Firebase checks the token's SHA-256 against `tokenHashes()` in `../firestore.rules`.
+> Tokens: `node firebase/scripts/api-token.mjs new|list|remove <label>` (kept in `.env`
+> LICENCE_API_TOKENS), then `firebase deploy --only firestore:rules`. Postman:
+> `serial-api.postman_collection.json` ("Licences · Firebase (your token)"). The login steps
+> below still work for the API accounts.
+
 ## Credentials
 
 | | |
