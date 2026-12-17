@@ -37,6 +37,7 @@ import { NetClock } from './services/netClock.js';
 import { outstandingReminderService } from './services/outstanding/index.js';
 import { voucherAiService } from './services/voucherAi/index.js';
 import { masterAiService } from './services/masterAi/index.js';
+import { maiTallyLog } from './services/masterAi/activity.js';
 import { customerRequestsService } from './services/customerRequests/index.js';
 import { reportsAiService } from './services/reportsAi/index.js';
 import { assistantService } from './services/assistant/index.js';
@@ -390,7 +391,8 @@ function startServices() {
   // Registered AFTER Voucher with AI (its senders' messages stay there) and BEFORE Voucher
   // Approval (approval replies are passed on).
   masterAiService.init({
-    tallyClient: createTallyClient({ timeoutMs: 30_000 }),
+    // Every request of this feature to Tally is logged (its Activity log, kept in memory).
+    tallyClient: createTallyClient({ timeoutMs: 30_000, fetch: maiTallyLog.wrapFetch() }),
     getTallyConfig: () => tallyService.getConfig(),
     whatsapp: whatsappService,
     router: messageRouter,

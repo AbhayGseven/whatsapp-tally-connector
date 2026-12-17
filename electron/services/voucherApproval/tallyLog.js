@@ -35,8 +35,12 @@ const NAMES = {
   WATCVoucherTypes: 'Voucher types',
 };
 
-// What a request asks for, read from its XML.
-export function describeRequest(body) {
+// What an Import request of Voucher Approval does.
+const vaImportName = (xml) => (/<ISOPTIONAL>No<\/ISOPTIONAL>/i.test(xml) ? 'Approve: make voucher Regular' : 'Reject: write narration');
+
+// What a request asks for, read from its XML. names / importName: another feature's words
+// (by default Voucher Approval's).
+export function describeRequest(body, { names = NAMES, importName = vaImportName } = {}) {
   const xml = String(body ?? '');
   if (!xml) return { kind: 'GET', requestId: '', name: 'Is Tally running?', company: '', voucherType: '', dates: '', filter: '' };
   const kind = tag(xml, 'TALLYREQUEST') || 'Request';
@@ -49,10 +53,8 @@ export function describeRequest(body) {
     unescape(xml.match(/<CHILDOF>"?([^"<]*)"?<\/CHILDOF>/i)?.[1] ?? '') ||
     filter.match(/\$VoucherTypeName = "([^"]*)"/i)?.[1] ||
     unescape(xml.match(/VCHTYPE="([^"]*)"/i)?.[1] ?? '');
-  let name = NAMES[id] ?? (id || kind);
-  if (/^import$/i.test(kind)) {
-    name = /<ISOPTIONAL>No<\/ISOPTIONAL>/i.test(xml) ? 'Approve: make voucher Regular' : 'Reject: write narration';
-  }
+  let name = names[id] ?? NAMES[id] ?? (id || kind);
+  if (/^import$/i.test(kind)) name = importName(xml);
   if (id === 'WATCVaChanged' && /\$IsOptional/i.test(filter)) name = 'Scan: Optional vouchers (first scan)';
   return {
     kind,
@@ -64,6 +66,8 @@ export function describeRequest(body) {
     filter,
   };
 }
+
+const MASTERS = /<(LEDGER|GROUP|STOCKITEM|STOCKGROUP|STOCKCATEGORY|UNIT|GODOWN|COSTCENTRE|COSTCATEGORY|COMPANY)\b/;
 
 // What came back: a count of vouchers / objects and Tally's own error, if any.
 function describeResponse(text, requestId) {
@@ -80,6 +84,7 @@ function describeResponse(text, requestId) {
   else if (requestId === 'WATCVoucherTypes') summary = `${(data.match(/<VOUCHERTYPE\b/gi) ?? []).length} voucher type(s)`;
   else if (/<HTML/i.test(text)) summary = 'Print page (HTML)';
   else if (companyList) summary = 'List of open companies';
+  else if (MASTERS.test(data)) summary = `${(data.match(new RegExp(MASTERS.source, 'gi')) ?? []).length} master(s)`;
   else if (/<RESPONSE>/i.test(text)) summary = tag(text, 'RESPONSE').replace(/<[^>]*>/g, ' ').trim().slice(0, 80);
   else summary = 'No vouchers';
   return { summary, tallyError: lineError || (errors ? `${errors} error(s)` : '') };
@@ -90,8 +95,10 @@ export class TallyLog {
   #nextId = 1;
   #listeners = new Set();
 
-  constructor({ now = () => Date.now() } = {}) {
+  // names / importName: how this feature's requests are called (see describeRequest).
+  constructor({ now = () => Date.now(), names = NAMES, importName = vaImportName } = {}) {
     this.now = now;
+    this.describe = { names, importName };
   }
 
   onChange(listener) {
@@ -123,7 +130,7 @@ export class TallyLog {
       const entry = this.#add({
         id: this.#nextId++,
         at: this.now(),
-        ...describeRequest(body),
+        ...describeRequest(body, this.describe),
         url: String(url).replace(/\/\/[^/@]*@/, '//'), // never a user:password part
         status: 'running',
         ms: null,

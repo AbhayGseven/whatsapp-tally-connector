@@ -76,103 +76,85 @@ onMounted(async () => {
   <template v-else>
     <p v-if="message" class="alert" :class="`alert--${message.tone}`">{{ message.text }}</p>
 
-    <div class="columns">
-      <!-- Open in Tally -->
-      <section class="card">
-        <div class="card__head">
-          <h2>Open in Tally</h2>
-          <button type="button" class="btn" :disabled="!!store.busy" @click="refresh">
-            {{ store.busy === 'list' ? 'Loading…' : 'Refresh' }}
-          </button>
-        </div>
-        <p class="muted hint">Companies currently open in Tally at <span class="mono">{{ status.tally.url }}</span>.</p>
-        <p v-if="syncedLabel" class="sync" :class="{ 'sync--stale': store.fromSaved && store.busy !== 'list' }">
-          <template v-if="store.fromSaved && store.busy !== 'list'">
-            Tally could not be reached. Showing the list saved at the last sync ({{ syncedLabel }}).
-          </template>
-          <template v-else>Last synced {{ syncedLabel }}</template>        </p>
+    <!-- One list: companies open in Tally but not added yet (top), then the connected ones. -->
+    <section class="card">
+      <div class="card__head">
+        <h2>Companies <span class="count">{{ notAdded.length + connected.length }}</span></h2>
+        <button type="button" class="btn" :disabled="!!store.busy" @click="refresh">
+          {{ store.busy === 'list' ? 'Loading…' : 'Refresh' }}
+        </button>
+      </div>
+      <p v-if="syncedLabel && store.fromSaved && store.busy !== 'list'" class="sync sync--stale">
+        Tally not reachable — showing the last saved list.
+      </p>
 
-        <p v-if="store.busy === 'list' && !store.loadedOpen" class="muted">Asking Tally…</p>
-        <p v-else-if="store.loadedOpen && store.openCompanies.length === 0" class="muted">
-          No company is open in Tally. Open one in Tally, then click Refresh.
-        </p>
-        <p v-else-if="store.loadedOpen && notAdded.length === 0" class="muted">
-          All open companies are connected. Open another company in Tally, then click Refresh.
-        </p>
-        <ul v-else class="list">
-          <li v-for="company in notAdded" :key="store.companyKey(company)">
-            <div class="info">
-              <div class="name">{{ company.name }}</div>
-              <div class="meta">
-                <span v-if="company.companyNumber">No. {{ company.companyNumber }}</span>
-              </div>
+      <p v-if="store.busy === 'list' && !store.loadedOpen && connected.length === 0" class="muted">Asking Tally…</p>
+      <p v-else-if="store.loadedOpen && store.openCompanies.length === 0 && connected.length === 0" class="muted">
+        No company open in Tally.
+      </p>
+
+      <ul v-if="notAdded.length || connected.length" class="list">
+        <!-- Open in Tally, not added yet -->
+        <li v-for="company in notAdded" :key="`open:${store.companyKey(company)}`" class="row row--new">
+          <div class="info">
+            <div class="name">{{ company.name }}</div>
+            <div class="meta">
+              <span class="new">○ Not added</span>
+              <span class="ok">Open in Tally</span>
+              <span v-if="company.companyNumber">No. {{ company.companyNumber }}</span>
             </div>
-            <button
-              type="button"
-              class="btn btn--primary"
-              :disabled="!!store.busy"
-              @click="add(company)"
-            >
+          </div>
+          <div class="actions">
+            <button type="button" class="btn btn--primary" :disabled="!!store.busy" @click="add(company)">
               {{ store.busy === `add:${store.companyKey(company)}` ? 'Adding…' : 'Add' }}
             </button>
-          </li>
-        </ul>
-      </section>
+          </div>
+        </li>
 
-      <!-- Added / connected -->
-      <section class="card">
-        <div class="card__head">
-          <h2>Connected companies</h2>
-          <span class="muted">{{ connected.length }}</span>
-        </div>
-        <p class="muted hint">Each connected company can link one or more WhatsApp numbers.</p>
-
-        <p v-if="connected.length === 0" class="muted">No company connected yet. Add one from the list on the left.</p>
-        <ul v-else class="list">
-          <li v-for="company in connected" :key="company.id">
-            <div class="info">
-              <div class="name">{{ company.name }}</div>
-              <div class="meta">
-                <span class="ok">● Connected</span>
-                <span v-if="company.open === true" class="ok">Open in Tally</span>
-                <span v-else-if="company.open === false" class="warn">Not open in Tally</span>
-              </div>
-              <div class="meta">
-                <span v-if="numbersFor(company.id).length === 0" class="warn">No WhatsApp number linked</span>
-                <span v-else :class="linkedCount(company.id) === numbersFor(company.id).length ? 'ok' : 'warn'">
-                  WhatsApp: {{ linkedCount(company.id) }} of {{ numbersFor(company.id).length }} connected
-                </span>
+        <!-- Added / connected -->
+        <li v-for="company in connected" :key="company.id" class="row">
+          <div class="info">
+            <div class="name">{{ company.name }}</div>
+            <div class="meta">
+              <span class="ok">● Connected</span>
+              <span v-if="company.open === true" class="ok">Open in Tally</span>
+              <span v-else-if="company.open === false" class="warn">Not open in Tally</span>
+            </div>
+            <div class="meta">
+              <span v-if="numbersFor(company.id).length === 0" class="warn">No WhatsApp number linked</span>
+              <span v-else :class="linkedCount(company.id) === numbersFor(company.id).length ? 'ok' : 'warn'">
+                WhatsApp: {{ linkedCount(company.id) }} of {{ numbersFor(company.id).length }} connected
+              </span>
+            </div>
+          </div>
+          <template v-if="confirmRemove === company.id">
+            <div class="confirm-box" role="alertdialog" :aria-label="`Remove ${company.name}?`">
+              <strong>Remove {{ company.name }}?</strong>
+              <ul class="confirm-points">
+                <li v-if="numbersFor(company.id).length">Its WhatsApp number(s) will be logged out (also from Linked devices on the phone).</li>
+                <li>Voucher Approval and Outstanding Reminders will stop for this company.</li>
+                <li>Their configuration (rules, settings, logs) is kept and comes back, turned off, if you connect the same company again.</li>
+                <li>Nothing is changed in Tally.</li>
+              </ul>
+              <div class="confirm-actions">
+                <button type="button" class="btn btn--danger" :disabled="!!store.busy" @click="remove(company)">
+                  {{ store.busy === `remove:${company.id}` ? 'Removing…' : 'Yes, remove' }}
+                </button>
+                <button type="button" class="btn" :disabled="!!store.busy" @click="confirmRemove = null">Cancel</button>
               </div>
             </div>
-            <template v-if="confirmRemove === company.id">
-              <div class="confirm-box" role="alertdialog" :aria-label="`Remove ${company.name}?`">
-                <strong>Remove {{ company.name }}?</strong>
-                <ul class="confirm-points">
-                  <li v-if="numbersFor(company.id).length">Its WhatsApp number(s) will be logged out (also from Linked devices on the phone).</li>
-                  <li>Voucher Approval and Outstanding Reminders will stop for this company.</li>
-                  <li>Their configuration (rules, settings, logs) is kept and comes back, turned off, if you connect the same company again.</li>
-                  <li>Nothing is changed in Tally.</li>
-                </ul>
-                <div class="confirm-actions">
-                  <button type="button" class="btn btn--danger" :disabled="!!store.busy" @click="remove(company)">
-                    {{ store.busy === `remove:${company.id}` ? 'Removing…' : 'Yes, remove' }}
-                  </button>
-                  <button type="button" class="btn" :disabled="!!store.busy" @click="confirmRemove = null">Cancel</button>
-                </div>
-              </div>
-            </template>
-            <div v-else class="actions">
-              <button type="button" class="btn btn--primary" @click="connectWhatsApp(company)">
-                {{ numbersFor(company.id).length ? '+ Add WhatsApp' : 'Connect WhatsApp' }}
-              </button>
-              <button type="button" class="btn btn--danger-outline" @click="confirmRemove = company.id">Remove</button>
-            </div>
-          </li>
-        </ul>
+          </template>
+          <div v-else class="actions">
+            <button type="button" class="btn btn--primary" @click="connectWhatsApp(company)">
+              {{ numbersFor(company.id).length ? '+ Add WhatsApp' : 'Connect WhatsApp' }}
+            </button>
+            <button type="button" class="btn btn--danger-outline" @click="confirmRemove = company.id">Remove</button>
+          </div>
+        </li>
+      </ul>
 
-        <router-link v-if="connected.length" to="/whatsapp" class="btn next">Next: Connect WhatsApp →</router-link>
-      </section>
-    </div>
+      <router-link v-if="connected.length" to="/whatsapp" class="btn next">Next: Connect WhatsApp →</router-link>
+    </section>
   </template>
 </template>
 
@@ -189,14 +171,30 @@ onMounted(async () => {
   font-size: 16px;
   margin: 0 0 18px;
 }
-.columns {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 18px;
-  align-items: start;
+.count {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--bg);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  vertical-align: middle;
 }
-.columns .card {
-  margin: 0;
+.row {
+  padding: 12px 4px;
+}
+.row--new .name {
+  color: var(--text, inherit);
+}
+.meta .new {
+  color: var(--muted);
+  font-weight: 600;
+}
+.note {
+  font-size: 12.5px;
+  margin: 10px 0 0;
 }
 .card__head {
   display: flex;

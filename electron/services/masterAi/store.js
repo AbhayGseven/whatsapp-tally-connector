@@ -278,6 +278,17 @@ export function addLog(entryId, action, detail = null, at = Date.now()) {
   db().prepare('INSERT INTO mai_log (entry_id, at, action, detail) VALUES (?, ?, ?, ?)').run(entryId, at, action, detail == null ? null : String(detail).slice(0, 4000));
 }
 
+// Every master step of a company, newest first, with the master's code, type and name.
+export const listCompanyLog = (companyId, { limit = 300 } = {}) =>
+  db()
+    .prepare(
+      `SELECT l.id, l.at, l.action, l.detail, e.code, e.master_type, e.name
+         FROM mai_log l JOIN mai_entries e ON e.id = l.entry_id
+        WHERE e.company_id = ? ORDER BY l.id DESC LIMIT ?`,
+    )
+    .all(companyId, limit)
+    .map((r) => ({ id: r.id, at: r.at, action: r.action, detail: r.detail, code: r.code, masterType: r.master_type, name: r.name }));
+
 export const listLog = (entryId) =>
   db()
     .prepare('SELECT * FROM mai_log WHERE entry_id = ? ORDER BY id')
