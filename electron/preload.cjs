@@ -186,6 +186,8 @@ contextBridge.exposeInMainWorld(
           tallyPerMinute: Number(s?.tallyPerMinute),
           whatsappEveryMin: Number(s?.whatsappEveryMin),
           tallyEveryMin: Number(s?.tallyEveryMin),
+          tallyRequestsPerMinute: Number(s?.tallyRequestsPerMinute),
+          tallyRequestsEveryMin: Number(s?.tallyRequestsEveryMin),
           maxAttempts: Number(s?.maxAttempts),
           waitRetryMinutes: Number(s?.waitRetryMinutes),
           keepDays: Number(s?.keepDays),
@@ -242,6 +244,9 @@ contextBridge.exposeInMainWorld(
     }),
     mai: Object.freeze({
       getConfig: (companyId) => invoke('mai:get-config', asString(companyId)),
+      activityLog: (companyId) => invoke('mai:activity-log', asString(companyId)),
+      activityEntry: (ref) => invoke('mai:activity-entry', { kind: asString(ref?.kind), id: Number(ref?.id) }),
+      clearActivity: (companyId) => invoke('mai:activity-clear', asString(companyId)),
       saveSettings: (companyId, s) => invoke('mai:save-settings', { companyId: asString(companyId), settings: { enabled: s?.enabled === true } }),
       saveSender: (companyId, r) =>
         invoke('mai:save-sender', {

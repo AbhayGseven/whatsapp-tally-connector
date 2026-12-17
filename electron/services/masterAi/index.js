@@ -63,6 +63,7 @@ import {
   tidyName,
 } from './tallyMaster.js';
 import { DEFAULT_PROMPT, buildMessages, parseAnswers } from './ai.js';
+import { maiActivity, maiTallyLog } from './activity.js';
 
 export class MaiError extends Error {}
 
@@ -73,6 +74,27 @@ const MASTERS_TTL_MS = 2 * 60_000;
 const IDLE_CANCEL_MS = 2 * 60 * 60_000;
 const IDLE_CHECK_MS = 5 * 60_000;
 const FEATURE = 'master-ai';
+
+// The masters' own steps (mai_log) in the activity log: title and result.
+const MASTER_STEP = {
+  STARTED: { title: 'New master started', status: 'ok' },
+  AI: { title: 'AI read the details', status: 'ok' },
+  ASKED: { title: 'Asked the sender for details', status: 'wait' },
+  'ASKED TO CANCEL': { title: 'Asked: send details or OK to cancel', status: 'wait' },
+  'ASKED WHICH': { title: 'Asked which master (several waiting)', status: 'wait' },
+  'CONFIRM ASKED': { title: 'Summary sent - waiting for OK', status: 'wait' },
+  CONFIRMED: { title: 'Sender said OK', status: 'ok' },
+  READY: { title: 'Ready - creating in Tally', status: 'ok' },
+  SIMILAR: { title: 'Similar name found in Tally', status: 'wait' },
+  NEW: { title: 'Sender said: a different master', status: 'ok' },
+  CREATED: { title: 'Created in Tally', status: 'ok' },
+  EDITED: { title: 'Changed in Tally', status: 'ok' },
+  'ALREADY EXISTS': { title: 'Already exists in Tally', status: 'idle' },
+  ERROR: { title: 'Tally error - trying again', status: 'error' },
+  FAILED: { title: 'Failed', status: 'error' },
+  CANCELLED: { title: 'Cancelled', status: 'idle' },
+};
+const chatLabel = (msg) => (msg.isGroup ? msg.chatName || msg.chatId : msg.senderNumber ? `+${msg.senderNumber}` : msg.senderName || msg.chatId);
 const GROUP_JID = /^[\d-]+@g\.us$/;
 
 const CANCEL_OFFER_END = 'Reply OK to cancel this master, or send the details to create it.';
@@ -265,7 +287,10 @@ export class MasterAiService {
     const photo = Boolean(msg.image);
     if (!text && !photo) return false;
     const sender = await this.#match(msg);
-    if (!sender) return false;
+    if (!sender) {
+      this.#noteIgnored(msg);
+      return false;
+    }
     // Voucher Approval replies stay with Voucher Approval.
     if (msg.quotedId && approvalForMessage(msg.quotedId)) return false;
     if (/\bAPR[\s-]?\d/i.test(text)) return false;
@@ -282,7 +307,48 @@ export class MasterAiService {
         dedupeKey: msg.messageId ? `mai.in:${msg.accountId}:${msg.messageId}` : null,
       })
       .catch((error) => console.error('[master-ai] could not queue a message:', error?.message ?? error));
+    maiActivity.add({
+      companyId: msg.companyId,
+      source: 'whatsapp',
+      title: 'Message received',
+      detail: `From ${sender.name || chatLabel(msg)}${msg.senderName && sender.kind === 'group' ? ` (${msg.senderName})` : ''}: ${photo && !text ? '(photo)' : text.slice(0, 160)}`,
+      status: 'ok',
+    });
     return true;
+  }
+
+  // A message that was not taken: logged when it looks like it was meant for Master with AI
+  // (from a sender of this company that is off / set to another number, or a private chat
+  // whose number WhatsApp hides). Ordinary chats are not logged.
+  #noteIgnored(msg) {
+    try {
+      if (!msg.companyId || !msg.accountId) return;
+      const on = store.getSettings(msg.companyId).enabled;
+      const found = msg.isGroup
+        ? store.findSender(msg.companyId, 'group', msg.chatId)
+        : msg.senderNumber
+          ? store.findSender(msg.companyId, 'number', normalizePhone(msg.senderNumber))
+          : null;
+      let reason = null;
+      if (found) {
+        if (!on) reason = 'Master with AI is OFF for this company.';
+        else if (!found.enabled) reason = `The sender "${found.name || found.target}" is OFF.`;
+        else if (accountOf(found) !== msg.accountId) {
+          const phone = getAccount(accountOf(found))?.phoneNumber;
+          reason = `It came to another WhatsApp number of the company; this sender is set to "Received on" ${phone ? `+${phone}` : 'another number'}.`;
+        }
+      } else if (on && !msg.isGroup && !msg.senderNumber) {
+        const numberSenders = store.listSenders(msg.companyId).some((s) => s.kind === 'number' && s.enabled && accountOf(s) === msg.accountId);
+        if (numberSenders) reason = `WhatsApp shows only a privacy ID (${msg.chatId}) for this chat, not the phone number, so it could not be matched to a sender.`;
+      }
+      if (!reason) return;
+      maiActivity.add(
+        { companyId: msg.companyId, source: 'whatsapp', title: 'Message not read', detail: `From ${found?.name || chatLabel(msg)}: ${reason}`, status: 'idle' },
+        { dedupeKey: `ignored:${msg.companyId}:${msg.chatId}:${reason}`, dedupeMs: 5 * 60_000 },
+      );
+    } catch {
+      // the log never stops a message
+    }
   }
 
   #queueProcess(senderId, chatId, member = '') {
@@ -321,7 +387,7 @@ export class MasterAiService {
       companyId: sender.companyId,
       feature: FEATURE,
       title: `Master with AI: answer ${sender.name || chatId}: ${text.split('\n')[0].slice(0, 60)}`,
-      payload: { accountId: accountOf(sender), chatId, text },
+      payload: { accountId: accountOf(sender), chatId, text, companyId: sender.companyId },
     });
   }
 
@@ -358,17 +424,30 @@ export class MasterAiService {
       priority: 1, // instant: the sender waits for the answer
       lane: 'whatsapp',
       resources: ({ accountId }) => ({ whatsapp: accountId }),
-      run: async ({ accountId, chatId, text }) => {
-        if (!accountId) throw new PermanentError('No WhatsApp number to send from.');
-        if (!getAccount(accountId)) throw new PermanentError('The WhatsApp number no longer exists in the app.');
-        let socket = null;
+      run: async ({ accountId, chatId, text, companyId = null }) => {
+        const first = String(text ?? '').split('\n').find((l) => l.trim() && !l.startsWith('👤')) ?? '';
+        const note = (status, title, why = '') =>
+          maiActivity.add(
+            { companyId, source: 'whatsapp', title, detail: `To ${chatId}: ${first.slice(0, 140)}${why ? ` - ${why}` : ''}`, status, response: text },
+            status === 'wait' ? { dedupeKey: `reply-wait:${accountId}:${chatId}`, dedupeMs: 5 * 60_000 } : {},
+          );
         try {
-          socket = this.#whatsapp.getSocket(accountId);
-        } catch {
-          socket = null;
+          if (!accountId) throw new PermanentError('No WhatsApp number to send from.');
+          if (!getAccount(accountId)) throw new PermanentError('The WhatsApp number no longer exists in the app.');
+          let socket = null;
+          try {
+            socket = this.#whatsapp.getSocket(accountId);
+          } catch {
+            socket = null;
+          }
+          if (!socket) throw new WaitError('Waiting for WhatsApp: the number is not connected.');
+          await socket.sendMessage(chatId, { text });
+        } catch (error) {
+          const waiting = error instanceof WaitError || isConnectionProblem(error);
+          note(waiting ? 'wait' : 'error', waiting ? 'Answer waiting for WhatsApp' : 'Answer not sent', error?.message ?? String(error));
+          throw error;
         }
-        if (!socket) throw new WaitError('Waiting for WhatsApp: the number is not connected.');
-        await socket.sendMessage(chatId, { text });
+        note('ok', 'Answer sent');
         return 'Sent.';
       },
     });
@@ -483,14 +562,28 @@ export class MasterAiService {
     const company = getCompany(sender.companyId);
     const fresh = store.newMessages(sender.id, chatId, member);
     if (!fresh.length) return 'Nothing new to read.';
+    const who = sender.name || chatId;
     if (!company || !store.getSettings(sender.companyId).enabled || !sender.enabled) {
       store.markMessages(fresh.map((m) => m.id), 'skipped');
+      maiActivity.add({ companyId: sender.companyId, source: 'master', title: 'Not read', detail: `${fresh.length} message(s) from ${who}: Master with AI or this sender is OFF.`, status: 'idle' });
       return 'Skipped: Master with AI is off for this company or sender.';
     }
     const last = Math.max(...fresh.map((m) => m.createdAt));
-    if (this.#now() - last < this.#quietMs) throw new WaitError('Waiting for more messages from this chat (details often come in parts).');
+    if (this.#now() - last < this.#quietMs) {
+      maiActivity.add(
+        { companyId: sender.companyId, source: 'master', title: 'Waiting for more messages', detail: `${who}: details often come in parts - the AI reads the chat ${Math.round(this.#quietMs / 1000)} s after the last message.`, status: 'wait' },
+        { dedupeKey: `quiet:${sender.id}:${chatId}:${member}:${last}` },
+      );
+      throw new WaitError('Waiting for more messages from this chat (details often come in parts).');
+    }
     const keyInfo = await this.#ai.get(sender.companyId);
-    if (!keyInfo?.apiKey?.saved) throw new WaitError(`Waiting for an OpenAI API key: add it for ${company.name} in Settings.`);
+    if (!keyInfo?.apiKey?.saved) {
+      maiActivity.add(
+        { companyId: sender.companyId, source: 'ai', title: 'No OpenAI API key', detail: `Add the API key for ${company.name} in Settings. The messages wait until then.`, status: 'error' },
+        { dedupeKey: `nokey:${sender.companyId}` },
+      );
+      throw new WaitError(`Waiting for an OpenAI API key: add it for ${company.name} in Settings.`);
+    }
 
     const masters = await this.#mastersOf(company);
     const open = store.openEntries(sender.id, chatId, member);
@@ -508,10 +601,37 @@ export class MasterAiService {
       today,
     });
     let answers;
+    const aiEvent = maiActivity.add({
+      companyId: sender.companyId,
+      source: 'ai',
+      title: 'AI request',
+      detail: `${fresh.length} new message(s) from ${who}${keyInfo?.model?.name ? ` · model ${keyInfo.model.name}` : ''}`,
+      status: 'running',
+      request: JSON.stringify(messages, null, 2),
+    });
+    const aiStarted = Date.now();
+    let aiText = '';
     try {
-      answers = parseAnswers((await this.#ai.chatJson(sender.companyId, messages)).text);
+      aiText = (await this.#ai.chatJson(sender.companyId, messages)).text;
+      answers = parseAnswers(aiText);
+      const said = answers.map((a) => [a.action, a.type ? label(a.type) : '', a.name || a.target || ''].filter(Boolean).join(' ')).join('; ');
+      maiActivity.finish(aiEvent, {
+        status: 'ok',
+        ms: Date.now() - aiStarted,
+        title: 'AI answer',
+        detail: `${fresh.length} message(s) from ${who} → ${said || 'nothing to do'}`,
+        response: aiText,
+      });
     } catch (error) {
-      if (/cannot reach openai/i.test(error?.message ?? '')) throw new WaitError(`Waiting for OpenAI: ${error.message}`);
+      const offline = /cannot reach openai/i.test(error?.message ?? '');
+      maiActivity.finish(aiEvent, {
+        status: offline ? 'wait' : 'error',
+        ms: Date.now() - aiStarted,
+        title: offline ? 'AI not reachable' : 'AI request failed',
+        detail: `${who}: ${error?.message ?? error}`,
+        response: aiText,
+      });
+      if (offline) throw new WaitError(`Waiting for OpenAI: ${error.message}`);
       throw error;
     }
     const ids = fresh.map((m) => m.id);
@@ -1418,6 +1538,61 @@ export class MasterAiService {
     if (entry.status === 'queued' && entry.postStartedAt) throw new MaiError(`${entry.code} is being created in Tally right now.`);
     this.#cancel(entry, store.getSender(entry.senderId), 'Cancelled from the app.');
     return this.getEntry(companyId, entry.id);
+  }
+
+  // ---------------------------------------------------------------- activity log
+
+  // One list, newest first: WhatsApp messages (received / not read / answers), AI requests,
+  // Tally requests and the masters' steps (created, failed, cancelled ...).
+  activityLog(companyId) {
+    const company = getCompany(companyId);
+    const rows = [
+      ...maiActivity.list(companyId).map((e) => ({ key: `e${e.id}`, ref: { kind: 'event', id: e.id }, at: e.at, source: e.source, title: e.title, detail: e.detail, status: e.status, master: null, ms: e.ms, hasBody: e.hasBody })),
+      ...maiTallyLog.list({ company: company?.name ?? null }).map((e) => ({
+        key: `t${e.id}`,
+        ref: { kind: 'tally', id: e.id },
+        at: e.at,
+        source: 'tally',
+        title: e.name,
+        detail: [e.kind, e.requestId].filter(Boolean).join(' · '),
+        master: null,
+        result: e.error || e.summary,
+        status: e.status,
+        ms: e.ms,
+        bytes: e.bytes,
+        hasBody: true,
+      })),
+      ...store.listCompanyLog(companyId, { limit: 300 }).map((l) => ({
+        key: `m${l.id}`,
+        ref: null,
+        at: l.at,
+        source: 'master',
+        title: MASTER_STEP[l.action]?.title ?? l.action,
+        detail: [l.code, l.masterType ? label(l.masterType) : '', l.name].filter(Boolean).join(' ') + (l.detail ? ` - ${l.detail}` : ''),
+        status: MASTER_STEP[l.action]?.status ?? 'idle',
+        master: { code: l.code, type: l.masterType ? label(l.masterType) : '', name: l.name || '' },
+        note: l.detail || '',
+        ms: null,
+        hasBody: false,
+      })),
+    ];
+    return rows.sort((a, b) => b.at - a.at).slice(0, 600);
+  }
+
+  // A row's full texts: the AI request / answer, or the Tally request / answer XML.
+  activityEntry(ref) {
+    if (ref?.kind === 'tally') {
+      const e = maiTallyLog.get(ref.id);
+      return e ? { request: e.request, response: e.response, url: e.url, company: e.company, filter: e.filter, error: e.error } : null;
+    }
+    const e = maiActivity.get(ref?.id);
+    return e ? { request: e.request, response: e.response } : null;
+  }
+
+  // Clears the kept requests and messages; the masters' own steps are only hidden on the screen.
+  clearActivity(companyId) {
+    maiActivity.clear(companyId);
+    maiTallyLog.clear();
   }
 
   pruneCompanies() {

@@ -695,3 +695,27 @@ test('helpers: GSTIN check digit, state names, names, XML parsing, answer parsin
   assert.match(other, /<LEDGER NAME="Office Rent" ACTION="Create">[\s\S]*<PARENT>Indirect Expenses<\/PARENT>[\s\S]*<ISBILLWISEON>No<\/ISBILLWISEON>/);
   assert.doesNotMatch(other, /GSTREGISTRATIONTYPE|PARTYGSTIN/);
 });
+
+test('activity log: message received, AI request + answer, master steps; Clear keeps the masters', async () => {
+  svc.clearActivity('c1');
+  ai.answer = () => party;
+  await send('New customer Verma Electricals GST 07ABCDE1234F1Z2, 12 Main Road Karol Bagh 110005, 9811122334, 30 days credit');
+  await drain();
+  const rows = svc.activityLog('c1');
+  const titles = rows.map((r) => r.title);
+  assert.ok(titles.includes('Message received'), titles.join(' | '));
+  const answer = rows.find((r) => r.title === 'AI answer');
+  assert.ok(answer, 'AI answer row');
+  assert.equal(answer.source, 'ai');
+  assert.ok(answer.hasBody);
+  const body = svc.activityEntry(answer.ref);
+  assert.match(body.request, /Verma Electricals/);
+  assert.match(body.response, /Verma Electricals/);
+  assert.ok(titles.includes('Summary sent - waiting for OK'), 'master step from mai_log');
+  assert.ok(rows.every((r, i) => i === 0 || rows[i - 1].at >= r.at), 'newest first');
+
+  svc.clearActivity('c1');
+  const after = svc.activityLog('c1');
+  assert.ok(!after.some((r) => r.source === 'ai' || r.title === 'Message received'));
+  assert.ok(after.some((r) => r.source === 'master'), 'masters\' steps stay');
+});

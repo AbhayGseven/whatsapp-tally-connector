@@ -305,6 +305,15 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRu
     const { companyId, entryId } = requireObject(payload);
     return masterAiService.cancelEntry(maiCompany(companyId), entryId);
   });
+  handle('mai:activity-log', isTrustedSender, (companyId) => masterAiService.activityLog(maiCompany(companyId)));
+  handle('mai:activity-entry', isTrustedSender, (payload) => {
+    const { kind, id } = requireObject(payload);
+    return masterAiService.activityEntry({ kind: kind === 'tally' ? 'tally' : 'event', id: Number(id) });
+  });
+  handle('mai:activity-clear', isTrustedSender, (companyId) => {
+    masterAiService.clearActivity(maiCompany(companyId));
+    return true;
+  });
 
   // ---- Feature 5: Customer Requests (settings, synced numbers, requests per company).
   const crCompany = (id) => {

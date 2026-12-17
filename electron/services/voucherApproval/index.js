@@ -14,6 +14,7 @@ import { parseReply } from './replyParser.js';
 import { InlineQueue, PermanentError, WaitError } from '../queue/index.js';
 import { Scheduler, ruleTypes } from './scheduler.js';
 import { companyNumberId } from './companyNumber.js';
+import { computerClock } from '../netClock.js';
 import { STATUS as S, PENDING_STATUSES, levelOf } from './stateMachine.js';
 
 export class VaError extends Error {}
@@ -46,11 +47,18 @@ export function currentFinancialYear(now = new Date()) {
   return { from: `${start}0401`, to: `${start + 1}0331` };
 }
 
+// Where today's date comes from: the internet (NetClock, set in init) so a computer with a
+// wrong date does not pick the wrong year; this computer's date when there is no internet.
+let clock = computerClock;
+
 // The date range of the requests, the same for every voucher type and company: always the
-// current financial year (it cannot be changed on the screen).
+// current financial year (it cannot be changed on the screen), by the internet's date.
 function rangeForCompany() {
-  return currentFinancialYear();
+  return currentFinancialYear(clock.now());
 }
+
+// Before a scan: today's date from the internet when the last check is old (never throws).
+const refreshClock = () => clock.refresh().catch(() => null);
 
 // From / To of the screen checked: { from, to } as YYYYMMDD or null.
 function checkRange(dateFrom, dateTo) {
@@ -82,7 +90,10 @@ export class VoucherApprovalService {
   // router: the shared messageRouter; renderPdf(html, file); dataDir: userData.
   // queue: the shared ActionQueue (messages, Tally posting, scans and received replies go
   // through it); without one every action runs at once (tests).
-  init({ tallyClient, getTallyConfig, whatsapp, router, renderPdf, dataDir, queue, start = true }) {
+  // clock: where today's date comes from (NetClock in the app; this computer's date by default).
+  init({ tallyClient, getTallyConfig, whatsapp, router, renderPdf, dataDir, queue, start = true, clock: dateClock = computerClock }) {
+    clock = dateClock;
+    refreshClock().then(() => this.#publish());
     this.#tally = { client: tallyClient, getConfig: getTallyConfig };
     this.#queue = queue ?? new InlineQueue();
     this.#whatsapp = whatsapp;
@@ -120,16 +131,20 @@ export class VoucherApprovalService {
 
   // ---- action queue jobs
 
-  #queueScan(companyId) {
+  #scanJob(companyId) {
     const company = getCompany(companyId);
-    return this.#queue.submit({
+    return {
       kind: 'va.scan',
       companyId,
       feature: 'voucher-approval',
       title: `Scan Tally for new vouchers - ${company?.name ?? companyId}`,
       payload: { companyId },
       dedupeKey: `va.scan:${companyId}`,
-    });
+    };
+  }
+
+  #queueScan(companyId) {
+    return this.#queue.submit(this.#scanJob(companyId));
   }
 
   // A received message that may be an approval reply: saved in the queue first (so it is
@@ -229,6 +244,7 @@ export class VoucherApprovalService {
       lane: 'tally',
       timeoutMs: 20 * 60_000,
       run: async ({ companyId }) => {
+        await refreshClock();
         const r = await this.#scheduler.runCycle(companyId);
         if (r?.skipped) return 'Skipped: Voucher Approval is off for this company.';
         const perType = (r?.types ?? []).map((t) => `${t.voucherType}: ${t.found} (AlterID ${t.from} -> ${t.to})${t.error ? ' ERROR' : ''}`);
@@ -302,8 +318,14 @@ export class VoucherApprovalService {
       }
     }
     typeSync.sort((a, b) => a.voucherType.localeCompare(b.voucherType));
-    const fy = currentFinancialYear();
-    return { ...store.getSettings(companyId), syncState: store.getSyncState(companyId), typeSync, defaultRange: { dateFrom: fy.from, dateTo: fy.to } };
+    const fy = currentFinancialYear(clock.now());
+    const dateClock = clock.status();
+    return {
+      ...store.getSettings(companyId),
+      syncState: store.getSyncState(companyId),
+      typeSync,
+      defaultRange: { dateFrom: fy.from, dateTo: fy.to, source: dateClock.source, offsetMs: dateClock.offsetMs },
+    };
   }
 
   saveSettings(companyId, input = {}) {
@@ -527,6 +549,20 @@ export class VoucherApprovalService {
   async scanNow(companyId) {
     requireCompany(companyId);
     if (!store.getSettings(companyId).enabled) throw new VaError('Turn Voucher Approval on for this company first.');
+    // Through the Action Queue like every scan (its Tally speed limits apply); a scan of this
+    // company already waiting / running is used instead of a second one.
+    if (!this.#queue.inline && this.#queue.started) {
+      const outcome = await this.#queue.run(this.#scanJob(companyId), { timeoutMs: 20 * 60_000 });
+      return {
+        ok: outcome.status === 'done',
+        queued: true,
+        status: outcome.status,
+        message: outcome.result ?? null,
+        error: outcome.status === 'done' ? null : outcome.error || `The scan is ${outcome.status} in the Action Queue.`,
+        syncState: store.getSyncState(companyId),
+      };
+    }
+    await refreshClock();
     const result = await this.#scheduler.runCycle(companyId);
     return { ...result, syncState: store.getSyncState(companyId) };
   }
