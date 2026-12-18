@@ -11,6 +11,8 @@ const TALLY_NAMES = {
   WATCDebtors: 'Read customers (Sundry Debtors)',
   WATCDebtorGroups: 'Read customer groups',
   WATCLedgerBills: 'Read pending bills',
+  WATCGroupDebtors: 'Read customers of a group',
+  WATCGroupBills: 'Read pending bills of a group',
   WATCPartyVouchers: 'Read the bills\u2019 vouchers',
   WATCLedgerEntries: 'Read ledger entries',
   WATCCompanyBooks: 'Read company books date',

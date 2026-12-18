@@ -67,7 +67,6 @@ const installUpdate = () => run(() => window.connector.app.installUpdate());
       <InfoRow label="Connected numbers" mono>
         {{ status.connectedNumbers.length ? status.connectedNumbers.join(', ') : '—' }}
       </InfoRow>
-      <InfoRow label="Device UUID" mono>{{ status.snapshot?.deviceUuid || '—' }}</InfoRow>
     </dl>
   </section>
 
@@ -98,8 +97,6 @@ const installUpdate = () => run(() => window.connector.app.installUpdate());
         Keeps running in the system tray when this window is closed or minimized. Use the tray icon to open it again
         or to quit.
       </InfoRow>
-      <InfoRow label="Platform">{{ status.appInfo.platform }} / {{ status.appInfo.arch }}</InfoRow>
-      <InfoRow label="Electron">{{ status.appInfo.electron }}</InfoRow>
       <InfoRow :label="status.appInfo.startup.platform === 'win32' ? 'Start with Windows' : 'Start automatically'">
         <label class="toggle">
           <input
@@ -114,7 +111,7 @@ const installUpdate = () => run(() => window.connector.app.installUpdate());
           <span v-else class="muted">Available in the installed application</span>
         </label>
       </InfoRow>
-      <InfoRow label="Updates">
+      <InfoRow v-if="['checking', 'downloading', 'ready', 'up_to_date', 'error'].includes(update.status)" label="Updates">
         <div class="update">
           <span>{{ updateLabel }}</span>
           <button v-if="update.status === 'ready'" type="button" class="btn btn--primary" :disabled="busy" @click="installUpdate">

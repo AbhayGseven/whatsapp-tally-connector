@@ -29,10 +29,40 @@ const tallyClient = {
   postXml: async (_config, body) => {
     if (!tally.up) throw new TallyError('Cannot reach Tally at http://localhost:9000.');
     const company = body.match(/<SVCURRENTCOMPANY>([^<]*)<\/SVCURRENTCOMPANY>/)[1];
-    tally.requests.push({ company, id: body.match(/<ID>([^<]+)<\/ID>/)[1] });
+    tally.requests.push({
+      company,
+      id: body.match(/<ID>([^<]+)<\/ID>/)[1],
+      from: body.match(/<SVFROMDATE[^>]*>(\d{8})</)?.[1] ?? null,
+      to: body.match(/<SVTODATE[^>]*>(\d{8})</)?.[1] ?? null,
+    });
     if (!tally.open.includes(company)) throw new Error(`Tally would block: ${company} is not open`);
     if (body.includes('<ID>WATCDebtorGroups</ID>')) {
       const xml = tally.groups.map((g) => `<GROUP NAME="${esc(g.name)}"><PARENT>${esc(g.parent)}</PARENT></GROUP>`).join('');
+      return `<ENVELOPE><BODY><DATA><COLLECTION>${xml}</COLLECTION></DATA></BODY></ENVELOPE>`;
+    }
+    // Group-wise: the customers (Dr balance only) / the pending bills of one group and its sub-groups.
+    const inGroup = (group, target) => {
+      for (let g = group, n = 0; g && n < 20; g = tally.groups.find((x) => x.name === g)?.parent, n += 1) if (g === target) return true;
+      return false;
+    };
+    if (body.includes('<ID>WATCGroupDebtors</ID>')) {
+      if (tally.groupBroken) throw new TallyError('Tally: unknown collection.');
+      const group = body.match(/<CHILDOF>"([^"<]*)"<\/CHILDOF>/)[1].replace(/&amp;/g, '&');
+      const xml = tally.ledgers
+        .filter((l) => inGroup(l.group, group) && l.closing < 0)
+        .map((l) => `<LEDGER NAME="${esc(l.name)}"><PARENT>${esc(l.group)}</PARENT>${l.mobile ? `<LEDGERMOBILE>${l.mobile}</LEDGERMOBILE>` : ''}
+          <ISBILLWISEON>${l.billWise ? 'Yes' : 'No'}</ISBILLWISEON><CLOSINGBALANCE>${l.closing.toFixed(2)}</CLOSINGBALANCE></LEDGER>`)
+        .join('');
+      return `<ENVELOPE><BODY><DATA><COLLECTION>${xml}</COLLECTION></DATA></BODY></ENVELOPE>`;
+    }
+    if (body.includes('<ID>WATCGroupBills</ID>')) {
+      if (tally.groupBillsBroken) throw new TallyError('Tally: unknown function.');
+      const group = body.match(/\$\$IsLedOfGrp:\$Parent:"([^"]*)"/)[1].replace(/&amp;/g, '&');
+      const xml = tally.ledgers
+        .filter((l) => l.billWise && inGroup(l.group, group))
+        .flatMap((l) => (tally.bills.get(l.name) ?? []).map((b) => `<BILL NAME="${esc(b.ref)}"><PARENT>${esc(l.name)}</PARENT><BILLDATE>${b.date}</BILLDATE>
+          <CLOSINGBALANCE>${(-b.amount).toFixed(2)}</CLOSINGBALANCE>${b.credit ? `<BILLCREDITPERIOD>${b.credit}</BILLCREDITPERIOD>` : ''}</BILL>`))
+        .join('');
       return `<ENVELOPE><BODY><DATA><COLLECTION>${xml}</COLLECTION></DATA></BODY></ENVELOPE>`;
     }
     if (body.includes('<ID>WATCDebtors</ID>')) {
@@ -99,6 +129,8 @@ beforeEach(() => {
   tally.ledgers = [];
   tally.bills = new Map();
   tally.requests = [];
+  tally.groupBroken = false;
+  tally.groupBillsBroken = false;
   tally.groups = [];
   connected = true;
   setCustomer('ABC Traders', {
@@ -533,10 +565,14 @@ test('Tally groups: Tally is asked for the bills of the ticked groups only (with
   const before = sent.length;
   tally.requests = [];
   await svc.runCycle('c1');
-  // Less work for Tally: the groups first (light), the customers, then bills ONLY for Delhi Parties' customers.
+  // Less work for Tally: the groups first (light), then Delhi Parties only: its customers in
+  // ONE request and all their pending bills in ONE request (not one per customer).
   const ids = tally.requests.map((r) => r.id);
   assert.equal(ids[0], 'WATCDebtorGroups', 'groups are read first');
-  assert.equal(ids.filter((id) => id === 'WATCLedgerBills').length, 1, 'bills of ABC only (Retail is not asked)');
+  assert.equal(ids.filter((id) => id === 'WATCDebtors').length, 0, 'not every debtor of the company');
+  assert.equal(ids.filter((id) => id === 'WATCGroupDebtors').length, 1, 'the customers of Delhi Parties');
+  assert.equal(ids.filter((id) => id === 'WATCGroupBills').length, 1, 'their bills in one request');
+  assert.equal(ids.filter((id) => id === 'WATCLedgerBills').length, 0, 'no request per customer');
   assert.equal(ids.filter((id) => id === 'WATCPartyVouchers').length, 1, 'voucher details of ABC only');
   const to = sent.slice(before).map((m) => m.jid);
   assert.ok(to.includes(`${ABC}@s.whatsapp.net`), 'North Delhi is inside Delhi Parties');
@@ -550,7 +586,34 @@ test('Tally groups: Tally is asked for the bills of the ticked groups only (with
   const rows = svc.preview('c1').rows;
   assert.equal(rows.find((r) => r.ledger === 'ABC Traders').group, 'North Delhi');
   assert.ok(!rows.some((r) => r.ledger === 'XYZ Ltd'), 'other groups are not read, so not listed');
+  assert.match(svc.activityLog('c1').find((r) => r.source === 'sync').detail, /read group-wise from Tally \(1 group\(s\), bills in one request per group\)/);
+  assert.equal(svc.preview('c1').rows.find((r) => r.ledger === 'ABC Traders').overdueAmount, 12000, 'the bill from the group request');
+
+  // A sub-group ticked with its parent: the customer once.
+  save({ ledgerGroups: ['Delhi Parties', 'North Delhi'] });
+  await svc.runCycle('c1', { send: false });
+  assert.equal(svc.preview('c1').rows.filter((r) => r.ledger === 'ABC Traders').length, 1);
+
+  // The group requests not available in this Tally: the company-wide way, filtered here.
+  tally.groupBroken = true;
+  save({ ledgerGroups: ['Delhi Parties'] });
+  tally.requests = [];
+  await svc.runCycle('c1', { send: false });
+  const ids2 = tally.requests.map((r) => r.id);
+  assert.equal(ids2.filter((id) => id === 'WATCDebtors').length, 1);
+  assert.equal(ids2.filter((id) => id === 'WATCLedgerBills').length, 1, 'bills of ABC only (Retail is not asked)');
+  assert.ok(!svc.preview('c1').rows.some((r) => r.ledger === 'XYZ Ltd'));
   assert.match(svc.activityLog('c1').find((r) => r.source === 'sync').detail, /2 in other groups not read/);
+
+  // Only the group bills request not available: customers group-wise, bills per customer.
+  tally.groupBroken = false;
+  tally.groupBillsBroken = true;
+  tally.requests = [];
+  await svc.runCycle('c1', { send: false });
+  const ids3 = tally.requests.map((r) => r.id);
+  assert.deepEqual([ids3.includes('WATCGroupDebtors'), ids3.filter((id) => id === 'WATCLedgerBills').length], [true, 1]);
+  assert.equal(svc.preview('c1').rows.find((r) => r.ledger === 'ABC Traders').overdueAmount, 12000);
+  tally.groupBillsBroken = false;
 
   // All groups again (empty list): the next sync reads everyone.
   save({ ledgerGroups: [] });
@@ -565,6 +628,38 @@ test('Tally groups list not available: the customers\' own groups are used, the 
   const r = await svc.runCycle('c1', { send: false });
   assert.equal(r.ok, true);
   assert.ok(svc.getSettings('c1').groups.some((g) => g.name === 'Delhi Parties'));
+});
+
+test('current financial year: every Tally request is for it (whatever period is open in Tally); 1 April moves it on by itself', async () => {
+  save({ enabled: true, testMode: true, minAmount: 0, minOverdueDays: 0, mode: 'billwise', senderSessionId: 'acc1', testNumber: '+91 90000 00001' });
+  setCustomer('Year Party', { mobile: '9866666666', bills: [{ ref: 'Inv 901', date: '20260401', amount: 1000 }] });
+  tally.requests = [];
+  await svc.syncNow('c1');
+  const read = (id) => tally.requests.filter((r) => r.id === id);
+  // clock: 30-Jun-2026 -> 2026-27
+  for (const id of ['WATCDebtors', 'WATCLedgerBills']) {
+    assert.ok(read(id).length > 0, id);
+    assert.ok(read(id).every((r) => r.from === '20260401' && r.to === '20270331'), `${id} is for 1-Apr-2026 to 31-Mar-2027`);
+  }
+  const settings = svc.getSettings('c1');
+  assert.deepEqual([settings.period.dateFrom, settings.period.dateTo], ['20260401', '20270331'], 'shown on the screen');
+  assert.ok(svc.activityLog('c1').some((r) => r.source === 'sync' && /Period 1-Apr-2026 to 31-Mar-2027/.test(r.detail ?? '')), 'and in the activity log');
+
+  // Ledger-wise: the entries of the year only.
+  save({ mode: 'ledger' });
+  tally.requests = [];
+  await svc.syncNow('c1');
+  assert.ok(read('WATCLedgerEntries').length > 0 && read('WATCLedgerEntries').every((r) => r.from === '20260401' && r.to === '20270331'));
+
+  // 1 April 2027: the next year, by itself.
+  const saved = clock;
+  clock = new Date(2027, 3, 1, 10, 0, 0).getTime();
+  tally.requests = [];
+  await svc.syncNow('c1');
+  assert.ok(read('WATCDebtors').every((r) => r.from === '20270401' && r.to === '20280331'), '2027-28');
+  assert.equal(svc.getSettings('c1').period.dateFrom, '20270401');
+  clock = saved;
+  save({ mode: 'billwise' });
 });
 
 test('a removed company is turned off; its settings, parties and reminder log are kept', async () => {

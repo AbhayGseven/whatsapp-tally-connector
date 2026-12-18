@@ -481,6 +481,9 @@ function startServices() {
     renderPdf: renderVoucherPdf, // bill-wise reminders: each bill's Tally invoice print
     dataDir: app.getPath('userData'),
     queue: actionQueue,
+    // Today's date from the internet (its own clock, as Voucher Approval has): every Tally request
+    // is for the current financial year, which moves on by itself on 1 April.
+    clock: new NetClock(),
   });
   outstandingReminderService.pruneCompanies();
   tallyService.on('companies-changed', () => outstandingReminderService.pruneCompanies());

@@ -23,7 +23,7 @@ import { appState } from '../appState.js';
 import { companyNumberId } from '../voucherApproval/companyNumber.js';
 import * as store from './store.js';
 import { createOutstandingSource } from './tallyBills.js';
-import { evaluate, groupFilterOf, groupTree, phoneOf, renderMessage, todayUtc } from './rules.js';
+import { currentFinancialYear, evaluate, groupFilterOf, groupTree, phoneOf, renderMessage, todayUtc } from './rules.js';
 import { InlineQueue, PermanentError, WaitError } from '../queue/index.js';
 import { orActivity, orTallyLog } from './activity.js';
 
@@ -36,6 +36,11 @@ function settingsOf(companyId) {
 }
 
 const PDF_PAUSE_MS = 30 * 60_000;
+
+// "Period 1-Apr-2026 to 31-Mar-2027" for the activity log.
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const ymdText = (ymd) => `${Number(ymd.slice(6, 8))}-${MONTH_NAMES[Number(ymd.slice(4, 6)) - 1]}-${ymd.slice(0, 4)}`;
+const periodText = (range) => `Period ${ymdText(range.from)} to ${ymdText(range.to)}`;
 
 export class OrError extends Error {}
 
@@ -79,6 +84,7 @@ const sameCompany = (company, open) =>
   (company.guid && open.guid === company.guid) || open.name.toLowerCase() === company.name.toLowerCase();
 
 export class OutstandingReminderService {
+  #clock = null; // today's date: { now(), status(), refresh() }
   #pdfPausedUntil = new Map(); // companyId -> time: Tally hung on an invoice print, text only till then
   #ctx = null; // { client, getTallyConfig, whatsapp, source, now, sendGapMs, tallyPdf, pdfDir }
   #timers = new Map();
@@ -92,8 +98,15 @@ export class OutstandingReminderService {
   // reminders go as text only).
   // queue: the shared ActionQueue - each run (Tally sync) and each customer's reminder is a
   // queued job (speed limit, waits for Tally / the WhatsApp number, retries, log).
-  init({ tallyClient, getTallyConfig, whatsapp, now, sendGapMs = 6_000, renderPdf, dataDir, tallyPdf, queue, start = true }) {
+  // clock: where today's date comes from (a NetClock in the app: the internet's date, so a
+  // computer with a wrong date does not pick the wrong financial year); by default `now`.
+  init({ tallyClient, getTallyConfig, whatsapp, now, sendGapMs = 6_000, renderPdf, dataDir, tallyPdf, queue, start = true, clock = null }) {
     this.#queue = queue ?? new InlineQueue();
+    this.#clock = clock ?? {
+      now: () => new Date(this.#now()),
+      status: () => ({ source: 'computer', offsetMs: null }),
+      refresh: async () => null,
+    };
     this.#registerJobs(this.#queue);
     this.#ctx = {
       client: tallyClient,
@@ -102,10 +115,13 @@ export class OutstandingReminderService {
       source: createOutstandingSource(tallyClient),
       now: now ?? (() => Date.now()),
       sendGapMs,
-      tallyPdf: tallyPdf ?? (renderPdf ? createTallyPdf(tallyClient, renderPdf) : null),
+      // The prints: vouchers of the current financial year (as in Voucher Approval).
+      tallyPdf: tallyPdf ?? (renderPdf ? createTallyPdf(tallyClient, renderPdf, { rangeFor: () => this.#range() }) : null),
       pdfDir: dataDir ? path.join(dataDir, 'outstanding-pdf') : null,
     };
     if (start) this.start();
+    // Today's date from the internet right away (the screen shows the year and where the date came from).
+    if (clock) Promise.resolve(this.#clock.refresh?.()).catch(() => null).then(() => this.#publish());
     this.#publish();
   }
 
@@ -124,6 +140,17 @@ export class OutstandingReminderService {
 
   #now() {
     return this.#ctx.now();
+  }
+
+  // The financial year every Tally request is for: always the current one (by the
+  // internet's date), whatever period is open in Tally. 1 April: the next year, by itself.
+  #range() {
+    return currentFinancialYear(this.#clock.now());
+  }
+
+  // Today (bill due dates / days overdue), by the same date.
+  #today() {
+    return todayUtc(this.#clock.now().getTime());
   }
 
   #publish() {
@@ -175,6 +202,8 @@ export class OutstandingReminderService {
     try {
       const config = this.#ctx.getTallyConfig();
       if (!config) throw new OrError('Tally is not configured.');
+      await this.#clock.refresh?.().catch(() => null); // today's date from the internet (when old)
+      const range = this.#range();
       const open = await this.#ctx.client.listOpenCompanies(config);
       // Never ask Tally about a company that is not open: Tally can block on it.
       if (!open.some((o) => sameCompany(company, o))) throw new OrError(`${company.name} is not open in Tally.`);
@@ -191,10 +220,16 @@ export class OutstandingReminderService {
       const settings = settingsOf(company.id);
       // 2. The customers and their bills - only for the chosen groups.
       const stats = {};
-      const customers = await this.#ctx.source.fetch(config, company.name, { ledgerWise: settings.mode === 'ledger', onlyGroups: settings.groupFilter, stats });
+      const customers = await this.#ctx.source.fetch(config, company.name, {
+        ledgerWise: settings.mode === 'ledger',
+        onlyGroups: settings.groupFilter,
+        groupNames: settings.groupFilter ? settings.ledgerGroups : null,
+        stats,
+        range,
+      });
       // Groups seen on customers but not in the list (the list was not available).
       store.saveDebtorGroups(company.id, groupTree(store.getDebtorGroups(company.id), customers.map((c) => c.group)).map(({ name, parent }) => ({ name, parent })));
-      const today = todayUtc(this.#now());
+      const today = this.#today();
       const evaluations = customers.map((c) => evaluate(c, settings, today));
       store.replaceParties(company.id, evaluations, this.#now());
       store.saveSyncState(company.id, { lastSyncAt: this.#now(), lastError: null });
@@ -202,7 +237,7 @@ export class OutstandingReminderService {
       orActivity.finish(event, {
         status: 'ok',
         ms: Date.now() - started,
-        detail: `${customers.length} customer(s) with outstanding · ${matching} match the settings${stats.otherGroups ? ` · ${stats.otherGroups} in other groups not read (only selected groups)` : ''}`,
+        detail: `${periodText(range)} · ${customers.length} customer(s) with outstanding · ${matching} match the settings${stats.otherGroups ? ` · ${stats.otherGroups} in other groups not read (only selected groups)` : ''}${stats.groupWise ? ` · read group-wise from Tally (${settings.ledgerGroups.length} group(s)${stats.groupBills ? ', bills in one request per group' : ''})` : ''}`,
       });
       return { customers, evaluations };
     } catch (error) {
@@ -274,7 +309,7 @@ export class OutstandingReminderService {
       note('Not sending: the sending WhatsApp number is not connected.');
       return { sent: 0, failed: 0 };
     }
-    const today = todayUtc(this.#now());
+    const today = this.#today();
     const skip = store.skippedLedgers(company.id);
     const intervalMs = settings.sendIntervalHours * 3_600_000;
     let sent = 0;
@@ -322,7 +357,7 @@ export class OutstandingReminderService {
       store.saveSyncState(company.id, { sendNote: 'Not sending: no WhatsApp number is linked to this company.' });
       return { sent: 0, failed: 0, queued: 0 };
     }
-    const today = todayUtc(this.#now());
+    const today = this.#today();
     const skip = store.skippedLedgers(company.id);
     const intervalMs = settings.sendIntervalHours * 3_600_000;
     let queued = 0;
@@ -422,7 +457,7 @@ export class OutstandingReminderService {
     if (settings.testMode && !phoneOf(settings.testNumber)) throw new PermanentError('Test mode is on but no test number is set.');
     const staleMs = Math.max(2 * runEveryMs(settings), 30 * 60_000);
     if (this.#now() - (syncedAt ?? 0) > staleMs) return 'Skipped: the Tally data is old. It is queued again after the next sync.';
-    const e = evaluate(customer, settings, todayUtc(this.#now()));
+    const e = evaluate(customer, settings, this.#today());
     if (!e.qualifies || store.skippedLedgers(companyId).has(e.ledger)) return 'Skipped: no longer due.';
     const last = store.lastAttempt(companyId, ledger, settings.testMode);
     // This job's own earlier failed try (e.g. WhatsApp dropped while sending) may be tried again.
@@ -448,7 +483,7 @@ export class OutstandingReminderService {
     const config = this.#ctx.getTallyConfig();
     if (!config || typeof this.#ctx.source.voucherDetails !== 'function') return e;
     try {
-      const details = await this.#ctx.source.voucherDetails(config, company.name, e.ledger);
+      const details = await this.#ctx.source.voucherDetails(config, company.name, e.ledger, this.#range());
       return { ...e, overdueBills: e.overdueBills.map((b) => (details.has(b.ref) ? { ...b, voucher: details.get(b.ref) } : b)) };
     } catch {
       return e; // the reminder still goes, with the bill lines only
@@ -631,7 +666,15 @@ export class OutstandingReminderService {
   getSettings(companyId) {
     requireCompany(companyId);
     const { groupFilter, ...settings } = settingsOf(companyId);
-    return { ...settings, groups: this.#groupsOf(companyId), syncState: store.getSyncState(companyId) };
+    const fy = this.#range();
+    const dateClock = this.#clock.status();
+    return {
+      ...settings,
+      groups: this.#groupsOf(companyId),
+      syncState: store.getSyncState(companyId),
+      // The period read from Tally (always the current financial year) and where today's date came from.
+      period: { dateFrom: fy.from, dateTo: fy.to, source: dateClock.source, offsetMs: dateClock.offsetMs },
+    };
   }
 
   // The company's debtor groups (tree order) with how many customers owe in each (last sync).
@@ -717,7 +760,7 @@ export class OutstandingReminderService {
   preview(companyId) {
     requireCompany(companyId);
     const settings = settingsOf(companyId);
-    const today = todayUtc(this.#now());
+    const today = this.#today();
     const skip = store.skippedLedgers(companyId);
     const intervalMs = settings.sendIntervalHours * 3_600_000;
     const rows = store.listParties(companyId).map((customer) => {
@@ -795,7 +838,7 @@ export class OutstandingReminderService {
       }
       const customer = synced.customers.find((c) => c.ledger === ledger);
       if (!customer) throw new OrError(`${ledger} has nothing outstanding in Tally now. Not sent.`);
-      const today = todayUtc(this.#now());
+      const today = this.#today();
       // Manual: the amount limit does not apply; list the overdue bills, or all
       // pending bills when none is overdue yet.
       let e = evaluate(customer, { ...settings, minAmount: 0, maxAmount: 0, groupFilter: null }, today);

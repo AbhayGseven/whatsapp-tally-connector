@@ -122,7 +122,8 @@ const list = (rows, fmt) => rows.slice(0, MAX_MASTER_LINES).map(fmt).join('\n') 
 // -> [{ role, content }] for the chat completions API.
 // images: data URLs of the photos in the NEW messages (sent with the text; old photos are
 // not sent again - what was read from them is in the draft).
-export function buildMessages({ voucherType, base, prompt, masters, draft, history, newMessages, today, images = [] }) {
+// tallyError: Tally refused the last try of this voucher (the sender was asked about it).
+export function buildMessages({ voucherType, base, prompt, masters, draft, history, newMessages, today, images = [], tallyError = '' }) {
   const kind = KINDS[base];
   const parts = [`VOUCHER TYPE: ${voucherType} (${base})`, `TODAY: ${today}`];
   if (kind?.family === 'accounts') {
@@ -133,6 +134,11 @@ export function buildMessages({ voucherType, base, prompt, masters, draft, histo
       `PARTIES:\n${list(masters.parties, (p) => `- ${p.name}`)}`,
       `ITEMS:\n${list(masters.items, (i) => `- ${i.name}${i.unit ? ` (unit ${i.unit})` : ''}`)}`,
       `${kind?.ledger === 'purchase' ? 'PURCHASE' : 'SALES'} LEDGERS:\n${list(ledgers ?? [], (l) => `- ${l}`)}`,
+    );
+  }
+  if (tallyError) {
+    parts.push(
+      `TALLY REFUSED THE LAST TRY OF THIS VOUCHER: ${tallyError}\nThe sender was asked about it. Use the answer to fix the voucher.`,
     );
   }
   parts.push(
@@ -248,6 +254,47 @@ export function parseAnswer(text) {
     question: str(data.question, 500),
     summary: str(data.summary, 300),
   };
+}
+
+// ---------------------------------------------------------------- Tally refused the voucher
+
+// -> [{ role, content }]: can the sender fix what Tally refused (then one question), or only
+// the office?
+export function rejectionMessages({ voucherType, error, draft, chat = [] }) {
+  const system = `A TallyPrime voucher of type "${voucherType}" was prepared from a WhatsApp chat, but Tally REFUSED to create it with the error below.
+
+Decide who can fix it:
+- The SENDER, by giving a detail: for example the correct item / party / ledger name, a quantity, a rate, a date. Then action "ask" with ONE short, polite question in the sender's language (see the CHAT).
+- Only the OFFICE, in Tally: a ledger / item / godown / GST / company setting, a locked or closed period, a missing master. Then action "office" with a one-line reason.
+Never use technical words (XML, TDL, import). Never ask for anything the draft already has right.
+
+Answer ONLY with JSON:
+{"action":"ask|office","question":"","reason":""}`;
+  const parts = [`TALLY ERROR: ${error}`, `DRAFT:\n${JSON.stringify(draft ?? {})}`];
+  parts.push(`CHAT:\n${chat.map((m) => lineOf(m, 'OLD')).join('\n') || '(none)'}`);
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: parts.join('\n\n') },
+  ];
+}
+
+export function parseRejectionAnswer(text) {
+  const raw = String(text ?? '').trim();
+  let data = null;
+  try {
+    data = JSON.parse(raw.replace(/^```(?:json)?\s*|\s*```$/g, ''));
+  } catch {
+    const m = raw.match(/\{[\s\S]*\}/);
+    try {
+      data = m ? JSON.parse(m[0]) : null;
+    } catch {
+      data = null;
+    }
+  }
+  const question = typeof data?.question === 'string' ? data.question.trim().slice(0, 500) : '';
+  const reason = typeof data?.reason === 'string' ? data.reason.trim().slice(0, 300) : '';
+  // Anything but a clear question goes to the office.
+  return data?.action === 'ask' && question ? { action: 'ask', question, reason } : { action: 'office', question: '', reason };
 }
 
 // ---------------------------------------------------------------- names

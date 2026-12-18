@@ -119,6 +119,9 @@ contextBridge.exposeInMainWorld(
       listGroups: (companyId, senderSessionId) =>
         invoke('va:list-groups', { companyId: asString(companyId), senderSessionId: asString(senderSessionId) }),
       scanNow: (companyId) => invoke('va:scan-now', asString(companyId)),
+      // Add-on: edit one voucher type's "Scanned up to AlterID".
+      setScanFrom: (companyId, voucherType, alterId) =>
+        invoke('va:set-scan-from', { companyId: asString(companyId), voucherType: asString(voucherType), alterId: Number(alterId) }),
       recheckNoRule: (companyId) => invoke('va:recheck', asString(companyId)),
       resumePosting: (companyId) => invoke('va:resume-posting', asString(companyId)),
       // Requests sent to Tally by Voucher Approval (newest first) / one with its XML / clear.

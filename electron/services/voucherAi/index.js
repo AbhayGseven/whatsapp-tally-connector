@@ -39,7 +39,7 @@ import * as store from './store.js';
 import { companyNumberId } from '../voucherApproval/companyNumber.js';
 import { BASES, KINDS, baseOf, canBeOptional, createVoucherAiSource, entriesTotal, familyOf, isSalesSide, lineAmount, rateOn, showDate, voucherTotal } from './tallyVoucher.js';
 import { vaiActivity, vaiTallyLog } from './activity.js';
-import { ALL_TYPES, PHOTO_TEXT, buildMessages, defaultPromptFor, findName, parseAnswer, parseTypeAnswer, similarNames, typeMessages } from './ai.js';
+import { ALL_TYPES, PHOTO_TEXT, buildMessages, defaultPromptFor, findName, parseAnswer, parseRejectionAnswer, parseTypeAnswer, rejectionMessages, similarNames, typeMessages } from './ai.js';
 
 // Photos (order list / bill) sent by a sender are read by the AI too. Bigger ones are not
 // downloaded; at most this many photos go to the AI in one reading.
@@ -174,6 +174,9 @@ export function memberOf(msg) {
 }
 
 const accountLabel = (a) => (a?.phoneNumber ? `+${String(a.phoneNumber).replace(/^\+/, '')}` : a?.label || 'WhatsApp number');
+
+// Tally refused a voucher: asked this often at most, then Failed (as before).
+const MAX_TALLY_ASKS = 2;
 
 export class VoucherAiService {
   #tally = null; // { client, getConfig, source }
@@ -404,6 +407,17 @@ export class VoucherAiService {
     });
   }
 
+  #queueRefused(entry) {
+    return this.#queue.submit({
+      kind: 'vai.refused',
+      companyId: entry.companyId,
+      feature: FEATURE,
+      title: `Voucher with AI: Tally refused ${entry.code} - ask the sender`,
+      payload: { entryId: entry.id },
+      dedupeKey: `vai.refused:${entry.id}`,
+    });
+  }
+
   #queuePost(entry) {
     return this.#queue.submit({
       kind: 'vai.post',
@@ -464,6 +478,12 @@ export class VoucherAiService {
       timeoutMs: 5 * 60_000,
       resources: ({ senderId }) => ({ tally: store.getSender(senderId)?.companyId ?? null }),
       run: (payload) => this.#process(payload),
+    });
+    queue.register('vai.refused', {
+      lane: 'incoming',
+      timeoutMs: 5 * 60_000,
+      resources: ({ entryId }) => ({ tally: store.getEntry(entryId)?.companyId ?? true }),
+      run: (payload) => this.#refused(payload),
     });
     queue.register('vai.post', {
       lane: 'tally',
@@ -620,6 +640,7 @@ export class VoucherAiService {
     const config = this.#tally.getConfig();
     if (!config) throw new WaitError('Waiting for Tally: Tally is not configured.');
     const data = await this.#tally.source.masters(config, company.name);
+    data.godown = await this.#tally.source.mainGodown(config, company.name);
     const entry = { at: this.#now(), data };
     this.#masters.set(company.id, entry);
     return entry;
@@ -707,6 +728,8 @@ export class VoucherAiService {
       newMessages: fresh,
       today: isoDay(today),
       images,
+      // Tally refused the last try: the AI sees why.
+      tallyError: entry?.data?.tallyError ?? '',
     });
     let answer;
     try {
@@ -762,6 +785,7 @@ export class VoucherAiService {
       checked = this.#check(entry, answer, masters.data, settings, today);
     }
     const { draft, problems } = checked;
+    if (entry.data?.tallyError) Object.assign(draft, { tallyError: entry.data.tallyError, rejections: entry.data.rejections ?? 0 });
     // Orders / notes cannot be Optional in Tally: always Regular.
     draft.createAs = canBeOptional(entry.voucherBase) ? sender.createAs : 'regular';
     const question = problems.length ? problems.join('\n') : answer.action === 'ask' && answer.question ? answer.question : null;
@@ -1143,6 +1167,8 @@ export class VoucherAiService {
       lines: items ? d.items.map((i) => ({ name: i.name, qty: i.qty, unit: i.unit, rate: i.rate })) : [],
       entries: items ? [] : d.entries.map((e) => ({ ledger: e.ledger, type: e.type, amount: e.amount })),
       optional: createAs !== 'regular',
+      // Godown: picked from Tally, never asked (null = "Main Location", as before).
+      godown: items ? (await this.#mastersOf(company)).data.godown : null,
       narration: [d.narration, `From WhatsApp (${entry.code})`].filter(Boolean).join(' - '),
       code: entry.code,
     };
@@ -1152,14 +1178,68 @@ export class VoucherAiService {
       return this.#created(entry, sender, masterId, number, null, optional);
     } catch (error) {
       if (isConnectionProblem(error)) throw error;
+      // Tally refused it (a name, a date ...): not Failed at once - the AI reads
+      // Tally's reason and asks the sender, if the sender can fix it (at most twice).
+      const refused = error?.message?.match(/^Tally did not create the voucher: ([\s\S]+)$/)?.[1]?.trim();
+      if (refused && sender && (d.rejections ?? 0) < MAX_TALLY_ASKS) {
+        const data = { ...d, tallyError: refused, rejections: (d.rejections ?? 0) + 1 };
+        store.updateEntry(entry.id, { status: 'collecting', data, error: error.message, question: null, total: null }, this.#now());
+        store.addLog(entry.id, 'TALLY REFUSED', `${refused} - the AI checks if the sender can fix it.`, this.#now());
+        this.#queueRefused(entry);
+        this.#publish();
+        return `Tally refused ${entry.code}: ${refused} - asking the sender.`;
+      }
       const attempt = (job?.attempts ?? 0) + 1;
-      const last = error instanceof PermanentError || job?.inline || attempt >= qstore.getSettings().maxAttempts;
+      // Tally refused it and the sender cannot fix it (any more): the same voucher would be
+      // refused again - Failed now.
+      const last = Boolean(refused) || error instanceof PermanentError || job?.inline || attempt >= qstore.getSettings().maxAttempts;
       store.updateEntry(entry.id, { error: error.message, ...(last ? { status: 'failed' } : {}) }, this.#now());
       store.addLog(entry.id, last ? 'FAILED' : 'ERROR', error.message, this.#now());
       if (last && sender) await this.#reply(sender, entry.chatId, `Sorry, ${entry.code} could not be created in Tally. The office will check it.`, entry.id);
       this.#publish();
-      throw error;
+      // Refused by Tally: not tried again by the queue (it would be refused again).
+      throw refused ? new PermanentError(error.message) : error;
     }
+  }
+
+  // Tally refused the voucher: the AI reads Tally's reason. The sender can fix it (a name,
+  // a quantity, a date ...) -> one question; the sender's answer continues the same voucher (it
+  // sees Tally's reason) and it is created again. Only the office can fix it -> Failed and the
+  // sender is told, as before.
+  async #refused({ entryId }) {
+    const entry = store.getEntry(entryId);
+    if (!entry || entry.status !== 'collecting' || !entry.data?.tallyError) return 'Skipped: nothing to ask.';
+    const sender = store.getSender(entry.senderId);
+    const company = getCompany(entry.companyId);
+    if (!sender || !company) return 'Skipped: the sender or company was removed.';
+    const failed = async (why) => {
+      store.updateEntry(entry.id, { status: 'failed', question: null }, this.#now());
+      store.addLog(entry.id, 'FAILED', why, this.#now());
+      await this.#reply(sender, entry.chatId, `Sorry, ${entry.code} could not be created in Tally. The office will check it.`, entry.id);
+      this.#publish();
+      return `${entry.code}: ${why}`;
+    };
+    let answer;
+    try {
+      const keyInfo = await this.#ai.get(entry.companyId);
+      if (!keyInfo?.apiKey?.saved) return failed(`Tally refused it (${entry.data.tallyError}); no OpenAI API key to ask the sender.`);
+      const messages = rejectionMessages({
+        voucherType: entry.voucherType,
+        error: entry.data.tallyError,
+        draft: this.#draftForAi(entry.data),
+        chat: store.entryMessages(entry.id).slice(-8),
+      });
+      answer = parseRejectionAnswer(await this.#askAi(sender, messages, { who: sender.name || entry.chatId, model: keyInfo?.model?.name, purpose: 'refused' }));
+    } catch (error) {
+      if (isConnectionProblem(error) || /cannot reach openai/i.test(error?.message ?? '')) throw error;
+      return failed(`Tally refused it (${entry.data.tallyError}); the AI could not be asked: ${error.message}`);
+    }
+    if (answer.action !== 'ask') return failed(`Tally refused it: ${entry.data.tallyError}${answer.reason ? ` (only the office can fix it: ${answer.reason})` : ''}`);
+    store.updateEntry(entry.id, { question: answer.question }, this.#now());
+    store.addLog(entry.id, 'ASKED', `${answer.question} (Tally: ${entry.data.tallyError})`, this.#now());
+    await this.#reply(sender, entry.chatId, `${answer.question}\n\n(${entry.code})`, entry.id);
+    this.#publish();
+    return `${entry.code}: Tally refused it - the sender was asked: ${answer.question.split('\n')[0]}`;
   }
 
   // After the voucher is created: its number, and whether it really is Optional. When

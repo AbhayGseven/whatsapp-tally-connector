@@ -546,6 +546,22 @@ export class VoucherApprovalService {
     return result;
   }
 
+  // Add-on: move one voucher type's scan position ("Scanned up to AlterID"). The next scan
+  // reads that type's vouchers with a HIGHER AlterID. Vouchers that already have an approval
+  // are skipped by the scan as always (no second message); an Optional voucher that has none
+  // gets one. Not while a scan runs: it would save its own position over this one.
+  setScanFrom(companyId, voucherType, alterId) {
+    requireCompany(companyId);
+    const n = Number(alterId);
+    if (!Number.isInteger(n) || n < 1 || n > 999_999_999) throw new VaError('AlterID must be a whole number of 1 or more.');
+    const type = ruleTypes(store.listRules(companyId)).find((t) => store.typeKey(t) === store.typeKey(voucherType));
+    if (!type) throw new VaError('This voucher type is not in the approval rules.');
+    if (this.#scheduler?.isRunning(companyId)) throw new VaError('A scan is running now. Try again when it has finished.');
+    store.setTypeAlterId(companyId, type, n);
+    this.#publish();
+    return this.getSettings(companyId);
+  }
+
   async scanNow(companyId) {
     requireCompany(companyId);
     if (!store.getSettings(companyId).enabled) throw new VaError('Turn Voucher Approval on for this company first.');

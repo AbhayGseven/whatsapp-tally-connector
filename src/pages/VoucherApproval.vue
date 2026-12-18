@@ -56,6 +56,51 @@ async function resumePosting() {
 const settingsMsg = ref(null);
 const savingSettings = ref(false);
 
+// Add-on: edit one voucher type's "Scanned up to AlterID" (the next scan reads after it).
+const scanEdit = ref({ type: null, value: '', busy: false });
+const scanEditMsg = ref(null);
+const scanEditRow = computed(() => typeSync.value.find((t) => t.voucherType === scanEdit.value.type) ?? null);
+const scanEditNumber = computed(() => Number(String(scanEdit.value.value).trim()));
+const scanEditWarning = computed(() => {
+  const t = scanEditRow.value;
+  const n = scanEditNumber.value;
+  if (!t || !Number.isInteger(n) || n < 1) return null;
+  if (n > t.lastAlterId) return { tone: 'bad', text: `Vouchers with AlterID ${t.lastAlterId + 1} to ${n} will be skipped (never read).` };
+  if (n < t.lastAlterId) {
+    return { tone: 'warn', text: `The next scan reads this type again after AlterID ${n}. Vouchers that already have an approval are skipped (no second message).` };
+  }
+  return null;
+});
+function startScanEdit(t) {
+  scanEdit.value = { type: t.voucherType, value: String(t.lastAlterId || ''), busy: false };
+  scanEditMsg.value = null;
+}
+function cancelScanEdit() {
+  scanEdit.value = { type: null, value: '', busy: false };
+}
+async function saveScanEdit() {
+  const t = scanEditRow.value;
+  const n = scanEditNumber.value;
+  if (!t) return;
+  if (!Number.isInteger(n) || n < 1) {
+    scanEditMsg.value = { tone: 'bad', text: 'AlterID must be a whole number of 1 or more.' };
+    return;
+  }
+  if (n > t.lastAlterId && !window.confirm(`${t.voucherType}: vouchers with AlterID ${t.lastAlterId + 1} to ${n} will never be read. Continue?`)) return;
+  scanEdit.value.busy = true;
+  try {
+    const s = await api().setScanFrom(companyId.value, t.voucherType, n);
+    // Only the scan table (unsaved edits of the other settings are kept).
+    typeSync.value = s.typeSync ?? [];
+    syncState.value = s.syncState;
+    scanEditMsg.value = { tone: 'ok', text: `${t.voucherType}: the next scan starts after AlterID ${n}.` };
+    cancelScanEdit();
+  } catch (error) {
+    scanEditMsg.value = { tone: 'bad', text: error.message };
+    scanEdit.value.busy = false;
+  }
+}
+
 // The settings as last saved (the ON/OFF switch saves only ON/OFF, not unsaved edits).
 let savedSettings = null;
 function applySettings(s) {
@@ -823,12 +868,27 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
                 <th>Last scan</th>
                 <th>Found last time</th>
                 <th>Status</th>
+                <th></th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="t in typeSync" :key="t.voucherType">
                 <td><strong>{{ t.voucherType }}</strong></td>
-                <td class="mono">{{ t.lastAlterId }}</td>
+                <td class="mono">
+                  <span v-if="scanEdit.type === t.voucherType" class="scan-edit">
+                    <input
+                      v-model="scanEdit.value"
+                      type="number"
+                      min="1"
+                      step="1"
+                      class="num scan-edit__input"
+                      :aria-label="`Scanned up to AlterID for ${t.voucherType}`"
+                      @keydown.enter.prevent="saveScanEdit"
+                      @keydown.esc.prevent="cancelScanEdit"
+                    />
+                  </span>
+                  <template v-else>{{ t.lastAlterId }}</template>
+                </td>
                 <td>{{ time(t.lastSyncAt) }}</td>
                 <td>{{ t.lastSyncAt ? t.lastFound : '—' }}</td>
                 <td>
@@ -836,9 +896,22 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
                   <span v-else-if="t.lastSyncAt" class="ok">OK</span>
                   <span v-else class="muted">Not scanned yet (first scan reads its Optional vouchers)</span>
                 </td>
+                <td class="scan-edit__actions">
+                  <template v-if="scanEdit.type === t.voucherType">
+                    <button type="button" class="btn btn--sm btn--primary" :disabled="scanEdit.busy" @click="saveScanEdit">
+                      {{ scanEdit.busy ? 'Saving…' : 'Save' }}
+                    </button>
+                    <button type="button" class="btn btn--sm btn--link" :disabled="scanEdit.busy" @click="cancelScanEdit">Cancel</button>
+                  </template>
+                  <button v-else-if="!scanEdit.type" type="button" class="btn btn--sm" title="Change where the next scan of this type starts" @click="startScanEdit(t)">
+                    Edit
+                  </button>
+                </td>
               </tr>
             </tbody>
           </table>
+          <p v-if="scanEditWarning" class="help scan-edit__note" :class="scanEditWarning.tone === 'bad' ? 'bad' : 'warn-text'">{{ scanEditWarning.text }}</p>
+          <p v-if="scanEditMsg" class="alert scan-edit__note" :class="`alert--${scanEditMsg.tone}`">{{ scanEditMsg.text }}</p>
         </div>
       </form>
     </section>
@@ -1826,6 +1899,21 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
 }
 .small {
   font-size: 12.5px;
+}
+/* add-on: edit "Scanned up to AlterID" */
+.scan-edit__input {
+  width: 110px;
+  padding: 4px 8px;
+}
+.scan-edit__actions {
+  white-space: nowrap;
+  text-align: right;
+}
+.scan-edit__note.warn-text {
+  color: var(--warn);
+}
+.scan-edit__note {
+  margin: 8px 0 0;
 }
 .mono {
   font-family: var(--font-mono);

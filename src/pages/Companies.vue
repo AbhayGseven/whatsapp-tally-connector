@@ -138,8 +138,8 @@ onMounted(async () => {
               <strong>Remove {{ company.name }}?</strong>
               <ul class="confirm-points">
                 <li v-if="numbersFor(company.id).length">Its WhatsApp number(s) will be logged out (also from Linked devices on the phone).</li>
-                <li>Voucher Approval and Outstanding Reminders will stop for this company.</li>
-                <li>Their configuration (rules, settings, logs) is kept and comes back, turned off, if you connect the same company again.</li>
+                <li>All features (Voucher Approval, Outstanding Reminders, AI on WhatsApp ...) stop for this company.</li>
+                <li>All its rules and settings (in every feature, and its AI key) are deleted. Connecting it again starts with an empty setup.</li>
                 <li>Nothing is changed in Tally.</li>
               </ul>
               <div class="confirm-actions">

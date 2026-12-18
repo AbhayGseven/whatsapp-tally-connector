@@ -52,6 +52,7 @@ const tallyClient = {
 // answers like Tally, driven by the fake voucher map.
 tallyClient.postXml = async (_config, body) => {
   down();
+  if (tally.gate) await tally.gate; // holds a scan "running" (add-on test)
   // A Tally error for one voucher type's request only (to test that the others still run).
   if (tally.failType && body.includes(`<CHILDOF>"${tally.failType}"</CHILDOF>`)) return '<ENVELOPE><LINEERROR>Could not read this type</LINEERROR></ENVELOPE>';
   if (body.includes('<USE>Printed Invoice</USE>')) {
@@ -837,4 +838,99 @@ test('scan per voucher type: a rule switched off stops that type; a Tally error 
   assert.equal(byGuid('vtypeerr'), null);
   await svc.scanNow('c1');
   assert.ok(byGuid('vtypeerr'), 'next scan: Sales continues from where it stopped');
+});
+
+test('add-on: edit "Scanned up to AlterID" - lowered, the next scan reads from there; an existing approval is not sent again, a missed voucher gets one', async () => {
+  await svc.scanNow('c1');
+  // A voucher the scan never saw (the Sales position already past it).
+  const missed = addVoucher({ guid: 'vmissed', voucherType: 'Sales', voucherNo: 'MISS-1', amount: 700 });
+  store.setTypeAlterId('c1', 'Sales', tally.alterId);
+  await svc.scanNow('c1');
+  assert.equal(byGuid('vmissed'), null, 'skipped: it is below the scan position');
+
+  const approvals = store.listApprovals('c1').length;
+  const messages = sent.length;
+  const s = svc.setScanFrom('c1', 'sales', 1); // any case of the type name
+  assert.equal(s.typeSync.find((t) => t.voucherType === 'Sales').lastAlterId, 1, 'shown on the screen');
+  await svc.scanNow('c1');
+  assert.ok(byGuid('vmissed'), 'the missed voucher has its approval now');
+  assert.equal(store.listApprovals('c1').length, approvals + 1, 'only that one: the others are not started again');
+  assert.equal(sent.length - messages, 1, 'one message (for the missed voucher only)');
+  assert.ok(store.getTypeSync('c1', 'Sales').lastAlterId >= missed.alterId, 'the position moved on again after the scan');
+
+  assert.throws(() => svc.setScanFrom('c1', 'Sales', 0), /whole number of 1 or more/);
+  assert.throws(() => svc.setScanFrom('c1', 'Sales', 2.5), /whole number of 1 or more/);
+  assert.throws(() => svc.setScanFrom('c1', 'No Such Type', 10), /not in the approval rules/);
+});
+
+test('add-on: edit raised - the vouchers in between are skipped (no approval, no message); other types and settings stay the same', async () => {
+  await svc.scanNow('c1');
+  const strip = ({ typeSync, ...rest }) => rest;
+  const others = (s) => s.typeSync.filter((t) => t.voucherType !== 'Sales').map((t) => [t.voucherType, t.lastAlterId, t.lastSyncAt]);
+  const before = svc.getSettings('c1');
+  const salesBefore = store.getTypeSync('c1', 'Sales');
+
+  const skipped = addVoucher({ guid: 'vskip', voucherType: 'Sales', voucherNo: 'SKIP-1', amount: 800 });
+  const messages = sent.length;
+  const after = svc.setScanFrom('c1', 'Sales', skipped.alterId + 3);
+  assert.deepEqual(others(after), others(before), 'Purchase, Journal ... positions not touched');
+  assert.deepEqual(strip(after), strip(before), 'scan interval, sender and other settings not touched');
+  assert.equal(store.getTypeSync('c1', 'Sales').lastSyncAt, salesBefore.lastSyncAt, 'last scan time kept: not treated as a first scan');
+
+  await svc.scanNow('c1');
+  assert.equal(byGuid('vskip'), null, 'below the new position: never read');
+  const inGap = addVoucher({ guid: 'vgap', voucherType: 'Sales', voucherNo: 'GAP-1', amount: 900 }); // AlterID still <= the position
+  await svc.scanNow('c1');
+  assert.ok(inGap.alterId <= skipped.alterId + 3);
+  assert.equal(byGuid('vgap'), null, 'a new voucher with an AlterID up to the edited number is skipped too');
+  assert.equal(sent.length, messages, 'no WhatsApp message for the skipped ones');
+
+  while (tally.alterId < skipped.alterId + 3) addVoucher({ guid: 'vfill' + tally.alterId, voucherType: 'Journal', voucherNo: 'J-F', amount: 10, isOptional: false });
+  const next = addVoucher({ guid: 'vafter2', voucherType: 'Sales', voucherNo: 'AFTER-2', amount: 900 });
+  assert.ok(next.alterId > skipped.alterId + 3);
+  await svc.scanNow('c1');
+  assert.ok(byGuid('vafter2'), 'a voucher above the edited number gets its approval: scanning goes on');
+
+  // Lowered back: the skipped ones are read again and get their approvals.
+  svc.setScanFrom('c1', 'Sales', skipped.alterId - 1);
+  await svc.scanNow('c1');
+  assert.ok(byGuid('vskip') && byGuid('vgap'), 'lowered again: the skipped vouchers are started');
+  assert.equal(store.listApprovals('c1').filter((a) => a.guid === 'vafter2').length, 1, 'vafter2 is not started a second time');
+});
+
+test('add-on: edit lowered past a regular (not optional) voucher and an answered one - neither is started again', async () => {
+  await svc.scanNow('c1');
+  const regular = addVoucher({ guid: 'vregular', voucherType: 'Sales', voucherNo: 'REG-1', amount: 900, isOptional: false });
+  await svc.scanNow('c1');
+  const approvals = store.listApprovals('c1').length;
+  const messages = sent.length;
+  svc.setScanFrom('c1', 'Sales', 1); // every Sales voucher is read again
+  await svc.scanNow('c1');
+  assert.equal(byGuid(regular.guid), null, 'a regular voucher never needs approval');
+  assert.equal(store.listApprovals('c1').length, approvals, 'no new approval for vouchers already done');
+  assert.equal(sent.length, messages, 'no message sent again');
+  assert.ok(store.getTypeSync('c1', 'Sales').lastAlterId >= regular.alterId, 'position back at the newest Sales voucher');
+});
+
+test('add-on: edit is refused while a scan is running; the position stays as it was', async () => {
+  let open;
+  tally.gate = new Promise((r) => (open = r));
+  const running = svc.scanNow('c1');
+  await new Promise((r) => setTimeout(r, 30));
+  const position = store.getTypeSync('c1', 'Sales').lastAlterId;
+  try {
+    assert.throws(() => svc.setScanFrom('c1', 'Sales', 1), /A scan is running now/);
+    assert.equal(store.getTypeSync('c1', 'Sales').lastAlterId, position);
+  } finally {
+    tally.gate = null;
+    open();
+    await running;
+  }
+  assert.doesNotThrow(() => svc.setScanFrom('c1', 'Sales', position), 'allowed again once the scan has finished');
+});
+
+test('add-on: edit input checks - minus, text, too big, empty type, unknown company', () => {
+  for (const bad of [-5, NaN, 'abc', 1_000_000_000]) assert.throws(() => svc.setScanFrom('c1', 'Sales', bad), /whole number of 1 or more/);
+  assert.throws(() => svc.setScanFrom('c1', '', 10), /not in the approval rules/);
+  assert.throws(() => svc.setScanFrom('no-such-company', 'Sales', 10));
 });

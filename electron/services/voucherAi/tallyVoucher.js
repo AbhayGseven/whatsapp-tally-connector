@@ -92,6 +92,33 @@ export const ledgersRequest = (company) =>
       <COMPUTE>WATCIsPurchase : $$IsBelongsTo:$$GroupPurchase</COMPUTE></COLLECTION>`,
   );
 
+// The company's godowns. Tally's default one is "Main Location", but it can be renamed:
+// the names are read, never assumed.
+export const godownsRequest = (company) =>
+  exportEnvelope('WATCVaiGodowns', company, `<COLLECTION NAME="WATCVaiGodowns" ISMODIFY="No"><TYPE>Godown</TYPE><FETCH>NAME, MASTERID</FETCH></COLLECTION>`);
+
+// -> [{ name, masterId }] (Tally's built-in "&#4; ..." placeholders left out)
+export function parseGodowns(xml) {
+  const list = [];
+  for (const m of dataPart(xml).matchAll(/(<GODOWN\b[^>]*>)([\s\S]*?)<\/GODOWN>/gi)) {
+    const raw = attr(m[1], 'NAME') || childText(m[2], 'NAME');
+    if (!raw || /&#4;|\u0004/.test(raw)) continue;
+    const name = clean(raw);
+    const id = Number(childText(m[2], 'MASTERID'));
+    if (name && !list.some((g) => g.name === name)) list.push({ name, masterId: Number.isFinite(id) && id > 0 ? id : Infinity });
+  }
+  return list;
+}
+
+// The godown item vouchers use - never asked: "Main Location" when it is there; else the only
+// godown; else Tally's first one (its default godown, renamed). null = none read.
+export function mainGodown(list) {
+  if (!Array.isArray(list) || !list.length) return null;
+  const main = list.find((g) => g.name.toLowerCase() === 'main location');
+  if (main) return main.name;
+  return [...list].sort((a, b) => a.masterId - b.masterId)[0].name;
+}
+
 // "100.00/Pcs" -> 100 ; "100.00" -> 100
 export const rateNumber = (text) => {
   const raw = String(text ?? '').split('/')[0].replace(/[^0-9.-]/g, '');
@@ -405,6 +432,16 @@ export function createVoucherAiSource(client) {
       const items = parseStockItems(await exportXml(config, stockItemsRequest(company)));
       const ledgers = parseLedgers(await exportXml(config, ledgersRequest(company)));
       return { items, ...ledgers };
+    },
+    // Voucher with AI only (not part of masters(), which the AI Assistant uses too): the godown
+    // to use. null when Tally did not give the list: "Main Location" is sent, as before.
+    async mainGodown(config, company) {
+      try {
+        return mainGodown(parseGodowns(await exportXml(config, godownsRequest(company))));
+      } catch (error) {
+        if (/^Tally: /.test(error?.message ?? '')) return null;
+        throw error; // Tally not reachable / busy: the job waits as usual
+      }
     },
     async voucherTypes(config, company) {
       return client.listVoucherTypes(config, company);

@@ -943,6 +943,12 @@ const MIGRATIONS = [
     if (!has('or_parties', 'ledger_group')) database.exec('ALTER TABLE or_parties ADD COLUMN ledger_group TEXT');
     if (!has('or_sync_state', 'debtor_groups')) database.exec('ALTER TABLE or_sync_state ADD COLUMN debtor_groups TEXT');
   },
+  // 54: (unused) vai_settings.godown - from a Voucher with AI change that was taken back. Kept
+  //     only so a database already at v54 still opens; nothing reads or writes this column.
+  (database) => {
+    const has = Boolean(database.prepare("SELECT 1 FROM pragma_table_info('vai_settings') WHERE name = 'godown'").get());
+    if (!has) database.exec('ALTER TABLE vai_settings ADD COLUMN godown TEXT');
+  },
 ];
 
 const INSTANT_KINDS = ['as.reply', 'va.send', 'va.reply', 'va.text', 'vai.reply', 'mai.reply', 'cr.reply', 'rai.reply'];
@@ -1218,6 +1224,36 @@ export function updateCompanyName(id, name) {
 
 export function deleteCompany(id) {
   requireDb().prepare('DELETE FROM tally_companies WHERE id = ?').run(id);
+}
+
+// "Remove" on the Connect Company page: the company's setup in every feature goes - rules,
+// settings, senders, contacts, scan positions, its AI key and model. History stays (approvals
+// and their log, reminders sent, VAI / MAI / RAI / Assistant entries, the action queue).
+// Only the Remove button calls this; Tally or WhatsApp disconnecting never does.
+export const COMPANY_SETUP_TABLES = [
+  'va_settings', 'va_sync_state', 'va_rules', 'va_type_sync', 'va_contacts',
+  'or_settings', 'or_sync_state', 'or_parties', 'or_skip',
+  'vai_settings', 'vai_senders',
+  'mai_settings', 'mai_senders',
+  'cr_settings', 'cr_contacts', 'cr_group_links', 'cr_parties', 'cr_prompts',
+  'rai_settings', 'rai_users',
+  'as_settings', 'as_people', 'as_pending',
+];
+
+export function deleteCompanySetup(companyId) {
+  const db = requireDb();
+  const exists = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
+  db.exec('BEGIN');
+  try {
+    for (const table of COMPANY_SETUP_TABLES) {
+      if (exists.has(table)) db.prepare(`DELETE FROM ${table} WHERE company_id = ?`).run(companyId);
+    }
+    db.prepare("DELETE FROM settings WHERE key LIKE ? ESCAPE '\\'").run(`company.${String(companyId).replace(/[\\%_]/g, (c) => '\\' + c)}.%`);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
 
 // A removed company's ID, by its Tally GUID and name, for when it is added again.

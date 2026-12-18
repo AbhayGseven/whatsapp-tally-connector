@@ -98,6 +98,9 @@ const minutesText = (m) => {
   return `${m.toLocaleString('en-IN')} minutes (${hours})`;
 };
 const syncState = ref(null);
+// The period read from Tally: always the current financial year (as in Voucher Approval).
+const period = ref({ dateFrom: null, dateTo: null, source: null, offsetMs: null });
+const showDate = (ymd) => (/^\d{8}$/.test(ymd ?? '') ? `${ymd.slice(6, 8)}-${ymd.slice(4, 6)}-${ymd.slice(0, 4)}` : '—');
 const settingsMsg = ref(null);
 // False until this company's settings came: ON/OFF is not shown before (no OFF flash).
 const settingsLoaded = ref(false);
@@ -129,20 +132,35 @@ function applySettings(s) {
   syncHours.value = Math.round((s.syncIntervalMin / 60) * 10000) / 10000;
   sendDays.value = Math.round((s.sendIntervalHours / 24) * 10000) / 10000;
   syncState.value = s.syncState;
+  if (s.period) period.value = s.period;
   markSaved();
   nextTick(markSaved); // after the hours / days boxes have updated the settings
 }
 
-// ---- auto-save: every change is saved ~1 s after the last edit (no Save button).
-const AUTO_SAVE_MS = 900;
-let autoTimer = null;
-let savedKey = '';
+// ---- View / Edit (as in the Action Queue): the settings show as a short summary; "Edit
+// settings" opens the form, Save saves it, Cancel puts the saved values back.
+const editing = ref(false);
+let autoTimer = null; // (no auto-save any more; kept so the old clean-up lines stay harmless)
+const savedKey = ref('');
 let flashTimer = null;
 const snapshot = () => JSON.stringify(settings);
 function markSaved() {
-  clearTimeout(autoTimer);
-  autoTimer = null;
-  savedKey = snapshot();
+  savedKey.value = snapshot();
+}
+const dirty = computed(() => editing.value && snapshot() !== savedKey.value);
+function startEdit() {
+  settingsMsg.value = null;
+  editing.value = true;
+}
+// The saved values back in the form (hours / days boxes and the group choice too).
+function cancelEdit() {
+  if (savedKey.value) Object.assign(settings, JSON.parse(savedKey.value));
+  syncHours.value = Math.round((settings.syncIntervalMin / 60) * 10000) / 10000;
+  sendDays.value = Math.round((settings.sendIntervalHours / 24) * 10000) / 10000;
+  groupMode.value = settings.ledgerGroups.length ? 'some' : 'all';
+  nextTick(markSaved);
+  editing.value = false;
+  settingsMsg.value = null;
 }
 function flash(text) {
   settingsMsg.value = { tone: 'ok', text };
@@ -154,6 +172,7 @@ function flash(text) {
 
 async function loadSettings() {
   settingsLoaded.value = false;
+  editing.value = false;
   clearTimeout(autoTimer);
   autoTimer = null;
   settingsMsg.value = null;
@@ -175,23 +194,21 @@ async function persist(patch = {}) {
   const saved = await api().saveSettings(id, { ...settings, ledgerGroups: [...settings.ledgerGroups], ...patch });
   if (id === companyId.value) {
     Object.assign(settings, patch);
-    savedKey = snapshot();
+    savedKey.value = snapshot();
     syncState.value = saved.syncState;
   }
   return saved;
 }
 
-watch(settings, () => {
-  if (snapshot() === savedKey) return;
-  clearTimeout(autoTimer);
-  autoTimer = setTimeout(autoSave, AUTO_SAVE_MS);
-});
-
-async function autoSave() {
-  if (snapshot() === savedKey) return;
+async function saveForm() {
+  if (snapshot() === savedKey.value) {
+    editing.value = false;
+    return;
+  }
   saving.value = true;
   try {
     await persist();
+    editing.value = false;
     flash('Settings saved.');
     loadPreview();
   } catch (error) {
@@ -210,7 +227,13 @@ async function toggleCompany() {
   clearTimeout(flashTimer);
   settingsMsg.value = null;
   try {
-    const saved = await persist({ enabled: on });
+    let saved;
+    if (dirty.value) {
+      saved = await api().saveSettings(companyId.value, { ...JSON.parse(savedKey.value), enabled: on });
+      settings.enabled = on;
+      savedKey.value = JSON.stringify({ ...JSON.parse(savedKey.value), enabled: on });
+      syncState.value = saved.syncState;
+    } else saved = await persist({ enabled: on });
     settingsMsg.value = {
       tone: 'ok',
       text: on
@@ -415,7 +438,82 @@ watch(
 
 // ---------------------------------------------------------------- helpers
 
+// The help under "Overdue amount" and "Bills overdue by", written from the values typed,
+// so it is clear when a reminder goes and when it does not.
+const rupees = (n) => `₹${Number(n).toLocaleString('en-IN')}`;
+const amountRule = computed(() => {
+  const min = Number(settings.minAmount) || 0;
+  const max = Number(settings.maxAmount) || 0;
+  if (min > 0 && max > 0 && min > max) {
+    return { warn: true, text: `Minimum ${rupees(min)} is more than maximum ${rupees(max)}: no customer will get a reminder.` };
+  }
+  if (min > 0 && max > 0) {
+    return { text: `Reminder only when the overdue amount is ${rupees(min)} to ${rupees(max)}. Below ${rupees(min)} or above ${rupees(max)}: no reminder.` };
+  }
+  if (min > 0) return { text: `Reminder only when the overdue amount is ${rupees(min)} or more. Below ${rupees(min)}: no reminder. Empty = no limit.` };
+  if (max > 0) return { text: `Reminder only when the overdue amount is up to ${rupees(max)}. Above ${rupees(max)}: no reminder. Empty = no limit.` };
+  return { text: 'Any overdue amount gets a reminder (no limit). Empty = no limit.' };
+});
+const daysRule = computed(() => {
+  const n = Math.max(0, Math.floor(Number(settings.minOverdueDays) || 0));
+  const due = new Date(2026, 11, 1); // example: a bill due on 1 Dec
+  const from = new Date(due.getTime() + Math.max(n, 1) * 86_400_000);
+  const fromText = `${from.getDate()}-${MONTHS[from.getMonth()]}`;
+  const base = n === 0
+    ? `A bill counts from the day after its due date: due 1-Dec → reminder from ${fromText}.`
+    : `A bill counts ${n} day${n === 1 ? '' : 's'} after its due date: due 1-Dec → reminder from ${fromText}. Bills less overdue: no reminder.`;
+  return `${base} Due date = bill date + credit period in Tally.`;
+});
+
 const money = (n) => `₹${Number(n ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+// ---- the short summary shown when the form is closed
+const durationText = (min) => {
+  const m = Math.round(Number(min) || 0);
+  if (m >= 1440 && m % 1440 === 0) return `${m / 1440} day${m === 1440 ? '' : 's'}`;
+  if (m >= 60 && m % 60 === 0) return `${m / 60} hour${m === 60 ? '' : 's'}`;
+  if (m >= 60) return `${Math.floor(m / 60)} h ${m % 60} min`;
+  return `${m} min`;
+};
+// Three columns, label + value, like the form's three sections.
+const summary = computed(() => {
+  const min = Number(settings.minAmount) || 0;
+  const max = Number(settings.maxAmount) || 0;
+  const amount = min && max ? `${rupees(min)} – ${rupees(max)}` : min ? `${rupees(min)} or more` : max ? `Up to ${rupees(max)}` : 'Any amount';
+  const days = Number(settings.minOverdueDays) || 0;
+  const groupsText = !settings.ledgerGroups.length
+    ? 'All groups'
+    : settings.ledgerGroups.length <= 2
+      ? settings.ledgerGroups.join(', ')
+      : `${settings.ledgerGroups.length} groups`;
+  return [
+    {
+      title: 'Schedule',
+      rows: [
+        { label: 'Sync from Tally', value: `Every ${durationText(settings.syncIntervalMin)}` },
+        { label: 'Same customer', value: `Every ${durationText(Math.round(settings.sendIntervalHours * 60))}` },
+        { label: 'Send between', value: `${hourLabel(settings.sendFromHour)} – ${settings.sendToHour === 24 ? '24:00' : hourLabel(settings.sendToHour)}` },
+        { label: 'Tally data', value: `${showDate(period.value.dateFrom)} to ${showDate(period.value.dateTo)}` },
+      ],
+    },
+    {
+      title: 'Who gets a reminder',
+      rows: [
+        { label: 'Overdue amount', value: amount },
+        { label: 'Overdue by', value: days ? `${days} days or more` : 'Any overdue bill' },
+        { label: 'Tally groups', value: groupsText, title: settings.ledgerGroups.join(', ') },
+      ],
+    },
+    {
+      title: 'Message & sending',
+      rows: [
+        { label: 'Message shows', value: settings.mode === 'ledger' ? 'Ledger-wise' : 'Bill-wise' },
+        { label: 'Bill PDF', value: settings.attachPdf ? 'Attached' : 'Not attached' },
+        { label: 'Message text', value: settings.messageTemplate.trim() ? 'Own text' : 'Standard' },
+      ],
+    },
+  ];
+});
+
 const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'Never');
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const day = (ms) => {
@@ -577,7 +675,38 @@ onBeforeUnmount(stopLogTimer);
         <span>OFF: nothing is synced from Tally and no reminder is sent for this company.</span>
       </p>
 
-      <form class="settings" @submit.prevent="autoSave">
+      <div class="settings-head">
+        <div class="settings-head__title">
+          <h3>Settings</h3>
+          <span v-if="settings.testMode" class="badge badge--warn" title="Reminders go only to the test number">
+            Test mode · {{ settings.testNumber || 'no test number' }}
+          </span>
+          <span v-else class="badge badge--ok" title="Reminders go to the customers">Live · to customers</span>
+        </div>
+        <button v-if="!editing" type="button" class="btn btn--small edit-btn" :disabled="!settingsLoaded" @click="startEdit">✎ Edit settings</button>
+      </div>
+      <div v-if="!editing" class="summary-grid">
+        <section v-for="g in summary" :key="g.title" class="summary-col">
+          <h4>{{ g.title }}</h4>
+          <dl>
+            <template v-for="r in g.rows" :key="r.label">
+              <dt>{{ r.label }}</dt>
+              <dd :title="r.title || null">{{ r.value }}</dd>
+            </template>
+          </dl>
+        </section>
+      </div>
+      <template v-if="!editing">
+        <p v-if="period.source === 'computer'" class="help warn view-note">
+          Could not get today's date from the internet - this computer's date is used. Check that it is correct.
+        </p>
+        <p v-else-if="Math.abs(period.offsetMs ?? 0) > 86_400_000" class="help warn view-note">
+          This computer's date is wrong - the internet date is used. Correct the date in Windows.
+        </p>
+        <p v-if="missingGroups.length" class="help warn view-note">Groups not in Tally any more: {{ missingGroups.join(', ') }}. Edit settings to remove them.</p>
+      </template>
+
+      <form v-if="editing" class="settings" @submit.prevent="saveForm">
 
         <!-- Schedule -->
         <fieldset class="group">
@@ -591,6 +720,15 @@ onBeforeUnmount(stopLogTimer);
               </span>
               <span v-if="syncMinutesOf >= 1" class="help">= {{ syncMinutesOf }} minutes</span>
             </label>
+
+            <div class="field">
+              <span class="label">Tally data from</span>
+              <span class="fixed-date" title="Always the current financial year">{{ showDate(period.dateFrom) }}</span>
+            </div>
+            <div class="field">
+              <span class="label">to</span>
+              <span class="fixed-date" title="Always the current financial year">{{ showDate(period.dateTo) }}</span>
+            </div>
 
             <div class="field">
               <span class="label">Remind the same customer every</span>
@@ -614,6 +752,16 @@ onBeforeUnmount(stopLogTimer);
               </span>
             </div>
           </div>
+          <p class="help">
+            Always the current financial year, whatever period is open in Tally. It moves to the next year by
+            itself on 1 April. Bills still pending from earlier years come in as the opening balance.
+          </p>
+          <p v-if="period.source === 'computer'" class="help warn">
+            Could not get today's date from the internet - this computer's date is used. Check that it is correct.
+          </p>
+          <p v-else-if="Math.abs(period.offsetMs ?? 0) > 86_400_000" class="help warn">
+            This computer's date is wrong - the internet date is used. Correct the date in Windows.
+          </p>
         </fieldset>
 
         <!-- Who -->
@@ -628,7 +776,7 @@ onBeforeUnmount(stopLogTimer);
                 <span>to</span>
                 <input v-model.number="settings.maxAmount" type="number" min="0" step="1" class="num wide-num" placeholder="Max" title="Maximum (0 = no limit)" />
               </span>
-              <span class="help">Empty = no limit</span>
+              <span class="help" :class="{ warn: amountRule.warn }">{{ amountRule.text }}</span>
             </label>
 
             <label class="field">
@@ -637,7 +785,7 @@ onBeforeUnmount(stopLogTimer);
                 <input v-model.number="settings.minOverdueDays" type="number" min="0" max="3650" class="num" required />
                 <span>days</span>
               </span>
-              <span class="help">After the due date · 0 = from the next day</span>
+              <span class="help">{{ daysRule }}</span>
             </label>
           </div>
 
@@ -728,15 +876,19 @@ onBeforeUnmount(stopLogTimer);
           </label>
         </fieldset>
 
-        <div class="footer">
-          <span class="muted small">
-            <template v-if="saving">Saving… · </template>
-            Last reminder sent: {{ time(syncState?.lastSendAt) }}
-            <template v-if="syncState?.sendNote"><br />{{ syncState.sendNote }}</template>
-          </span>
+        <div class="form-foot">
+          <span v-if="dirty" class="unsaved">● Unsaved changes</span>
+          <span class="spacer"></span>
+          <button class="btn" type="button" :disabled="saving" @click="cancelEdit">Cancel</button>
+          <button class="btn btn--primary" type="submit" :disabled="saving || !dirty">{{ saving ? 'Saving…' : 'Save settings' }}</button>
         </div>
-        <p v-if="syncState?.lastError" class="alert alert--bad">Last sync problem: {{ syncState.lastError }}</p>
       </form>
+
+      <div class="view-foot">
+        <span><span class="muted">Last reminder sent</span> {{ time(syncState?.lastSendAt) }}</span>
+        <span v-if="syncState?.sendNote" class="muted">{{ syncState.sendNote }}</span>
+      </div>
+      <p v-if="syncState?.lastError" class="alert alert--bad view-error">Last sync problem: {{ syncState.lastError }}</p>
     </section>
 
     <!-- ============================== CUSTOMERS ============================== -->
@@ -1444,6 +1596,16 @@ onBeforeUnmount(stopLogTimer);
   text-transform: uppercase;
   color: var(--muted);
 }
+.fixed-date {
+  display: block;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--idle-bg);
+  color: var(--muted);
+  font-size: 14px;
+  cursor: default;
+}
 .cols {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
@@ -1490,6 +1652,113 @@ onBeforeUnmount(stopLogTimer);
 .choice input {
   margin-top: 2px;
   accent-color: var(--accent);
+}
+/* ---- settings: summary view and edit form (as in the Action Queue) */
+.settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 20px 0;
+}
+.settings-head__title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.settings-head h3 {
+  margin: 0;
+  font-size: 14px;
+}
+.badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid;
+  white-space: nowrap;
+}
+.badge--warn {
+  background: #fff7e6;
+  border-color: #f3d19e;
+  color: #8a5a00;
+}
+.badge--ok {
+  background: #e9f7ef;
+  border-color: #b7e1c7;
+  color: #146c3b;
+}
+.edit-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+  padding: 12px 20px 4px;
+}
+.summary-col {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 14px 12px;
+  background: var(--bg);
+}
+.summary-col h4 {
+  margin: 0 0 8px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted, #6b7280);
+}
+.summary-col dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 12px;
+  margin: 0;
+  font-size: 13px;
+}
+.summary-col dt {
+  color: var(--muted, #6b7280);
+}
+.summary-col dd {
+  margin: 0;
+  font-weight: 600;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.view-note {
+  margin: 6px 20px 0;
+}
+.view-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  margin: 12px 20px 0;
+  padding: 10px 0 14px;
+  border-top: 1px solid var(--line);
+  font-size: 12.5px;
+}
+.view-error {
+  margin: 0 20px 16px;
+}
+.form-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 4px;
+}
+.form-foot .spacer {
+  flex: 1;
+}
+.unsaved {
+  color: var(--warn);
+  font-size: 12.5px;
+  font-weight: 600;
 }
 .footer {
   display: flex;

@@ -13,7 +13,7 @@ import { MessageRouter } from '../../electron/services/messageRouter.js';
 import { ActionQueue } from '../../electron/services/queue/index.js';
 import { VoucherAiService, isConfirm, isCancel, voucherQuietFor } from '../../electron/services/voucherAi/index.js';
 import * as store from '../../electron/services/voucherAi/store.js';
-import { baseOf, createVoucherXml } from '../../electron/services/voucherAi/tallyVoucher.js';
+import { baseOf, createVoucherXml, mainGodown, parseGodowns } from '../../electron/services/voucherAi/tallyVoucher.js';
 import { parseAnswer, findName, similarNames } from '../../electron/services/voucherAi/ai.js';
 
 const RAMESH = '919000000001';
@@ -57,6 +57,7 @@ const tallyClient = {
       const id = body.match(/"ID:(\d+)"/)[1];
       return `<HTML><BODY><TABLE><TR><TD>Invoice No.</TD><TD>${id}</TD><TD>Authorised Signatory</TD></TR></TABLE></BODY></HTML>`;
     }
+    if (body.includes('WATCVaiGodowns')) return tally.godownsXml ?? '<ENVELOPE><DATA><COLLECTION><GODOWN NAME="Main Location"><MASTERID>1</MASTERID></GODOWN></COLLECTION></DATA></ENVELOPE>';
     if (body.includes('WATCVaiItems')) return ITEMS_XML;
     if (body.includes('WATCVaiLedgers')) return tally.ledgersXml ?? LEDGERS_XML;
     if (body.includes('ACTION="Alter"')) {
@@ -190,7 +191,7 @@ before(() => {
 
 beforeEach(async () => {
   getDb().exec("DELETE FROM vai_entries; DELETE FROM vai_messages; DELETE FROM vai_log; DELETE FROM vai_senders; DELETE FROM action_queue; DELETE FROM sqlite_sequence WHERE name = 'vai_entries'");
-  Object.assign(tally, { up: true, imports: [], reject: null, created: [], alters: [], keepRegular: false, ledgersXml: null, prints: 0, printBroken: false });
+  Object.assign(tally, { up: true, imports: [], reject: null, created: [], alters: [], keepRegular: false, ledgersXml: null, godownsXml: null, prints: 0, printBroken: false });
   sent.length = 0;
   passedOn.length = 0;
   ai.calls.length = 0;
@@ -365,17 +366,23 @@ test('Tally down while creating: waits, then created once; after a restart mid-c
   queue.init({ whatsappReady: () => null, tallyReady: () => null, now: () => clock, start: false });
 });
 
-test('Tally rejects the voucher: tried 3 times, then Failed and the sender is told', async () => {
+// The fake AI's answer to "Tally refused it - can the sender fix it?"
+const isRefusedCall = (messages) => /Tally REFUSED to create it/.test(messages[0].content);
+
+test('Tally refuses the voucher and only the office can fix it: Failed at once (no useless retries), the sender is told', async () => {
   await svc.saveSender('c1', { ...sender, confirm: false });
-  ai.answer = () => complete;
+  ai.answer = (_n, messages) => (isRefusedCall(messages) ? { action: 'office', reason: 'the sales ledger is missing in Tally' } : complete);
   tally.reject = "Ledger 'Sales' does not exist!";
   await send('Sharma 10 cement');
   for (let i = 0; i < 6; i += 1) await drain({ wait: 31 * 60_000 });
-  assert.equal(tally.imports.length, 3);
+  assert.equal(tally.imports.length, 1, 'the same voucher is not sent again 3 times');
+  const refused = ai.calls.find(isRefusedCall);
+  assert.match(refused[1].content, /TALLY ERROR: Ledger 'Sales' does not exist!/, 'the AI got Tally\'s reason');
   const e = lastEntry();
   assert.equal(e.status, 'failed');
   assert.match(e.error, /Ledger 'Sales' does not exist/);
   assert.match(toRamesh().at(-1), /could not be created in Tally\. The office will check it\./);
+  assert.ok(store.listLog(e.id).some((l) => l.action === 'TALLY REFUSED'));
 });
 
 test('CANCEL while waiting for OK; no API key -> waits', async () => {
@@ -1039,4 +1046,87 @@ test('a complete message goes to the AI ~5 s after it; a short one waits, and th
   await drain({ wait: 5_000, rounds: 3 });
   assert.equal(ai.calls.length, 1, 'both messages read together, ~5 s after the details');
   assert.match(ai.calls[0][1].content, /Sharma Traders[\s\S]*cement 10 bag/);
+});
+
+test('Tally refuses and the sender can fix it: the AI asks, the answer continues the SAME voucher, created on the next try', async () => {
+  await svc.saveSender('c1', { ...sender, confirm: false });
+  ai.answer = (_n, messages) => {
+    if (isRefusedCall(messages)) return { action: 'ask', question: 'Tally mein cement ki quantity 10 nahi ban rahi. Sahi quantity bataiye?' };
+    return complete;
+  };
+  tally.reject = 'Negative stock not allowed: Cement OPC 53';
+  await send('Sharma 10 cement');
+  await drain();
+  await drain();
+  assert.equal(tally.imports.length, 1);
+  let e = lastEntry();
+  assert.equal(e.status, 'collecting', 'not Failed: waiting for the sender');
+  assert.match(toRamesh().at(-1), /Sahi quantity bataiye\?\n\n\(VAI-000001\)/);
+  assert.doesNotMatch(toRamesh().join('\n'), /could not be created/);
+
+  tally.reject = null;
+  ai.answer = (_n, messages) => {
+    assert.match(textOf(messages), /TALLY REFUSED THE LAST TRY OF THIS VOUCHER: Negative stock not allowed/, 'the AI sees why Tally refused it');
+    return { ...complete, items: [{ name: 'Cement OPC 53', qty: 4, rate: null }] };
+  };
+  await send('4 bag kar do');
+  await drain();
+  assert.equal(tally.imports.length, 2, 'created again');
+  e = lastEntry();
+  assert.equal(e.code, 'VAI-000001', 'the same voucher, no new code');
+  assert.equal(e.status, 'created');
+  assert.match(tally.imports[1], /<ACTUALQTY> 4 bag<\/ACTUALQTY>/);
+});
+
+test('Tally refuses again and again: asked at most twice, then Failed as before', async () => {
+  await svc.saveSender('c1', { ...sender, confirm: false });
+  ai.answer = (_n, messages) => (isRefusedCall(messages) ? { action: 'ask', question: 'Please send the correct date.' } : complete);
+  tally.reject = 'Voucher date is before the books beginning';
+  await send('Sharma 10 cement');
+  await drain();
+  await drain();
+  for (const reply of ['1 Dec', '2 Dec']) {
+    await send(reply);
+    await drain();
+    await drain();
+  }
+  assert.equal(tally.imports.length, 3);
+  assert.equal(lastEntry().status, 'failed');
+  assert.equal(toRamesh().filter((t) => /Please send the correct date/.test(t)).length, 2);
+  assert.match(toRamesh().at(-1), /could not be created in Tally\. The office will check it\./);
+});
+
+// ---------------------------------------------------------------- godown (automatic, never asked)
+const godownsXml = (...list) =>
+  `<ENVELOPE><DATA><COLLECTION>${list.map(([n, id]) => `<GODOWN NAME="${n}"><MASTERID>${id}</MASTERID></GODOWN>`).join('')}</COLLECTION></DATA></ENVELOPE>`;
+const godownIn = (xml) => [...xml.matchAll(/<GODOWNNAME>([^<]*)<\/GODOWNNAME>/g)].map((m) => m[1]);
+
+test('godown is picked automatically, never asked: one renamed godown -> that one; several -> Main Location, else the first', async () => {
+  await svc.saveSender('c1', { ...sender, confirm: false });
+  ai.answer = () => complete;
+  const cases = [
+    [godownsXml(['Shop', 5]), 'Shop'],
+    [godownsXml(['Warehouse', 9], ['Main Location', 1]), 'Main Location'],
+    [godownsXml(['Warehouse', 9], ['Shop', 4]), 'Shop'],
+    ['<ENVELOPE><LINEERROR>Could not read</LINEERROR></ENVELOPE>', 'Main Location'],
+  ];
+  for (const [xml, expected] of cases) {
+    tally.godownsXml = xml;
+    advance(3_600_000); // the lists are read again
+    await send('Sharma 10 cement');
+    await drain();
+    assert.deepEqual(godownIn(tally.imports.at(-1)), [expected], xml);
+  }
+  assert.ok(!ai.calls.some((c) => /godown/i.test(textOf(c))), 'the AI is never told about godowns');
+  assert.ok(!toRamesh().some((t) => /godown/i.test(t)), 'the sender is never asked');
+});
+
+test('godown list: Tally placeholders left out; mainGodown rules', () => {
+  const list = parseGodowns(`<ENVELOPE><DATA><COLLECTION>
+    <GODOWN NAME="&#4; Not Applicable"></GODOWN><GODOWN NAME="B"><MASTERID>7</MASTERID></GODOWN><GODOWN NAME="A &amp; Co"><MASTERID>3</MASTERID></GODOWN>
+  </COLLECTION></DATA></ENVELOPE>`);
+  assert.deepEqual(list.map((g) => g.name), ['B', 'A & Co']);
+  assert.equal(mainGodown(list), 'A & Co', 'the first one in Tally');
+  assert.equal(mainGodown([{ name: 'main location', masterId: 9 }, { name: 'X', masterId: 1 }]), 'main location');
+  assert.equal(mainGodown([]), null);
 });

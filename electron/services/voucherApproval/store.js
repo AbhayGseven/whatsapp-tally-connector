@@ -135,6 +135,12 @@ export const getTypeSync = (companyId, voucherType) =>
 export const listTypeSync = (companyId) =>
   db().prepare('SELECT * FROM va_type_sync WHERE company_id = ? ORDER BY voucher_type COLLATE NOCASE').all(companyId).map(mapTypeSync);
 
+// Add-on: only the scan position of one voucher type ("Scanned up to AlterID"), moved by the
+// user on the screen. The next scan reads that type from there.
+export function setTypeAlterId(companyId, voucherType, alterId) {
+  saveTypeSync(companyId, voucherType, { lastAlterId: alterId, lastError: null });
+}
+
 export function saveTypeSync(companyId, voucherType, patch) {
   const next = {
     lastAlterId: 0, lastSyncAt: null, lastFound: 0, lastError: null, dateFrom: null, dateTo: null,

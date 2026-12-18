@@ -11,6 +11,7 @@ import path from 'node:path';
 import { appState } from './appState.js';
 import {
   deleteCompany,
+  deleteCompanySetup,
   rememberRemovedCompany,
   takeRemovedCompanyId,
   findCompany,
@@ -231,8 +232,11 @@ export class TallyService extends EventEmitter {
     return added;
   }
 
-  // Removing a company also logs out its WhatsApp numbers. Its ID is remembered, so its
-  // Voucher Approval / Outstanding Reminders setup returns if it is added again.
+  // The Remove button only: logs out the company's WhatsApp numbers and deletes its setup in
+  // every feature (rules, settings, senders, AI key ...). History stays, under the same ID: the
+  // ID is remembered, so if the same company is added again its old approvals are still known
+  // (no second WhatsApp for vouchers already done) - but it starts with an empty setup.
+  // Tally or WhatsApp disconnecting never comes here, so they never delete anything.
   async removeCompany(id) {
     const company = getCompany(id);
     if (!company) throw new TallyError('Company not found.');
@@ -240,7 +244,8 @@ export class TallyService extends EventEmitter {
     rememberRemovedCompany(company);
     deleteCompany(id);
     this.#publish();
-    this.emit('companies-changed');
+    this.emit('companies-changed'); // the features stop their timers for it first
+    deleteCompanySetup(id);
     return true;
   }
 

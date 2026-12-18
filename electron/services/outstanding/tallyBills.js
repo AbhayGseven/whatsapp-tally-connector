@@ -12,7 +12,16 @@
 // a negative closing balance, and so has each of its pending bills.
 import { TallyError, attr, childText, decodeXml, parseVoucherTypes, tallyErrorIn, voucherTypesRequest } from '../tallyApi.js';
 import { baseTypeOf } from '../voucherApproval/voucherPrint.js';
+import { dateVars } from '../voucherApproval/tallyVouchers.js';
 import { fifoBills } from './rules.js';
+
+// range: { from, to } YYYYMMDD - the current financial year (as in Voucher Approval), sent
+// with every request so Tally's own open period never matters: balances and pending bills
+// are as on the year's last day (earlier years come in as the opening balance / opening
+// bills), and vouchers are read for that year only. null: balances in Tally's open period,
+// vouchers of all dates (as before).
+const periodVars = (range) => (range ? dateVars(range) : '');
+const ALL_DATES = '<SVFROMDATE TYPE="Date">19000101</SVFROMDATE><SVTODATE TYPE="Date">20991231</SVTODATE>';
 
 // Vouchers that are not in the books (Tally's non-accounting vouchers): they never make
 // up a ledger balance, so ledger-wise (FIFO) leaves them out.
@@ -43,7 +52,7 @@ function envelope(company, id, collection, extraVariables = '') {
 </ENVELOPE>`;
 }
 
-export function debtorsRequest(company) {
+export function debtorsRequest(company, range = null) {
   return envelope(
     company,
     'WATCDebtors',
@@ -51,19 +60,55 @@ export function debtorsRequest(company) {
       <FETCH>NAME, PARENT, LEDGERMOBILE, LEDGERPHONE, CLOSINGBALANCE, ISBILLWISEON, BILLCREDITPERIOD</FETCH>
       <FILTER>WATCIsDebtor</FILTER></COLLECTION>
     <SYSTEM TYPE="Formulae" NAME="WATCIsDebtor">$$IsBelongsTo:$$GroupSundryDebtors</SYSTEM>`,
+    periodVars(range),
   );
 }
 
-export function billsRequest(company, ledger) {
+export function billsRequest(company, ledger, range = null) {
   return envelope(
     company,
     'WATCLedgerBills',
     `<COLLECTION NAME="WATCLedgerBills" ISMODIFY="No"><TYPE>Bills</TYPE><CHILDOF>${escapeXml(ledger)}</CHILDOF>
       <FETCH>NAME, PARENT, BILLDATE, CLOSINGBALANCE, BILLCREDITPERIOD</FETCH></COLLECTION>`,
+    periodVars(range),
   );
 }
 
 // "-12,000.00" -> -12000. Empty -> 0.
+// ---------------------------------------------------------------- group-wise ("Only selected groups")
+// A group's name inside a TDL string ("..."): a double quote cannot be written there.
+const tdlText = (value) => escapeXml(String(value ?? '').replace(/"/g, ''));
+
+// The customers of ONE group (with its sub-groups) who owe money (a Dr balance, not empty -
+// $IsDr alone also lets a zero balance through): Tally sends
+// only them, not every debtor of the company.
+export function groupDebtorsRequest(company, group, range = null) {
+  return envelope(
+    company,
+    'WATCGroupDebtors',
+    `<COLLECTION NAME="WATCGroupDebtors" ISMODIFY="No"><TYPE>Ledger</TYPE>
+      <CHILDOF>"${tdlText(group)}"</CHILDOF><BELONGSTO>Yes</BELONGSTO>
+      <FETCH>NAME, PARENT, LEDGERMOBILE, LEDGERPHONE, CLOSINGBALANCE, ISBILLWISEON, BILLCREDITPERIOD</FETCH>
+      <FILTER>WATCOwes</FILTER></COLLECTION>
+    <SYSTEM TYPE="Formulae" NAME="WATCOwes">NOT $$IsEmpty:$ClosingBalance AND $$IsDr:$ClosingBalance</SYSTEM>`,
+    periodVars(range),
+  );
+}
+
+// The pending bills (not cleared) of ALL the customers of ONE group (with its sub-groups),
+// in one request - instead of one request per customer.
+export function groupBillsRequest(company, group, range = null) {
+  return envelope(
+    company,
+    'WATCGroupBills',
+    `<COLLECTION NAME="WATCGroupBills" ISMODIFY="No"><TYPE>Bills</TYPE><CLEARED>No</CLEARED>
+      <FETCH>NAME, PARENT, BILLDATE, CLOSINGBALANCE, BILLCREDITPERIOD</FETCH>
+      <FILTER>WATCBillInGroup</FILTER></COLLECTION>
+    <SYSTEM TYPE="Formulae" NAME="WATCBillInGroup">$$IsLedOfGrp:$Parent:"${tdlText(group)}"</SYSTEM>`,
+    periodVars(range),
+  );
+}
+
 export function amountOf(text) {
   const cleaned = String(text ?? '').replace(/[^\d.-]/g, '');
   const n = Number.parseFloat(cleaned);
@@ -150,7 +195,7 @@ export function parseBills(xml) {
 
 // The vouchers of one customer (party ledger), with their items and the
 // customer's bill allocations - to show what each pending bill was for.
-export function partyVouchersRequest(company, ledger) {
+export function partyVouchersRequest(company, ledger, range = null) {
   return envelope(
     company,
     'WATCPartyVouchers',
@@ -161,13 +206,13 @@ export function partyVouchersRequest(company, ledger) {
     <SYSTEM TYPE="Formulae" NAME="WATCThisParty">$PartyLedgerName = "${escapeXml(String(ledger).replace(/"/g, ''))}"</SYSTEM>`,
     // Vouchers are period-bound in Tally: ask for every date so old bills are found.
     // TYPE="Date" is needed, else Tally ignores the dates and uses its own period.
-    '<SVFROMDATE TYPE="Date">19000101</SVFROMDATE><SVTODATE TYPE="Date">20991231</SVTODATE>',
+    range ? dateVars(range) : ALL_DATES,
   );
 }
 
 // Ledger-wise: the vouchers of one customer with only their ledger lines (no items), to
 // find the debits (sales, debit notes ...) that make up the balance (FIFO).
-export function ledgerEntriesRequest(company, ledger) {
+export function ledgerEntriesRequest(company, ledger, range = null) {
   return envelope(
     company,
     'WATCLedgerEntries',
@@ -175,7 +220,7 @@ export function ledgerEntriesRequest(company, ledger) {
       <FETCH>DATE, MASTERID, VOUCHERTYPENAME, VOUCHERNUMBER, PARTYLEDGERNAME, ISOPTIONAL, ISCANCELLED, ISDELETED, ALLLEDGERENTRIES, LEDGERENTRIES</FETCH>
       <FILTER>WATCThisParty</FILTER></COLLECTION>
     <SYSTEM TYPE="Formulae" NAME="WATCThisParty">$PartyLedgerName = "${escapeXml(String(ledger).replace(/"/g, ''))}"</SYSTEM>`,
-    '<SVFROMDATE TYPE="Date">19000101</SVFROMDATE><SVTODATE TYPE="Date">20991231</SVTODATE>',
+    range ? dateVars(range) : ALL_DATES,
   );
 }
 
@@ -325,11 +370,57 @@ export function createOutstandingSource(client) {
     // (Tally's standard for a running account) instead of reading bill-wise bills.
     // onlyGroups: Set of Tally groups (with their sub-groups) - the bills are asked ONLY for
     // customers in them (no request at all for the others: less work for Tally). null = all.
-    // stats (optional): gets otherGroups = how many owing customers were left out.
-    async fetch(config, company, { ledgerWise = false, onlyGroups = null, stats = null } = {}) {
-      const all = parseDebtors(await client.postXml(config, debtorsRequest(company)));
-      const debtors = onlyGroups ? all.filter((l) => onlyGroups.has(l.group ?? '')) : all;
-      if (stats) stats.otherGroups = all.filter((l) => -l.closingBalance > 0.005).length - debtors.filter((l) => -l.closingBalance > 0.005).length;
+    // groupNames: the ticked groups (with onlyGroups): Tally is asked group by group - the
+    // customers of each group (one request) and, bill-wise, all their pending bills (one
+    // request). If a group request fails, the company-wide way below is used instead.
+    // stats (optional): gets otherGroups = how many owing customers were left out
+    // (null when read group-wise: the other groups are not asked at all), groupWise.
+    async fetch(config, company, { ledgerWise = false, onlyGroups = null, groupNames = null, stats = null, range = null } = {}) {
+      const groupWise = Boolean(onlyGroups && Array.isArray(groupNames) && groupNames.length);
+      let all = null;
+      if (groupWise) {
+        try {
+          const byName = new Map(); // a sub-group ticked with its parent: the same customer twice
+          for (const group of groupNames) {
+            for (const l of parseDebtors(await client.postXml(config, groupDebtorsRequest(company, group, range)))) byName.set(l.name.toLowerCase(), l);
+          }
+          all = [...byName.values()];
+        } catch {
+          all = null; // not available: all debtors, filtered here
+        }
+      }
+      const readByGroup = all !== null;
+      if (!readByGroup) all = parseDebtors(await client.postXml(config, debtorsRequest(company, range)));
+      // Read group-wise: Tally already kept only those groups (with all their sub-groups).
+      const debtors = onlyGroups && !readByGroup ? all.filter((l) => onlyGroups.has(l.group ?? '')) : all;
+      if (stats) {
+        stats.groupWise = readByGroup;
+        stats.otherGroups = readByGroup
+          ? null
+          : all.filter((l) => -l.closingBalance > 0.005).length - debtors.filter((l) => -l.closingBalance > 0.005).length;
+      }
+      // Bill-wise, read group-wise: the pending bills of each group in ONE request
+      // (ledger name -> bills). Not available -> one request per customer as before.
+      let groupBills = null;
+      if (readByGroup && !ledgerWise && debtors.some((l) => l.billWise && -l.closingBalance > 0.005)) {
+        try {
+          const map = new Map();
+          const seen = new Set();
+          for (const group of groupNames) {
+            for (const b of parseBills(await client.postXml(config, groupBillsRequest(company, group, range)))) {
+              const key = String(b.party ?? '').toLowerCase();
+              if (seen.has(`${key}\u0000${b.ref}`)) continue;
+              seen.add(`${key}\u0000${b.ref}`);
+              if (!map.has(key)) map.set(key, []);
+              map.get(key).push(b);
+            }
+          }
+          groupBills = map;
+        } catch {
+          groupBills = null;
+        }
+      }
+      if (stats) stats.groupBills = groupBills !== null;
       const customers = [];
       // Ledger-wise: Tally's voucher types (to leave out non-accounting vouchers such as
       // orders) and the books beginning date (the date of an opening balance), once per
@@ -353,13 +444,20 @@ export function createOutstandingSource(client) {
         if (total <= 0.005) continue;
         let bills = [];
         if (ledgerWise) {
-          const debits = parseLedgerDebits(await client.postXml(config, ledgerEntriesRequest(company, ledger.name)), ledger.name, types);
+          const debits = parseLedgerDebits(await client.postXml(config, ledgerEntriesRequest(company, ledger.name, range)), ledger.name, types);
           // Opening / earlier balance: dated from the books beginning (else the oldest entry).
+          // With the financial year: what is left is the balance from before the year, dated
+          // the year's first day (or the books beginning, when the books start in this year).
           const oldest = debits.reduce((min, d) => (d.date !== null && (min === null || d.date < min) ? d.date : min), null);
-          const openingDate = booksFrom !== null && (oldest === null || booksFrom <= oldest) ? booksFrom : oldest;
+          const yearStart = range ? dayOf(range.from) : null;
+          const openingDate =
+            yearStart !== null
+              ? (booksFrom !== null && booksFrom > yearStart ? booksFrom : yearStart)
+              : booksFrom !== null && (oldest === null || booksFrom <= oldest) ? booksFrom : oldest;
           bills = fifoBills(debits, total, ledger.creditDays, openingDate);
         } else if (ledger.billWise) {
-          bills = parseBills(await client.postXml(config, billsRequest(company, ledger.name)))
+          const raw = groupBills ? groupBills.get(ledger.name.toLowerCase()) ?? [] : parseBills(await client.postXml(config, billsRequest(company, ledger.name, range)));
+          bills = raw
             .filter((b) => Math.abs(b.closingBalance) > 0.005)
             .map((b) => ({ ref: b.ref, billDate: b.billDate, dueDate: b.dueDate, amount: -b.closingBalance }));
         }
@@ -376,8 +474,8 @@ export function createOutstandingSource(client) {
     },
 
     // Bill name -> the voucher it came from (type, number, date, items), for one customer.
-    async voucherDetails(config, company, ledger) {
-      return parseVoucherDetails(await client.postXml(config, partyVouchersRequest(company, ledger)), ledger);
+    async voucherDetails(config, company, ledger, range = null) {
+      return parseVoucherDetails(await client.postXml(config, partyVouchersRequest(company, ledger, range)), ledger);
     },
   };
 }

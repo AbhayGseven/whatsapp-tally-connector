@@ -10,6 +10,7 @@ import { MaiActivity } from '../masterAi/activity.js';
 const TALLY_NAMES = {
   WATCVaiItems: 'Read stock items',
   WATCVaiLedgers: 'Read ledgers',
+  WATCVaiGodowns: 'Read godowns',
   WATCVaiTypes: 'Read voucher types',
   WATCVaiById: 'Read the created voucher',
   WATCVaiByRef: 'Look for the voucher (by its code)',

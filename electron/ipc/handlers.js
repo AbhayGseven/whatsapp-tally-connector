@@ -450,6 +450,12 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRu
     return voucherApprovalService.listGroups(vaCompany(companyId), sender);
   });
   handle('va:scan-now', isTrustedSender, (companyId) => voucherApprovalService.scanNow(vaCompany(companyId)));
+  // Add-on: edit one voucher type's "Scanned up to AlterID".
+  handle('va:set-scan-from', isTrustedSender, (payload) => {
+    const { companyId, voucherType, alterId } = requireObject(payload);
+    if (typeof voucherType !== 'string' || !voucherType) throw new ValidationError('Invalid voucher type.');
+    return voucherApprovalService.setScanFrom(vaCompany(companyId), voucherType, Number(alterId));
+  });
   handle('va:resume-posting', isTrustedSender, (companyId) => voucherApprovalService.resumePosting(vaCompany(companyId)));
   // Log of the requests Voucher Approval sent to Tally (this company's and those without one).
   handle('va:tally-log', isTrustedSender, (companyId) => vaTallyLog.list({ company: getCompany(vaCompany(companyId))?.name ?? null }));

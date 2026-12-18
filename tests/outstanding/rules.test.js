@@ -347,3 +347,33 @@ test('the debtor groups request uses the TDL functions $$IsBelongsTo and $$Group
   assert.ok(xml.includes('>$$IsBelongsTo:$$GroupSundryDebtors<'), xml);
   assert.ok(debtorsRequest('Test').includes('>$$IsBelongsTo:$$GroupSundryDebtors<'));
 });
+
+test('current financial year: 1 April to 31 March, moves on by itself', async () => {
+  const { currentFinancialYear } = await import('../../electron/services/outstanding/rules.js');
+  assert.deepEqual(currentFinancialYear(new Date(2026, 11, 18)), { from: '20260401', to: '20270331' });
+  assert.deepEqual(currentFinancialYear(new Date(2027, 2, 31)), { from: '20260401', to: '20270331' }, '31 March: still the old year');
+  assert.deepEqual(currentFinancialYear(new Date(2027, 3, 1)), { from: '20270401', to: '20280331' }, '1 April: the new year');
+  assert.deepEqual(currentFinancialYear(new Date(2028, 3, 1)), { from: '20280401', to: '20290331' });
+});
+
+test('ledger-wise with the financial year: a balance from before the year is the opening balance dated 1 April', async () => {
+  const { createOutstandingSource } = await import('../../electron/services/outstanding/tallyBills.js');
+  const seen = [];
+  const client = {
+    postXml: async (_config, body) => {
+      const id = body.match(/<ID>([^<]+)<\/ID>/)?.[1] ?? 'types';
+      seen.push({ id, from: body.match(/<SVFROMDATE[^>]*>(\d{8})</)?.[1] ?? null });
+      if (id === 'WATCDebtors') return '<ENVELOPE><DATA><LEDGER NAME="Old Party"><PARENT>Sundry Debtors</PARENT><CLOSINGBALANCE>-15000</CLOSINGBALANCE></LEDGER></DATA></ENVELOPE>';
+      if (id === 'WATCCompanyBooks') return '<ENVELOPE><DATA><COMPANY NAME="Test"><BOOKSFROM>20020401</BOOKSFROM></COMPANY></DATA></ENVELOPE>';
+      if (id === 'WATCLedgerEntries') {
+        // this year: one sale of 5,000; the other 10,000 is from earlier years
+        return '<ENVELOPE><DATA><VOUCHER VCHTYPE="Sales"><DATE>20260510</DATE><MASTERID>7</MASTERID><VOUCHERTYPENAME>Sales</VOUCHERTYPENAME><VOUCHERNUMBER>9</VOUCHERNUMBER><ALLLEDGERENTRIES.LIST><LEDGERNAME>Old Party</LEDGERNAME><AMOUNT>-5000</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER></DATA></ENVELOPE>';
+      }
+      return '<ENVELOPE><DATA></DATA></ENVELOPE>';
+    },
+  };
+  const [c] = await createOutstandingSource(client).fetch({}, 'Test', { ledgerWise: true, range: { from: '20260401', to: '20270331' } });
+  assert.deepEqual(c.bills.map((b) => [b.ref, b.amount]), [['Opening / earlier balance', 10000], ['Sales #9', 5000]]);
+  assert.equal(c.bills[0].billDate, Date.UTC(2026, 3, 1), 'dated 1-Apr-2026 (not 2002)');
+  assert.ok(seen.filter((r) => r.id === 'WATCLedgerEntries').every((r) => r.from === '20260401'));
+});

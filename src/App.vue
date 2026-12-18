@@ -54,6 +54,13 @@ const allGroups = [
     ],
   },
   {
+    title: 'Automation',
+    links: [
+      { to: '/voucher-approval', icon: 'approval', label: 'Voucher Approval' },
+      { to: '/outstanding', icon: 'reminder', label: 'Outstanding Reminders' },
+    ],
+  },
+  {
     title: 'AI on WhatsApp',
     links: [
       { to: '/ai-assistant', icon: 'assistant', label: 'AI Assistant' },
@@ -61,13 +68,6 @@ const allGroups = [
       { to: '/master-ai', icon: 'master', label: 'Master with AI' },
       { to: '/reports-ai', icon: 'reports', label: 'Reports with AI' },
       { to: '/customer-requests', icon: 'customer', label: 'Customer Requests' },
-    ],
-  },
-  {
-    title: 'Automation',
-    links: [
-      { to: '/voucher-approval', icon: 'approval', label: 'Voucher Approval' },
-      { to: '/outstanding', icon: 'reminder', label: 'Outstanding Reminders' },
     ],
   },
   {

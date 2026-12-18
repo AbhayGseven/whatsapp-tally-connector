@@ -14,6 +14,14 @@ export const showDate = (ms) => {
   return `${d.getUTCDate()}-${MONTHS[d.getUTCMonth()]}-${d.getUTCFullYear()}`;
 };
 
+// The current Indian financial year (1 April - 31 March) on the day asked, as YYYYMMDD -
+// the same year Voucher Approval reads. It moves on by itself on 1 April (2027-28, 2028-29 ...).
+export function currentFinancialYear(now = new Date()) {
+  const d = new Date(now);
+  const start = d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1;
+  return { from: `${start}0401`, to: `${start + 1}0331` };
+}
+
 // Today as UTC midnight of the local calendar date (bill dates are calendar dates).
 export function todayUtc(now = Date.now()) {
   const d = new Date(now);
