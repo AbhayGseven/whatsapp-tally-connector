@@ -42,6 +42,8 @@ import { vaiTallyLog } from './services/voucherAi/activity.js';
 import { orTallyLog } from './services/outstanding/activity.js';
 import { customerRequestsService } from './services/customerRequests/index.js';
 import { reportsAiService } from './services/reportsAi/index.js';
+import { raiTallyLog } from './services/reportsAi/activity.js';
+import { crTallyLog } from './services/customerRequests/activity.js';
 import { assistantService } from './services/assistant/index.js';
 import { emailService } from './services/email/index.js';
 import { FEATURES } from './services/features.js';
@@ -436,7 +438,7 @@ function startServices() {
   // report (P&L, Balance Sheet, Stock level, a bill by number). Registered BEFORE Customer
   // Requests (a listed number is answered here) and AFTER the other features.
   reportsAiService.init({
-    tallyClient: createTallyClient({ timeoutMs: 60_000 }),
+    tallyClient: createTallyClient({ timeoutMs: 60_000, fetch: raiTallyLog.wrapFetch() }),
     getTallyConfig: () => tallyService.getConfig(),
     whatsapp: whatsappService,
     router: messageRouter,
@@ -451,7 +453,7 @@ function startServices() {
   // order; only numbers written in its Tally ledger are answered. Registered AFTER every
   // other feature on the router: their senders and approval replies stay with them.
   customerRequestsService.init({
-    tallyClient: createTallyClient({ timeoutMs: 60_000 }),
+    tallyClient: createTallyClient({ timeoutMs: 60_000, fetch: crTallyLog.wrapFetch() }),
     getTallyConfig: () => tallyService.getConfig(),
     whatsapp: whatsappService,
     router: messageRouter,

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, toRef, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, toRef, watch } from 'vue';
 import { useStatusStore } from '../stores/status.js';
 import { useSelectionStore } from '../stores/selection.js';
 
@@ -368,13 +368,107 @@ const asked = (r) => {
   }
   return ai;
 };
+// ---------------------------------------------------------------- activity log
+// Everything Reports with AI did, newest first: WhatsApp messages received and answers sent,
+// AI requests, Tally requests (with the answer), and each request's result. Live while open.
+const logOpen = ref(false);
+const logRows = ref([]);
+const logFilter = ref('all');
+const logDetail = ref(null);
+const logError = ref(null);
+let logTimer = null;
+const LOG_CLEARED_KEY = (id) => `wtc.rai.logClearedAt.${id}`;
+const logClearedAt = ref(0);
+function readLogClearedAt() {
+  try {
+    logClearedAt.value = Number(localStorage.getItem(LOG_CLEARED_KEY(companyId.value))) || 0;
+  } catch {
+    logClearedAt.value = 0;
+  }
+}
+async function loadLog() {
+  if (!companyId.value) return;
+  try {
+    logRows.value = await api().activityLog(companyId.value);
+    logError.value = null;
+  } catch (error) {
+    logError.value = error.message;
+  }
+}
+function stopLogTimer() {
+  clearInterval(logTimer);
+  logTimer = null;
+}
+function toggleLog() {
+  logOpen.value = !logOpen.value;
+  stopLogTimer();
+  if (logOpen.value) {
+    readLogClearedAt();
+    loadLog();
+    logTimer = setInterval(loadLog, 2000);
+  }
+}
+async function clearLog() {
+  if (!window.confirm('Clear the activity log? It starts empty from now. Requests are not changed.')) return;
+  try {
+    await api().clearActivity(companyId.value);
+    logClearedAt.value = Date.now();
+    try {
+      localStorage.setItem(LOG_CLEARED_KEY(companyId.value), String(logClearedAt.value));
+    } catch {
+      // storage not available: cleared for this session only
+    }
+    logDetail.value = null;
+    loadLog();
+  } catch (error) {
+    logError.value = error.message;
+  }
+}
+const LOG_FILTERS = [
+  { value: 'all', label: 'All' },
+  { value: 'whatsapp', label: 'WhatsApp' },
+  { value: 'ai', label: 'AI' },
+  { value: 'tally', label: 'Tally requests' },
+  { value: 'request', label: 'Requests' },
+];
+const SOURCE = { whatsapp: 'WhatsApp', ai: 'AI', tally: 'Tally', request: 'Request' };
+const RESULT = { ok: 'OK', running: 'Waiting…', wait: 'Waiting', idle: 'Info', error: 'Failed', timeout: 'Timed out', 'tally-error': 'Tally error' };
+const logVisible = computed(() => logRows.value.filter((r) => r.at >= logClearedAt.value));
+const logShown = computed(() => (logFilter.value === 'all' ? logVisible.value : logVisible.value.filter((r) => r.source === logFilter.value)));
+async function openLogRow(row) {
+  if (logDetail.value?.key === row.key) {
+    logDetail.value = null;
+    return;
+  }
+  if (!row.ref || !row.hasBody) {
+    logDetail.value = { key: row.key, row };
+    return;
+  }
+  try {
+    // Plain values: a Vue (reactive) object cannot cross the Electron bridge.
+    const full = await api().activityEntry({ kind: row.ref.kind, id: row.ref.id });
+    logDetail.value = { key: row.key, row, ...(full ?? { request: '', response: '(no longer kept)' }) };
+  } catch (error) {
+    logError.value = error.message;
+  }
+}
+const size = (bytes) => (bytes === null || bytes === undefined ? '' : bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(1)} MB`);
+const copyText = (text) => navigator.clipboard?.writeText(text ?? '');
+const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const took = (ms) => (ms === null || ms === undefined ? '—' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
+watch(companyId, () => {
+  logDetail.value = null;
+  readLogClearedAt();
+  if (logOpen.value) loadLog();
+});
+onBeforeUnmount(stopLogTimer);
 </script>
 
 <template>
   <header class="page-header">
     <div>
       <h1>Reports with AI</h1>
-      <p class="muted sub">Owners and salespeople ask on WhatsApp – the report comes back from TallyPrime as text and PDF in the same chat.</p>
+      <p class="muted sub">Tally reports on WhatsApp – as text and PDF.</p>
     </div>
   </header>
 
@@ -424,20 +518,18 @@ const asked = (r) => {
           <div class="stat" :class="{ 'stat--bad': config.stats.failed }">
             <span class="stat__value">{{ config.stats.failed }}</span>
             <span class="stat__label">Failed today</span>
-            <span class="stat__hint">see Action Queue</span>
           </div>
           <div class="stat">
             <span class="stat__value">{{ config.settings.useAi ? 'On' : 'Off' }}</span>
             <span class="stat__label">AI reading</span>
-            <span class="stat__hint">{{ config.settings.useAi ? 'own words understood' : 'menu only' }}</span>
           </div>
         </div>
         <p v-if="settingsMsg" class="alert msg" :class="`alert--${settingsMsg.tone}`">
           {{ settingsMsg.text }}
           <button type="button" class="msg__close" aria-label="Close" @click="settingsMsg = null">×</button>
         </p>
-        <p v-if="!config.settings.enabled" class="note">OFF: no message is read for this company. Add the people below, then turn it ON.</p>
-        <p v-else-if="!people.active" class="note">ON, but nobody is in the list yet: add the owner or a salesperson below.</p>
+        <p v-if="!config.settings.enabled" class="note">OFF – add people below, then turn it ON.</p>
+        <p v-else-if="!people.active" class="note">No active person yet – add one below.</p>
       </section>
 
       <!-- ============================== REPORTS + PREVIEW ============================== -->
@@ -446,34 +538,24 @@ const asked = (r) => {
           <header class="bar">
             <div class="bar__title">
               <h2>Reports on the menu</h2>
-              <span class="muted small">Reply with the number, or the name: "p&amp;l", "balance sheet", "stock cement", "bills 3 months", "bill 245", "ledger sharma". Each person gets only the reports ticked for them below.</span>
+              <span class="muted small">Default period for each report.</span>
             </div>
           </header>
           <div class="reports-grid">
-            <article v-for="r in REPORT_INFO" :key="r.key" class="report">
-              <div class="report__head">
-                <span class="report__num">{{ r.n }}</span>
-                <span class="report__icon" aria-hidden="true">{{ r.icon }}</span>
-                <strong>{{ r.title }}</strong>
-              </div>
-              <p class="report__text">{{ r.text }}</p>
+            <article v-for="r in REPORT_INFO" :key="r.key" class="report" :title="r.text">
+              <span class="report__num">{{ r.n }}</span>
+              <strong class="report__title">{{ r.title }}</strong>
               <label v-if="r.months" class="months">
-                Default period
-                <input type="number" :min="config.monthLimits.min" :max="config.monthLimits.max" :value="config.settings[r.months]" :disabled="saving" @change="setMonths(r.months, $event.target)" />
-                months
+                <input type="number" :min="config.monthLimits.min" :max="config.monthLimits.max" :value="config.settings[r.months]" :disabled="saving" :aria-label="`${r.title} default period in months`" @change="setMonths(r.months, $event.target)" />
+                <span>months</span>
               </label>
-              <div v-else class="months" title="A position report: Tally shows it as on a date, not for a period.">
-                Default period <span class="months__fixed">As on today</span>
-              </div>
+              <span v-else class="months__fixed" title="Tally shows it as on a date, not for a period.">As on today</span>
             </article>
           </div>
           <div class="ai-row">
             <div>
               <div class="setting__label">Read messages with AI</div>
-              <p class="setting__help">
-                "is saal ka profit kitna hua", "cement ka stock godown wise" – AI only picks which report is wanted (and the period, item or bill
-                no.); the figures always come from Tally. Uses the company's OpenAI key from Settings.
-              </p>
+              <p class="setting__help">Understands plain words. Figures always come from Tally.</p>
             </div>
             <button type="button" class="switch switch--sm" :class="{ on: config.settings.useAi }" role="switch" :aria-checked="config.settings.useAi" aria-label="Read messages with AI" :disabled="saving" @click="toggleAi">
               <span class="switch__knob" />
@@ -501,7 +583,7 @@ const asked = (r) => {
         <header class="bar">
           <div class="bar__title">
             <h2>Authorised numbers</h2>
-            <span class="muted small">Only these numbers get the menu (personal chat). Owner: all 4 reports + stock value. Salesperson: Stock level + Sales bills, no stock value. Change it per person.</span>
+            <span class="muted small">Only these numbers get the reports menu.</span>
           </div>
           <button v-if="!form" type="button" class="btn btn--primary btn--sm" @click="startAdd">+ Add person</button>
         </header>
@@ -532,7 +614,7 @@ const asked = (r) => {
             <span>Reports this person may get</span>
             <div class="chips-pick">
               <button v-for="r in REPORT_INFO" :key="r.key" type="button" class="pick" :class="{ active: form.reports.includes(r.key) }" :aria-pressed="form.reports.includes(r.key)" @click="toggleReport(r.key)">
-                {{ r.icon }} {{ r.n }} – {{ r.title }}
+                {{ r.n }} – {{ r.title }}
               </button>
             </div>
           </div>
@@ -557,7 +639,7 @@ const asked = (r) => {
               </div>
               <div class="muted small mono">+{{ u.number }}</div>
               <div class="person__reports">
-                <span v-for="r in REPORT_INFO.filter((x) => u.reports.includes(x.key))" :key="r.key" class="pill">{{ r.icon }} {{ r.title }}</span>
+                <span v-for="r in REPORT_INFO.filter((x) => u.reports.includes(x.key))" :key="r.key" class="pill">{{ r.title }}</span>
                 <span v-if="u.reports.includes('stock')" class="pill" :class="u.showValue ? 'pill--ok' : ''">{{ u.showValue ? '₹ value shown' : 'no ₹ value' }}</span>
               </div>
             </div>
@@ -571,7 +653,7 @@ const asked = (r) => {
           </li>
         </ul>
         <div v-else-if="!form" class="empty-people">
-          <p><strong>Nobody yet.</strong> Add the owner's or a salesperson's WhatsApp number – only they get the menu.</p>
+          <p>No one added yet.</p>
           <button type="button" class="btn btn--primary btn--sm" @click="startAdd">+ Add person</button>
         </div>
       </section>
@@ -581,7 +663,6 @@ const asked = (r) => {
         <header class="bar">
           <div class="bar__title">
             <h2>Requests</h2>
-            <span class="muted small">Who asked for which report, and what was sent.</span>
           </div>
           <div class="req-tools">
           <div class="chips">
@@ -620,27 +701,111 @@ const asked = (r) => {
             </tbody>
           </table>
         </div>
-        <p v-else class="empty-row muted">Nothing yet. Requests appear here as soon as someone in the list asks.</p>
+        <p v-else class="empty-row muted">No requests yet.</p>
 
-        <div v-if="requests.total" class="pager">
-          <span class="muted small">Showing {{ shownFrom }}–{{ shownTo }} of {{ requests.total }}</span>
-          <div class="pager__pages">
-            <button type="button" class="btn btn--sm" :disabled="page <= 1" title="First page" @click="page = 1">«</button>
-            <button type="button" class="btn btn--sm" :disabled="page <= 1" @click="page -= 1">‹ Prev</button>
+        <nav v-if="requests.total" class="pager" aria-label="Request pages">
+          <span class="muted small">Showing {{ shownFrom }}–{{ shownTo }} of {{ requests.total }} request(s)</span>
+          <div v-if="pages > 1" class="pages">
+            <button type="button" class="page-btn" :disabled="page <= 1" aria-label="Previous page" @click="page -= 1">‹ Prev</button>
             <template v-for="(p, i) in pageButtons" :key="`${p}-${i}`">
-              <span v-if="p === '…'" class="muted small">…</span>
-              <button v-else type="button" class="btn btn--sm" :class="{ 'btn--primary': p === page }" :aria-current="p === page ? 'page' : null" @click="page = p">{{ p }}</button>
+              <span v-if="p === '…'" class="gap">…</span>
+              <button v-else type="button" class="page-btn" :class="{ on: p === page }" :aria-current="p === page ? 'page' : undefined" @click="page = p">{{ p }}</button>
             </template>
-            <button type="button" class="btn btn--sm" :disabled="page >= pages" @click="page += 1">Next ›</button>
-            <button type="button" class="btn btn--sm" :disabled="page >= pages" title="Last page" @click="page = pages">»</button>
+            <button type="button" class="page-btn" :disabled="page >= pages" aria-label="Next page" @click="page += 1">Next ›</button>
           </div>
-          <label class="muted small pager__size">
-            Rows per page
-            <select v-model.number="pageSize">
-              <option v-for="n in PAGE_SIZES" :key="n" :value="n">{{ n }}</option>
-            </select>
-          </label>
+        </nav>
+      </section>
+      <!-- ============================== ACTIVITY LOG ============================== -->
+      <section class="card log-card">
+        <div class="head">
+          <button type="button" class="log-toggle" :aria-expanded="logOpen" @click="toggleLog">
+            <svg class="log-toggle__chevron" :class="{ open: logOpen }" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
+            <h2>Activity log · {{ config.companyName }}</h2>
+          </button>
+          <span v-if="logOpen" class="log-actions">
+            <span class="muted small">Live · {{ logShown.length }} entr{{ logShown.length === 1 ? 'y' : 'ies' }}</span>
+            <button type="button" class="btn btn--sm btn--danger-line" :disabled="!logVisible.length" @click="clearLog">Clear logs</button>
+          </span>
         </div>
+        <p class="muted small">WhatsApp messages, AI, requests to Tally (with the answer) and replies. Click a row for details.</p>
+
+        <template v-if="logOpen">
+          <div class="log-filters">
+            <button
+              v-for="f in LOG_FILTERS"
+              :key="f.value"
+              type="button"
+              class="log-chip"
+              :class="{ on: logFilter === f.value }"
+              @click="logFilter = f.value"
+            >
+              {{ f.label }}
+            </button>
+          </div>
+          <p v-if="logError" class="alert alert--bad">{{ logError }}</p>
+          <p v-if="!logShown.length" class="muted small">Nothing yet. Each step shows here as soon as someone asks for a report.</p>
+          <div v-else class="table-wrap">
+            <table class="table log-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>What happened</th>
+                  <th>Took</th>
+                  <th>Result</th>
+                </tr>
+              </thead>
+              <tbody>
+                <template v-for="row in logShown" :key="row.key">
+                  <tr class="log-row" :class="{ open: logDetail?.key === row.key }" @click="openLogRow(row)">
+                    <td class="mono">{{ clock(row.at) }}<div class="muted small">{{ new Date(row.at).toLocaleDateString() }}</div></td>
+                    <td>
+                      <span class="log-src" :class="`log-src--${row.source}`">{{ SOURCE[row.source] ?? row.source }}</span>
+                      <strong>{{ row.title }}</strong>
+                      <div class="muted small" :class="{ mono: row.source === 'tally' }">{{ row.detail }}</div>
+                    </td>
+                    <td class="mono" :class="{ slow: row.ms >= 10000 }">{{ took(row.ms) }}</td>
+                    <td>
+                      <span class="log-badge" :class="`log-badge--${row.status}`">{{ RESULT[row.status] ?? row.status }}</span>
+                      <div v-if="row.result || row.bytes" class="muted small">{{ row.result }}<template v-if="row.bytes !== null && row.bytes !== undefined"> · {{ size(row.bytes) }}</template></div>
+                    </td>
+                  </tr>
+
+                  <!-- details -->
+                  <tr v-if="logDetail?.key === row.key" class="log-detail">
+                    <td colspan="4">
+                      <div class="log-meta">
+                        <span><span class="muted">When:</span> {{ new Date(row.at).toLocaleString() }}</span>
+                        <template v-if="row.source === 'tally'">
+                          <span v-if="logDetail.url"><span class="muted">Address:</span> <span class="mono">{{ logDetail.url }}</span></span>
+                          <span v-if="logDetail.company"><span class="muted">Company:</span> {{ logDetail.company }}</span>
+                          <span v-if="logDetail.filter"><span class="muted">Filter:</span> <span class="mono">{{ logDetail.filter }}</span></span>
+                        </template>
+                      </div>
+                      <div v-if="row.hasBody" class="log-xml">
+                        <div>
+                          <div class="log-xml__head">
+                            <strong>{{ row.source === 'tally' ? 'Request sent to Tally' : row.source === 'ai' ? 'Sent to the AI' : row.source === 'request' ? 'Request' : 'Text' }}</strong>
+                            <button type="button" class="btn btn--sm btn--link" @click.stop="copyText(logDetail.request)">Copy</button>
+                          </div>
+                          <pre>{{ logDetail.request || (row.source === 'tally' ? '(no body: a plain check that Tally is running)' : '(nothing)') }}</pre>
+                        </div>
+                        <div>
+                          <div class="log-xml__head">
+                            <strong>{{ row.source === 'tally' ? "Tally's answer" : row.source === 'ai' ? "AI's answer" : row.source === 'request' ? 'Result' : 'Message' }}</strong>
+                            <button type="button" class="btn btn--sm btn--link" @click.stop="copyText(logDetail.response)">Copy</button>
+                          </div>
+                          <pre>{{ logDetail.response || logDetail.error || (row.status === 'running' ? 'Waiting…' : '(nothing)') }}</pre>
+                        </div>
+                      </div>
+                      <pre v-else-if="row.detail" class="log-text">{{ row.detail }}</pre>
+                      <p v-else class="muted small">No text.</p>
+                    </td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+        </template>
       </section>
     </template>
   </template>
@@ -691,32 +856,36 @@ select {
 .msg__close { margin-left: auto; border: 0; background: none; color: inherit; font-size: 16px; cursor: pointer; }
 
 /* reports + preview */
-.split { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; align-items: start; margin-bottom: 18px; }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; align-items: stretch; margin-bottom: 18px; }
 .split > .card { margin-bottom: 0; }
-.reports-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 16px 20px; }
+.split > section.card { display: flex; flex-direction: column; }
+.phone { align-self: start; }
+.reports-grid { display: flex; flex-direction: column; padding: 6px 20px; }
 .report {
-  border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px;
-  display: flex; flex-direction: column; gap: 6px; background: var(--surface);
+  display: flex; align-items: center; gap: 12px; padding: 12px 4px;
+  border-bottom: 1px solid var(--line);
 }
-.report__head { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.report:last-child { border-bottom: 0; }
+.report:hover { background: var(--bg); }
+.report__title { flex: 1; min-width: 0; font-size: 13.5px; }
 .report__num {
   width: 22px; height: 22px; border-radius: 50%; background: var(--accent); color: #fff;
   font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;
 }
-.report__icon { font-size: 16px; }
-.report__text { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--muted); flex: 1; }
-.months__fixed { font-weight: 600; padding: 3px 8px; border-radius: 6px; background: var(--surface-2, rgba(0,0,0,0.05)); }
-.months { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; margin-top: 2px; }
+.report__num { flex-shrink: 0; }
+.months__fixed { min-width: 112px; text-align: center; font-size: 12px; font-weight: 600; color: var(--muted); padding: 5px 10px; border-radius: 6px; background: var(--idle-bg); }
+.months { min-width: 112px; display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; font-size: 12px; color: var(--muted); }
 .months input {
-  width: 60px; padding: 4px 6px; border-radius: 6px;
+  width: 52px; padding: 4px 6px; border-radius: 6px; text-align: center;
   border: 1px solid var(--line); background: var(--bg); color: var(--fg);
 }
 .ai-row {
   display: flex; align-items: center; gap: 16px; padding: 14px 20px 16px; border-top: 1px solid var(--line);
+  margin-top: auto; background: var(--bg);
 }
 .ai-row > div { flex: 1; }
 .setting__label { font-size: 13.5px; font-weight: 600; }
-.setting__help { margin: 4px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+.setting__help { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
 
 .phone { position: sticky; top: 16px; }
 .phone__bar {
@@ -826,10 +995,15 @@ select {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px;
   padding: 12px 20px; border-top: 1px solid var(--line);
 }
-.pager__pages { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-.pager__pages .btn { min-width: 32px; }
-.pager__size { display: inline-flex; align-items: center; gap: 6px; }
-.pager__size select { padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+.pages { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.page-btn {
+  font: inherit; font-size: 12.5px; min-width: 32px; height: 30px; padding: 0 10px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--surface); color: var(--fg); cursor: pointer;
+}
+.page-btn:hover:not(:disabled) { border-color: var(--accent); }
+.page-btn.on { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.page-btn:disabled { opacity: 0.45; cursor: default; }
+.gap { padding: 0 4px; color: var(--muted); }
 .req-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
 @media (max-width: 1100px) {
@@ -837,8 +1011,212 @@ select {
   .phone { position: static; }
 }
 @media (max-width: 760px) {
-  .reports-grid { grid-template-columns: 1fr; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stat:nth-child(3) { border-left: 0; }
+}
+
+/* ---- activity log (as in Voucher with AI) */
+.card.log-card {
+  padding: 18px 22px;
+}
+.head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+.log-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+.log-toggle h2 {
+  margin: 0;
+}
+.log-toggle__chevron {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  transition: transform 0.15s;
+}
+.log-toggle__chevron.open {
+  transform: rotate(90deg);
+}
+.log-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.btn--danger-line {
+  border-color: var(--bad);
+  color: var(--bad);
+  background: transparent;
+}
+.btn--danger-line:not(:disabled):hover {
+  background: var(--bad-bg, #fdecec);
+}
+.log-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 10px;
+}
+.log-chip {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.log-chip.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.log-src {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  background: var(--idle-bg);
+  color: var(--muted);
+  vertical-align: 1px;
+}
+.log-src--tally {
+  background: #e8effa;
+  color: #2a67b1;
+}
+.log-src--whatsapp {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.log-src--ai {
+  background: #f3e8ff;
+  color: #7b3fbf;
+}
+.log-src--request {
+  background: #fff4e0;
+  color: #9a5b00;
+}
+.log-text {
+  margin: 0;
+  padding: 10px;
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.log-table td {
+  vertical-align: top;
+}
+.log-row {
+  cursor: pointer;
+}
+.log-row:hover td,
+.log-row.open td {
+  background: var(--idle-bg);
+}
+.log-table .slow {
+  color: var(--bad);
+  font-weight: 700;
+}
+.log-badge {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--idle-bg);
+  color: var(--muted);
+}
+.log-badge--ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.log-badge--wait,
+.log-badge--running {
+  background: #fff4e0;
+  color: #9a5b00;
+}
+.log-badge--error,
+.log-badge--timeout,
+.log-badge--tally-error {
+  background: var(--bad-bg, #fdecec);
+  color: var(--bad);
+}
+.log-detail td {
+  background: var(--bg);
+}
+.log-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  font-size: 12.5px;
+  margin-bottom: 8px;
+}
+.log-xml {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.log-xml__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  margin-bottom: 4px;
+}
+.log-xml pre {
+  margin: 0;
+  max-height: 320px;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+@media (max-width: 800px) {
+  .log-xml {
+    grid-template-columns: 1fr;
+  }
+}
+.btn--link {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  padding-left: 6px;
+  padding-right: 6px;
+}
+.btn--link:not(:disabled):hover {
+  color: var(--fg);
+  text-decoration: underline;
+}
+.btn--link:disabled {
+  background: transparent;
+  border-color: transparent;
 }
 </style>

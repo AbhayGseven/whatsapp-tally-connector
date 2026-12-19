@@ -74,11 +74,16 @@ const SHARMA_VOUCHERS = `<ENVELOPE><DATA><COLLECTION>
   ${pv(104, 'Sales', '46', '20261205', -1800)}
 </COLLECTION></DATA></ENVELOPE>`;
 // Tally's report with sub-lines (for the Tally-style PDF) fails when a test says so.
-const look = { fail: false };
+const look = { fail: false, html: null, htmlHang: false };
 const tallyClient = {
   postXml: async (_config, body) => {
     if (!tally.up) throw new Error('connect ECONNREFUSED 127.0.0.1:9000');
     tally.requests.push(body);
+    // Tally's original report page (HTML): only when a test gives one
+    if (body.includes('$$SysName:HTML') && body.includes('<TYPE>Data</TYPE>') && !body.includes('WATCVaPrint')) {
+      if (look.htmlHang) return new Promise(() => {});
+      return look.html ?? '<RESPONSE><LINEERROR>No HTML in this test</LINEERROR></RESPONSE>';
+    }
     if (body.includes('<EXPLODEFLAG>Yes</EXPLODEFLAG>') && look.fail) return '<RESPONSE><LINEERROR>Could not find Report</LINEERROR></RESPONSE>';
     if (body.includes('<ID>Profit and Loss</ID>')) return PL;
     if (body.includes('<ID>Balance Sheet</ID>')) return BS;
@@ -201,15 +206,15 @@ test('anything else gets the menu: the owner sees all 4 reports, a salesperson o
   await send('hello');
   await drain();
   const menu = last(OWNER).text;
-  assert.match(menu, /^Hello \*Naman\* 👋\n\*Test Co\* – Reports\n\nPlease reply with an option number:\n\n\*1\* – Profit & Loss\n {6}_last 12 months_\n\*2\* – Balance Sheet/);
-  assert.match(menu, /\*3\* – Stock level\n {6}_all items or one item, godown-wise, last 12 months_\n\*4\* – Sales bills\n {6}_bill-wise list, last 12 months – or one bill_/);
-  assert.match(menu, /📦 \*One item:\* \*3 cement\*[\s\S]*🧾 \*One bill:\* \*4 245\*/);
+  assert.match(menu, /^Hello \*Naman\* 👋\n\*Test Co\* – Reports\n\nReply with a number:\n\n\*1\* – Profit & Loss _\(last 12 months\)_\n\*2\* – Balance Sheet _\(as on today\)_/);
+  assert.match(menu, /\*3\* – Stock level _\(last 12 months\)_\n\*4\* – Sales bills _\(last 12 months\)_/);
+  assert.match(menu, /💡 \*Examples\*\n• \*1 3\*[\s\S]*• \*3 cement\*[\s\S]*• \*4 245\*/);
   assert.match(menu, /_Reply \*1\*, \*2\*, \*3\* or \*4\*\._$/);
 
   await send('hello', { from: SALES, name: 'Ramesh' });
   await drain();
   const salesMenu = last(SALES).text;
-  assert.doesNotMatch(salesMenu, /Profit|Balance Sheet|Another period/);
+  assert.doesNotMatch(salesMenu, /Profit|Balance Sheet|\*1 3\*/);
   assert.match(salesMenu, /\*3\* – Stock level[\s\S]*\*4\* – Sales bills[\s\S]*_Reply \*3\* or \*4\*\._$/);
   assert.equal(store.listRequests('c1').total, 0, 'a menu is not a request');
 });
@@ -330,7 +335,7 @@ test('3 3 months / "stock cement 6 mahine" / the stock default period set on the
   await drain();
   assert.match(last(OWNER).text, /11-Nov-2026 to 10-Dec-2026/);
   assert.deepEqual(lastRequest().detail, { kind: 'stock', by: 'menu', months: 1, default: true });
-  assert.match(svc.getConfig('c1').menuPreview, /godown-wise, last 1 month_/);
+  assert.match(svc.getConfig('c1').menuPreview, /\*3\* – Stock level _\(last 1 month\)_/);
 });
 
 // ---------------------------------------------------------------- 4 Bill
@@ -563,8 +568,7 @@ test('5 Customer ledger: on the menu only when ticked; "5 sharma" -> the stateme
   await send('hello');
   await drain();
   const menu = last(OWNER).text;
-  assert.match(menu, /\*5\* – Customer ledger\n {6}_send 5 and the customer's name, last 12 months_/);
-  assert.match(menu, /📒 \*Customer ledger:\* \*5 sharma\*/);
+  assert.match(menu, /\*5\* – Customer ledger _\(last 12 months\)_[\s\S]*• \*5 sharma\* – ledger of Sharma/);
   assert.match(menu, /_Reply \*1\*, \*2\*, \*3\*, \*4\* or \*5\*\._$/);
 
   await send('5 sharma');
@@ -649,4 +653,72 @@ test('5 Customer ledger: the party name is found inside the message ("5 with ABC
   await drain();
   assert.match(last(OWNER).text, /^📒 \*Ledger – Sharma Traders\*\n/);
   assert.ok(last(OWNER).document);
+});
+
+// ---------------------------------------------------------------- activity log
+
+test('activity log: the message, the AI, the report and the answer are listed; full texts per row; clear', async () => {
+  svc.clearActivity('c1');
+  ai.keySaved = true;
+  svc.saveSettings('c1', { useAi: true });
+  ai.answers.push({ report: 'pl', period: 'fy' });
+  await send('is saal ka profit kitna hua');
+  await drain();
+  assert.ok(last(OWNER).document, 'the report itself is sent as before');
+  const rows = svc.activityLog('c1');
+  const find = (source, title) => rows.find((r) => r.source === source && r.title.startsWith(title));
+  assert.ok(find('whatsapp', 'Message received'), 'message received');
+  const aiRow = find('ai', 'AI read the message');
+  assert.ok(aiRow && aiRow.status === 'ok' && /Profit & Loss/.test(aiRow.detail));
+  const req = rows.find((r) => r.source === 'request' && /report ready/.test(r.title));
+  assert.equal(req.status, 'ok');
+  assert.ok(find('whatsapp', 'Sent: answer Naman'), 'answer sent');
+  const full = svc.activityEntry(aiRow.ref);
+  assert.match(full.request, /is saal ka profit kitna hua/);
+  assert.match(full.response, /"report":"pl"/);
+  assert.deepEqual(svc.activityLog('c2'), [], 'another company: nothing');
+  svc.clearActivity('c1');
+  assert.equal(svc.activityLog('c1').filter((r) => r.source !== 'tally').length, 0);
+  svc.saveSettings('c1', { useAi: false });
+});
+
+// ---------------------------------------------------------------- Tally's original report page
+
+test("PDF: Tally's original report page (HTML) when Tally gives it; else the Tally-style layout", async () => {
+  try {
+    look.html = '<HTML><HEAD><TITLE>x</TITLE></HEAD><BODY><TABLE bgcolor="#2a67b1"><TR><TD>Profit &amp; Loss A/c</TD></TR></TABLE><TABLE><TR><TD>Sales Accounts</TD><TD>50,000.00</TD></TR><TR><TD>Nett Loss</TD></TR></TABLE></BODY></HTML>';
+    await send('1');
+    await drain();
+    assert.ok(last(OWNER).document, 'sent');
+    const html = pdfs.at(-1);
+    assert.match(html, /Sales Accounts<\/TD><TD>50,000\.00/, "Tally's own page");
+    assert.doesNotMatch(html, /#2a67b1/, "Tally's blue title bar removed");
+    assert.match(html, /@page \{ size: A4/);
+    const asked = tally.requests.find((b) => b.includes('$$SysName:HTML'));
+    assert.match(asked, /<ID>Profit and Loss<\/ID>[\s\S]*<EXPLODEFLAG>Yes<\/EXPLODEFLAG>/);
+    assert.ok(svc.activityLog('c1').some((r) => /Tally's original report/.test(r.title)));
+
+    // not the report (or an error) -> the app's Tally-style layout, the report still goes
+    look.html = '<HTML><BODY>Company not found</BODY></HTML>';
+    await send('1');
+    await drain();
+    assert.match(pdfs.at(-1), /<div class="title">Profit &amp; Loss A\/c<\/div>/);
+    assert.ok(svc.activityLog('c1').some((r) => /Tally's page not used/.test(r.title)));
+  } finally {
+    look.html = null;
+  }
+});
+
+test("PDF: stock - Tally's page only for all items and only for people who may see the value", async () => {
+  try {
+    look.html = '<HTML><BODY><TABLE><TR><TD>Stock Summary</TD></TR><TR><TD>Cement OPC</TD><TD>120 Bags</TD><TD>36,000.00</TD></TR></TABLE></BODY></HTML>';
+    await send('3', { from: SALES, name: 'Ramesh' }); // no value for a salesperson
+    await drain();
+    assert.ok(!tally.requests.some((b) => b.includes('$$SysName:HTML')), 'not asked: it shows values');
+    await send('3'); // the owner, all items
+    await drain();
+    assert.match(pdfs.at(-1), /Stock Summary[\s\S]*36,000\.00/);
+  } finally {
+    look.html = null;
+  }
 });

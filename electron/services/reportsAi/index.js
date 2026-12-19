@@ -39,6 +39,8 @@ import { OPTIONS, dayBefore, findParty, fyStart, matchItems, menuChoice, periodR
 import { AI_HINTS, AI_MAX_LENGTH, aiMessages, readAiAnswer } from './ai.js';
 import { bsHtml, createReportsSource, money, pickBill, plHtml, qtyText, showDate, stockHtml, summariseBs, summarisePl } from './tallyReports.js';
 import { buildStatement, createCustomerRequestsSource, drCr } from '../customerRequests/tallyRequests.js';
+import { raiActivity, raiTallyLog } from './activity.js';
+import { HTML_SCALE, ORIGINAL_PAUSE_MS, tallyReportHtml, withTimeout } from './tallyHtml.js';
 
 export class RaiError extends Error {}
 
@@ -76,6 +78,7 @@ export class ReportsAiService {
   #now = () => Date.now();
   #version = 0;
   #ai = null;
+  #originalPausedUntil = new Map(); // companyId -> time (Tally's report page not asked for until then)
 
   // router: the shared messageRouter (register before Customer Requests). queue: the shared
   // ActionQueue. renderPdf + dataDir: the PDFs. ai: the company's OpenAI key / model.
@@ -126,8 +129,12 @@ export class ReportsAiService {
     const forAi = (type === 'menu' && AI_HINTS.test(text)) || type === 'invalid';
     const notUnderstood = type === 'invalid';
     if (forAi && settings.useAi && this.#ai && text.length <= AI_MAX_LENGTH && (await this.#aiReady(msg.companyId))) type = 'ai';
-    if ((type === 'menu' || type === 'invalid') && msg.sentAt && this.#now() - msg.sentAt > OLD_MESSAGE_MS) return true;
+    if ((type === 'menu' || type === 'invalid') && msg.sentAt && this.#now() - msg.sentAt > OLD_MESSAGE_MS) {
+      raiActivity.add({ companyId: msg.companyId, source: 'whatsapp', title: 'Not answered (old message)', detail: `${user.name} (+${number}): "${text}"`, status: 'idle', response: text });
+      return true;
+    }
     const what = { choice: `option ${choice?.option}`, invalid: 'not an option', menu: 'menu', ai: 'message (read by AI)' }[type];
+    raiActivity.add({ companyId: msg.companyId, source: 'whatsapp', title: 'Message received', detail: `${user.name} (+${number}): "${text}" → ${what}${msg.offline ? ' (received while offline)' : ''}`, status: 'ok', response: text });
     this.#queue
       .submit({
         kind: 'rai.request',
@@ -165,24 +172,41 @@ export class ReportsAiService {
       priority: 1, // instant: the person waits for the report
       lane: 'whatsapp',
       resources: ({ accountId }) => ({ whatsapp: accountId }),
-      run: async ({ accountId, chatId, text, file, fileName }) => {
-        if (!accountId) throw new PermanentError('No WhatsApp number to send from.');
-        if (!getAccount(accountId)) throw new PermanentError('The WhatsApp number no longer exists in the app.');
-        let socket = null;
+      run: async (payload) => {
+        const { companyId = null, logTitle = 'Answer' } = payload;
         try {
-          socket = this.#whatsapp.getSocket(accountId);
-        } catch {
-          socket = null;
+          const done = await this.#sendNow(payload);
+          raiActivity.add({ companyId, source: 'whatsapp', title: `Sent: ${logTitle}`, detail: done === 'PDF sent.' ? `With PDF ${payload.fileName || 'report.pdf'}` : 'Text', status: 'ok', request: payload.text ?? '' });
+          return done;
+        } catch (error) {
+          const waiting = error instanceof WaitError;
+          raiActivity.add(
+            { companyId, source: 'whatsapp', title: `${waiting ? 'Waiting to send' : 'Not sent'}: ${logTitle}`, detail: error?.message ?? String(error), status: waiting ? 'wait' : 'error', request: payload.text ?? '' },
+            waiting ? { dedupeKey: `rai.wait:${companyId}:${payload.chatId}`, dedupeMs: 5 * 60_000 } : {},
+          );
+          throw error;
         }
-        if (!socket) throw new WaitError('Waiting for WhatsApp: the number is not connected.');
-        if (file && fs.existsSync(file)) {
-          await socket.sendMessage(chatId, { document: fs.readFileSync(file), mimetype: 'application/pdf', fileName: fileName || 'report.pdf', caption: text });
-          return 'PDF sent.';
-        }
-        await socket.sendMessage(chatId, { text });
-        return 'Sent.';
       },
     });
+  }
+
+  // Sends one answer on WhatsApp (the reply job; logged by the caller).
+  async #sendNow({ accountId, chatId, text, file, fileName }) {
+    if (!accountId) throw new PermanentError('No WhatsApp number to send from.');
+    if (!getAccount(accountId)) throw new PermanentError('The WhatsApp number no longer exists in the app.');
+    let socket = null;
+    try {
+      socket = this.#whatsapp.getSocket(accountId);
+    } catch {
+      socket = null;
+    }
+    if (!socket) throw new WaitError('Waiting for WhatsApp: the number is not connected.');
+    if (file && fs.existsSync(file)) {
+      await socket.sendMessage(chatId, { document: fs.readFileSync(file), mimetype: 'application/pdf', fileName: fileName || 'report.pdf', caption: text });
+      return 'PDF sent.';
+    }
+    await socket.sendMessage(chatId, { text });
+    return 'Sent.';
   }
 
   #send(p, title, text, dedupeKey, file = null) {
@@ -191,7 +215,7 @@ export class ReportsAiService {
       companyId: p.companyId,
       feature: FEATURE,
       title: `Reports with AI: ${title}`,
-      payload: { accountId: p.accountId, chatId: p.chatId, text, ...(file ?? {}) },
+      payload: { companyId: p.companyId, logTitle: title, accountId: p.accountId, chatId: p.chatId, text, ...(file ?? {}) },
       dedupeKey,
     });
   }
@@ -202,6 +226,7 @@ export class ReportsAiService {
 
   async #deny(req, answer, why) {
     store.updateRequest(req.id, { status: 'denied', result: why }, this.#now());
+    raiActivity.add({ companyId: req.companyId, source: 'request', title: `${req.code}: not sent`, detail: `${req.userName} · ${LABELS[req.kind] ?? req.kind} – ${why}`, status: 'idle' });
     if (answer) await this.#reply(req, answer);
     this.#publish();
     return `${req.code}: not sent (${why}).`;
@@ -258,13 +283,21 @@ export class ReportsAiService {
     if (!company) throw new PermanentError('The company was removed from the app.');
     if (!this.#pdfDir || !this.#renderPdf) throw new PermanentError('PDFs cannot be made (no folder / renderer).');
     fs.mkdirSync(this.#pdfDir, { recursive: true });
+    const started = Date.now();
+    const what = `${req.userName} · ${LABELS[request.kind] ?? request.kind}${request.by === 'ai' ? ' (read by AI)' : ''}`;
+    const ev = raiActivity.add({ companyId: p.companyId, source: 'request', title: `${req.code}: making the report`, detail: what, status: 'running', request: JSON.stringify(request, null, 2) });
     try {
-      if (request.kind === 'pl') return await this.#sendPl(req, config, company, request);
-      if (request.kind === 'bs') return await this.#sendBs(req, config, company, request);
-      if (request.kind === 'stock') return await this.#sendStock(req, config, company, request, user);
-      if (request.kind === 'ledger') return await this.#sendLedger(req, config, company, request);
-      return await this.#sendBill(req, config, company, request);
+      let done;
+      if (request.kind === 'pl') done = await this.#sendPl(req, config, company, request);
+      else if (request.kind === 'bs') done = await this.#sendBs(req, config, company, request);
+      else if (request.kind === 'stock') done = await this.#sendStock(req, config, company, request, user);
+      else if (request.kind === 'ledger') done = await this.#sendLedger(req, config, company, request);
+      else done = await this.#sendBill(req, config, company, request);
+      raiActivity.finish(ev, { title: `${req.code}: report ready`, detail: `${what} – ${store.getRequest(req.id)?.result ?? done}`, status: 'ok', ms: Date.now() - started, response: String(done ?? '') });
+      return done;
     } catch (error) {
+      const waiting = isConnectionProblem(error);
+      raiActivity.finish(ev, { title: `${req.code}: ${waiting ? 'waiting for Tally' : 'failed'}`, detail: `${what} – ${error?.message ?? error}`, status: waiting ? 'wait' : 'error', ms: Date.now() - started, response: error?.message ?? String(error) });
       if (isConnectionProblem(error)) throw error;
       store.updateRequest(req.id, { status: 'failed', result: error.message }, this.#now());
       await this.#reply(req, TRY_LATER);
@@ -281,16 +314,16 @@ export class ReportsAiService {
     const notes = {
       pl: last(s.plMonths),
       bs: 'as on today',
-      stock: `all items or one item, godown-wise, ${last(s.stockMonths)}`,
-      bill: `bill-wise list, ${last(s.billMonths)} – or one bill`,
-      ledger: `send 5 and the customer's name, ${last(s.ledgerMonths)}`,
+      stock: last(s.stockMonths),
+      bill: last(s.billMonths),
+      ledger: last(s.ledgerMonths),
     };
     return ['pl', 'bs', 'stock', 'bill', 'ledger'].filter((k) => user.reports.includes(k)).map((k) => ({ n: NUMBER_OF[k], kind: k, label: LABELS[k], note: notes[k] }));
   }
 
   #optionLines(s, user) {
     return this.#options(s, user)
-      .map((o) => `*${o.n}* – ${o.label}\n      _${o.note}_`)
+      .map((o) => `*${o.n}* – ${o.label} _(${o.note})_`)
       .join('\n');
   }
 
@@ -303,16 +336,16 @@ export class ReportsAiService {
         ? 'Sorry, we did not understand your reply. 🙏\nPlease choose an option from the menu only:'
         : kind === 'unsupported'
           ? `Sorry, *${other || 'this report'}* is not available on WhatsApp. 🙏\nPlease choose an option from the menu only:`
-          : [`Hello *${user.name}* 👋`, companyName ? `*${companyName}* – Reports` : null, '', 'Please reply with an option number:'].filter((l) => l !== null).join('\n');
+          : [`Hello *${user.name}* 👋`, companyName ? `*${companyName}* – Reports` : null, '', 'Reply with a number:'].filter((l) => l !== null).join('\n');
     const hints = [
-      has('pl') ? '📅 *Another period:* *1 3* → Profit & Loss of the last 3 months' : null,
-      has('stock') ? '📦 *One item:* *3 cement* → stock of cement, godown-wise' : null,
-      has('stock') ? '📦 *Stock period:* *3 3 months* → opening, in, out, closing of 3 months' : null,
-      has('bill') ? '🧾 *One bill:* *4 245* → bill no. 245 (Tally print)' : null,
-      has('ledger') ? '📒 *Customer ledger:* *5 sharma* → ledger of Sharma (*5 sharma 3 months* for 3 months)' : null,
+      has('pl') ? '• *1 3* – Profit & Loss, last 3 months' : null,
+      has('stock') ? '• *3 cement* – stock of one item, godown-wise' : null,
+      has('stock') ? '• *3 3 months* – stock in/out of 3 months' : null,
+      has('bill') ? '• *4 245* – bill no. 245 (Tally print)' : null,
+      has('ledger') ? '• *5 sharma* – ledger of Sharma' : null,
     ].filter(Boolean);
     const reply = options.map((o) => `*${o.n}*`);
-    return [head, '', this.#optionLines(s, user), '', ...hints, ...(hints.length ? [''] : []), `_Reply ${reply.length > 1 ? `${reply.slice(0, -1).join(', ')} or ${reply.at(-1)}` : reply[0]}._`].join('\n');
+    return [head, '', this.#optionLines(s, user), '', ...(hints.length ? ['💡 *Examples*', ...hints, ''] : []), `_Reply ${reply.length > 1 ? `${reply.slice(0, -1).join(', ')} or ${reply.at(-1)}` : reply[0]}._`].join('\n');
   }
 
   async #sendMenu(p, settings, user, kind, other = null) {
@@ -334,12 +367,18 @@ export class ReportsAiService {
   async #readWithAi(p, settings) {
     const none = { request: null, other: null };
     if (!this.#ai || !settings.useAi || !(await this.#aiReady(p.companyId))) return none;
+    const messages = aiMessages(p.text, this.#now());
+    const started = Date.now();
+    const ev = raiActivity.add({ companyId: p.companyId, source: 'ai', title: 'AI reads the message', detail: `"${p.text}"`, status: 'running', request: JSON.stringify(messages, null, 2) });
     try {
-      const answer = await this.#ai.chatJson(p.companyId, aiMessages(p.text, this.#now()), { maxTokens: 800, timeoutMs: 30_000 });
+      const answer = await this.#ai.chatJson(p.companyId, messages, { maxTokens: 800, timeoutMs: 30_000 });
       const read = readAiAnswer(answer?.text, this.#now());
+      const found = read.request ? `→ ${LABELS[read.request.kind] ?? read.request.kind}` : read.other ? `→ not on the menu: ${read.other}` : '→ not understood, menu sent';
+      raiActivity.finish(ev, { title: 'AI read the message', detail: `"${p.text}" ${found}`, status: 'ok', ms: Date.now() - started, response: answer?.text ?? '' });
       if (!read.request) return { request: null, other: read.other ?? null };
       return { request: { ...read.request, by: 'ai', ...(read.reason ? { reason: read.reason } : {}) }, other: null };
     } catch (error) {
+      raiActivity.finish(ev, { title: 'AI could not read the message', detail: `"${p.text}" – menu sent`, status: 'error', ms: Date.now() - started, response: error?.message ?? String(error) });
       console.warn('[reports-ai] AI could not read the message, menu sent:', error?.message ?? error);
       return none;
     }
@@ -351,10 +390,30 @@ export class ReportsAiService {
     return path.join(this.#pdfDir, `${req.code}.pdf`);
   }
 
-  // The PDF laid out like Tally's own report (tallyHtml: from Tally's report XML). Tally cannot
-  // give that report -> the app's simple PDF (appHtml), so a report is always sent.
-  // -> 'tally' | 'app'
-  async #reportPdf(file, tallyHtml, appHtml) {
+  // The PDF, the first that works of:
+  //  1. original: Tally's ORIGINAL report page (HTML from TallyPrime) - when given;
+  //  2. tallyHtml: the app's layout like Tally's report (from Tally's report XML);
+  //  3. appHtml: the app's simple PDF - so a report is always sent.
+  // -> 'original' | 'tally' | 'app'
+  async #reportPdf(file, tallyHtml, appHtml, original = null, req = null) {
+    const note = (title, detail, status) => req && raiActivity.add({ companyId: req.companyId, source: 'request', title: `${req.code}: ${title}`, detail, status });
+    if (original) {
+      const pausedUntil = this.#originalPausedUntil.get(req?.companyId) ?? 0;
+      if (pausedUntil > this.#now()) {
+        note("PDF – Tally's page skipped", "Tally was slow to send a report page a short while ago; the app's Tally-style layout is sent.", 'idle');
+      } else {
+        try {
+          const html = await withTimeout(original());
+          await this.#renderPdf(html, file, { scale: HTML_SCALE });
+          note("PDF – Tally's original report", 'Made from the report page TallyPrime sent (HTML).', 'ok');
+          return 'original';
+        } catch (error) {
+          if (error?.timedOut) this.#originalPausedUntil.set(req?.companyId, this.#now() + ORIGINAL_PAUSE_MS);
+          note("PDF – Tally's page not used", `${error?.message ?? error}${error?.timedOut ? ' (not asked again for 30 minutes)' : ''}. The app's Tally-style layout is sent.`, 'idle');
+          console.warn("[reports-ai] Tally's report page not used, Tally-style PDF sent:", error?.message ?? error);
+        }
+      }
+    }
     try {
       await this.#renderPdf(await tallyHtml(), file, { scale: 1 });
       return 'tally';
@@ -374,6 +433,8 @@ export class ReportsAiService {
       file,
       async () => profitLossHtml({ companyName: company.name, from, to, lines: await this.#tally.source.tallyLines(config, company.name, 'pl', from, to) }),
       () => plHtml({ companyName: company.name, from, to, pl }),
+      () => tallyReportHtml(this.#tally.client, config, company.name, 'pl', from, to),
+      req,
     );
     const text = [
       `📊 *Profit & Loss* – ${company.name}`,
@@ -400,6 +461,8 @@ export class ReportsAiService {
       file,
       async () => balanceSheetHtml({ companyName: company.name, asOn, lines: await this.#tally.source.tallyLines(config, company.name, 'bs', fyStart(asOnMs), asOn) }),
       () => bsHtml({ companyName: company.name, asOn, bs }),
+      () => tallyReportHtml(this.#tally.client, config, company.name, 'bs', fyStart(asOnMs), asOn),
+      req,
     );
     const text = [
       `📘 *Balance Sheet* – ${company.name}`,
@@ -462,7 +525,9 @@ export class ReportsAiService {
     // The PDF: Tally's own Stock Summary laid out like Tally (only these items when some were
     // asked for; rates / values only for people who may see them). Tally cannot give it: the
     // app's simple PDF (with the godown-wise closing).
-    const pdf = async (items, name) => {
+    // Tally's original Stock Summary page shows every item with its value: only for all items,
+    // and only to people who may see the value.
+    const pdf = async (items, name, { original = false } = {}) => {
       const file = this.#file(req);
       const wanted = new Set(items.map((i) => i.name.toLowerCase()));
       await this.#reportPdf(
@@ -473,6 +538,8 @@ export class ReportsAiService {
           return stockSummaryHtml({ companyName: company.name, from, to, rows, showValue });
         },
         async () => stockHtml({ companyName: company.name, from, to, items: items[0]?.godowns === undefined ? await this.#withGodowns(config, company, items, from, to) : items, showValue }),
+        original && showValue ? () => tallyReportHtml(this.#tally.client, config, company.name, 'stock', from, to) : null,
+        req,
       );
       return { file, fileName: `${safeName(name)}.pdf` };
     };
@@ -517,7 +584,7 @@ export class ReportsAiService {
       ...(showValue ? ['', `Closing value: ${money(total)}`] : []),
       'Opening, inwards, outwards and closing are in the PDF.',
     ].join('\n');
-    return done(text, `Stock of ${items.length} items sent.`, await pdf(items, `Stock ${to}`));
+    return done(text, `Stock of ${items.length} items sent.`, await pdf(items, `Stock ${to}`, { original: true }));
   }
 
   // The bill-wise list of the period's sales bills: text (newest first) + PDF.
@@ -728,6 +795,47 @@ export class ReportsAiService {
   }
 
   // A company removed from the app: turned off (its rows stay).
+  // ---------------------------------------------------------------- activity log
+
+  // One list, newest first: WhatsApp messages and answers, AI requests, Tally requests and
+  // each report request's result.
+  activityLog(companyId) {
+    const company = getCompany(companyId);
+    const rows = [
+      ...raiActivity.list(companyId).map((e) => ({ key: `e${e.id}`, ref: { kind: 'event', id: e.id }, at: e.at, source: e.source, title: e.title, detail: e.detail, status: e.status, ms: e.ms, hasBody: e.hasBody })),
+      ...raiTallyLog.list({ company: company?.name ?? null }).map((e) => ({
+        key: `t${e.id}`,
+        ref: { kind: 'tally', id: e.id },
+        at: e.at,
+        source: 'tally',
+        title: e.name,
+        detail: [e.kind, e.requestId, e.dates].filter(Boolean).join(' · '),
+        result: e.error || e.summary,
+        status: e.status,
+        ms: e.ms,
+        bytes: e.bytes,
+        hasBody: true,
+      })),
+    ];
+    return rows.sort((x, y) => y.at - x.at).slice(0, 600);
+  }
+
+  // A row's full texts: the AI request / answer, the Tally request / answer XML, the message.
+  activityEntry(ref) {
+    if (ref?.kind === 'tally') {
+      const e = raiTallyLog.get(ref.id);
+      return e ? { request: e.request, response: e.response, url: e.url, company: e.company, filter: e.filter, error: e.error } : null;
+    }
+    const e = raiActivity.get(ref?.id);
+    return e ? { request: e.request, response: e.response } : null;
+  }
+
+  // Clears the kept log; the requests (in the database) are not changed.
+  clearActivity(companyId) {
+    raiActivity.clear(companyId);
+    raiTallyLog.clear();
+  }
+
   pruneCompanies() {
     const ids = new Set(listCompanies().map((c) => c.id));
     for (const companyId of store.enabledCompanyIds()) {

@@ -52,6 +52,8 @@ const tallyClient = {
   postXml: async (_config, body) => {
     if (!tally.up) throw new Error('connect ECONNREFUSED 127.0.0.1:9000');
     tally.requests.push(body);
+    // Tally's own Ledger Vouchers page (HTML): only when a test gives one
+    if (body.includes('<ID>Ledger Vouchers</ID>')) return tally.ledgerHtml ?? '<RESPONSE><LINEERROR>No HTML in this test</LINEERROR></RESPONSE>';
     if (body.includes('WATCCrParties')) return tally.parties;
     if (body.includes('WATCCrVouchers')) return body.includes('Sharma Traders') ? SHARMA_VOUCHERS : '<ENVELOPE><DATA><COLLECTION></COLLECTION></DATA></ENVELOPE>';
     if (body.includes('WATCCrLedger')) return '<ENVELOPE><DATA><COLLECTION><LEDGER NAME="Sharma Traders"><OPENINGBALANCE>-100.00</OPENINGBALANCE><CLOSINGBALANCE>-2800.00</CLOSINGBALANCE></LEDGER></COLLECTION></DATA></ENVELOPE>';
@@ -686,4 +688,59 @@ test('findDocument: exact number, or the only one ending in it', () => {
   assert.equal(findDocument(docs, '45').voucherNo, 'INV/45', '145 is not 45');
   assert.equal(findDocument(docs, '46'), null, 'INV/46 and B/46: not guessed');
   assert.equal(findDocument(docs, '').voucherNo, 'INV/46');
+});
+
+// ---------------------------------------------------------------- activity log
+
+test('activity log: sync, message, report, answer and the shared number are listed; full texts per row; clear', async () => {
+  const synced = svc.activityLog('c1').find((r) => r.source === 'sync');
+  assert.ok(synced && synced.status === 'ok' && /Synced:/.test(synced.detail), 'the sync is in the log');
+  svc.clearActivity('c1');
+
+  await send('1');
+  await drain();
+  assert.ok(to(RAMESH).at(-1).document, 'the statement itself is sent as before');
+  const rows = svc.activityLog('c1');
+  const find = (source, title) => rows.find((r) => r.source === source && r.title.startsWith(title));
+  const got = find('whatsapp', 'Message received');
+  assert.match(got.detail, /Sharma Traders: "1" → option 1/);
+  const req = rows.find((r) => r.source === 'request' && /report ready/.test(r.title));
+  assert.equal(req.status, 'ok');
+  assert.match(svc.activityEntry(req.ref).request, /"kind": "ledger"/);
+  assert.ok(find('whatsapp', 'Sent: answer Sharma Traders'), 'answer sent');
+
+  await send('2', { from: SHARED, name: 'Shared' });
+  await drain();
+  assert.ok(svc.activityLog('c1').some((r) => r.source === 'request' && /not sent/.test(r.title) && /2 ledgers/.test(r.detail)), 'a number in two ledgers: not sent, with the reason');
+
+  assert.deepEqual(svc.activityLog('c2'), [], 'another company: nothing');
+  svc.clearActivity('c1');
+  assert.equal(svc.activityLog('c1').filter((r) => r.source !== 'tally').length, 0);
+});
+
+// ---------------------------------------------------------------- Tally's original Ledger Vouchers page
+
+test("ledger statement PDF: Tally's own Ledger Vouchers page - only when it shows THIS customer's ledger; else the app's layout", async () => {
+  try {
+    tally.ledgerHtml = '<HTML><HEAD></HEAD><BODY><TABLE bgcolor="#2a67b1"><TR><TD>Ledger Vouchers</TD></TR></TABLE><TABLE><TR><TD>Ledger: Sharma Traders</TD></TR><TR><TD>Opening Balance</TD><TD>100.00</TD></TR></TABLE></BODY></HTML>';
+    await send('1');
+    await drain();
+    assert.ok(to(RAMESH).at(-1).document, 'sent');
+    assert.match(statements.at(-1), /Ledger: Sharma Traders[\s\S]*100\.00/, "Tally's own page");
+    assert.doesNotMatch(statements.at(-1), /#2a67b1/);
+    assert.ok(svc.activityLog('c1').some((r) => /Tally's original report/.test(r.title)), 'made from Tally\'s page');
+    const asked = tally.requests.find((b) => b.includes('<ID>Ledger Vouchers</ID>'));
+    assert.match(asked, /<LEDGERNAME>Sharma Traders<\/LEDGERNAME>/);
+    assert.match(asked, /\$\$SysName:HTML/);
+
+    // a page of ANOTHER ledger is never sent: the app's layout instead
+    tally.ledgerHtml = '<HTML><BODY><TABLE><TR><TD>Ledger: Gupta Hardware</TD><TD>Opening 500.00</TD></TR></TABLE></BODY></HTML>';
+    await send('1');
+    await drain();
+    assert.doesNotMatch(statements.at(-1), /Gupta Hardware/);
+    assert.match(statements.at(-1), /Sharma Traders/);
+    assert.ok(svc.activityLog('c1').some((r) => /Tally's page not used/.test(r.title) && /does not show "Sharma Traders"/.test(r.detail)));
+  } finally {
+    tally.ledgerHtml = null;
+  }
 });

@@ -353,6 +353,16 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRu
     return customerRequestsService.listRequests(crCompany(companyId), { page, pageSize, status });
   });
 
+  handle('cr:activity-log', isTrustedSender, (companyId) => customerRequestsService.activityLog(crCompany(companyId)));
+  handle('cr:activity-entry', isTrustedSender, (payload) => {
+    const { kind, id } = requireObject(payload);
+    return customerRequestsService.activityEntry({ kind: kind === 'tally' ? 'tally' : 'event', id: Number(id) });
+  });
+  handle('cr:activity-clear', isTrustedSender, (companyId) => {
+    customerRequestsService.clearActivity(crCompany(companyId));
+    return true;
+  });
+
   // ---- Feature 6: Reports with AI (settings, authorised people, requests per company).
   const raiCompany = (id) => {
     if (typeof id !== 'string' || !id) throw new ValidationError('Choose a company.');
@@ -375,6 +385,15 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRu
   handle('rai:list-requests', isTrustedSender, (payload) => {
     const { companyId, page, pageSize, status } = requireObject(payload);
     return reportsAiService.listRequests(raiCompany(companyId), { page, pageSize, status });
+  });
+  handle('rai:activity-log', isTrustedSender, (companyId) => reportsAiService.activityLog(raiCompany(companyId)));
+  handle('rai:activity-entry', isTrustedSender, (payload) => {
+    const { kind, id } = requireObject(payload);
+    return reportsAiService.activityEntry({ kind: kind === 'tally' ? 'tally' : 'event', id: Number(id) });
+  });
+  handle('rai:activity-clear', isTrustedSender, (companyId) => {
+    reportsAiService.clearActivity(raiCompany(companyId));
+    return true;
   });
 
   // ---- Feature 11: AI Assistant (settings, API keys, people, chats, log per company).

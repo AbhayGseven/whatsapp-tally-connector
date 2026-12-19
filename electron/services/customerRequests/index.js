@@ -38,6 +38,10 @@ import { OPTIONS, menuChoice, statementPeriod } from './parse.js';
 import { AI_HINTS, AI_MAX_LENGTH, aiMessages, readAiAnswer } from './ai.js';
 import { buildStatement, createCustomerRequestsSource, documentsOf, drCr, money, showDate } from './tallyRequests.js';
 import { ledgerVouchersHtml, voucherRegisterHtml } from '../tallyLook.js';
+import { crActivity, crTallyLog } from './activity.js';
+import { HTML_SCALE, ORIGINAL_PAUSE_MS, tallyLedgerHtml, withTimeout } from '../reportsAi/tallyHtml.js';
+
+const KIND_NAME = ({ ledger: 'Ledger statement', invoice: 'Sales invoices' });
 
 export class CrError extends Error {}
 
@@ -76,6 +80,7 @@ export class CustomerRequestsService {
   #version = 0;
   #timer = null;
   #ai = null; // companySettingsService: get(companyId), chatJson(companyId, messages)
+  #originalPausedUntil = new Map(); // companyId -> time (Tally's report page not asked for until then)
 
   // router: the shared messageRouter (register AFTER the other features). queue: the shared
   // ActionQueue. renderPdf(html, file, opts) + dataDir: the PDFs.
@@ -160,9 +165,15 @@ export class CustomerRequestsService {
     const notUnderstood = type === 'invalid';
     if (forAi && settings.useAi && this.#ai && text.length <= AI_MAX_LENGTH && (await this.#aiReady(msg.companyId))) type = 'ai';
     // Old messages (received while the app was closed) get no menu.
-    if ((type === 'menu' || type === 'invalid') && msg.sentAt && this.#now() - msg.sentAt > OLD_MESSAGE_MS) return true;
     const who = msg.senderName || (msg.senderNumber ? `+${msg.senderNumber}` : msg.chatId);
+    const ledgerNames = this.#ledgersOf(msg, settings).join(', ');
+    const from = `${who}${msg.isGroup ? ' (group)' : ''} – ${ledgerNames}`;
+    if ((type === 'menu' || type === 'invalid') && msg.sentAt && this.#now() - msg.sentAt > OLD_MESSAGE_MS) {
+      crActivity.add({ companyId: msg.companyId, source: 'whatsapp', title: 'Not answered (old message)', detail: `${from}: "${text}"`, status: 'idle', response: text });
+      return true;
+    }
     const what = { choice: `option ${choice?.option}${choice?.months ? ` (${choice.months} months)` : ''}`, invalid: 'not an option', menu: 'menu', ai: 'message (read by AI)' }[type];
+    crActivity.add({ companyId: msg.companyId, source: 'whatsapp', title: 'Message received', detail: `${from}: "${text}" → ${what}${msg.offline ? ' (received while offline)' : ''}`, status: 'ok', response: text });
     this.#queue
       .submit({
         kind: 'cr.request',
@@ -203,30 +214,59 @@ export class CustomerRequestsService {
       lane: 'tally',
       timeoutMs: 3 * 60_000,
       resources: ({ companyId }) => ({ tally: companyId ?? true }),
-      run: (payload) => this.#sync(payload),
+      run: async (payload) => {
+        const started = Date.now();
+        const ev = crActivity.add({ companyId: payload.companyId, source: 'sync', title: "Sync customers' numbers from Tally", detail: 'Reading party ledgers…', status: 'running' });
+        try {
+          const done = await this.#sync(payload);
+          crActivity.finish(ev, { detail: done, status: 'ok', ms: Date.now() - started, response: done });
+          return done;
+        } catch (error) {
+          const waiting = isConnectionProblem(error) || error instanceof WaitError;
+          crActivity.finish(ev, { detail: error?.message ?? String(error), status: waiting ? 'wait' : 'error', ms: Date.now() - started, response: error?.message ?? String(error) });
+          throw error;
+        }
+      },
     });
     queue.register('cr.reply', {
       priority: 1, // instant: the customer waits for the answer
       lane: 'whatsapp',
       resources: ({ accountId }) => ({ whatsapp: accountId }),
-      run: async ({ accountId, chatId, text, file, fileName }) => {
-        if (!accountId) throw new PermanentError('No WhatsApp number to send from.');
-        if (!getAccount(accountId)) throw new PermanentError('The WhatsApp number no longer exists in the app.');
-        let socket = null;
+      run: async (payload) => {
+        const { companyId = null, logTitle = 'Answer' } = payload;
         try {
-          socket = this.#whatsapp.getSocket(accountId);
-        } catch {
-          socket = null;
+          const done = await this.#sendNow(payload);
+          crActivity.add({ companyId, source: 'whatsapp', title: `Sent: ${logTitle}`, detail: done === 'PDF sent.' ? `With PDF ${payload.fileName || 'document.pdf'}` : 'Text', status: 'ok', request: payload.text ?? '' });
+          return done;
+        } catch (error) {
+          const waiting = error instanceof WaitError;
+          crActivity.add(
+            { companyId, source: 'whatsapp', title: `${waiting ? 'Waiting to send' : 'Not sent'}: ${logTitle}`, detail: error?.message ?? String(error), status: waiting ? 'wait' : 'error', request: payload.text ?? '' },
+            waiting ? { dedupeKey: `cr.wait:${companyId}:${payload.chatId}`, dedupeMs: 5 * 60_000 } : {},
+          );
+          throw error;
         }
-        if (!socket) throw new WaitError('Waiting for WhatsApp: the number is not connected.');
-        if (file && fs.existsSync(file)) {
-          await socket.sendMessage(chatId, { document: fs.readFileSync(file), mimetype: 'application/pdf', fileName: fileName || 'document.pdf', caption: text });
-          return 'PDF sent.';
-        }
-        await socket.sendMessage(chatId, { text });
-        return 'Sent.';
       },
     });
+  }
+
+  // Sends one answer on WhatsApp (the reply job; logged by the caller).
+  async #sendNow({ accountId, chatId, text, file, fileName }) {
+    if (!accountId) throw new PermanentError('No WhatsApp number to send from.');
+    if (!getAccount(accountId)) throw new PermanentError('The WhatsApp number no longer exists in the app.');
+    let socket = null;
+    try {
+      socket = this.#whatsapp.getSocket(accountId);
+    } catch {
+      socket = null;
+    }
+    if (!socket) throw new WaitError('Waiting for WhatsApp: the number is not connected.');
+    if (file && fs.existsSync(file)) {
+      await socket.sendMessage(chatId, { document: fs.readFileSync(file), mimetype: 'application/pdf', fileName: fileName || 'document.pdf', caption: text });
+      return 'PDF sent.';
+    }
+    await socket.sendMessage(chatId, { text });
+    return 'Sent.';
   }
 
   #queueSync(companyId) {
@@ -248,13 +288,14 @@ export class CustomerRequestsService {
       companyId: req.companyId,
       feature: FEATURE,
       title: `Customer Requests with AI: answer ${req.ledger ?? req.chatId} (${req.code})`,
-      payload: { accountId: req.accountId, chatId: req.chatId, text: name ? `👤 ${name}\n${text}` : text, ...(file ?? {}) },
+      payload: { companyId: req.companyId, logTitle: `answer ${req.ledger ?? req.chatId} (${req.code})`, accountId: req.accountId, chatId: req.chatId, text: name ? `👤 ${name}\n${text}` : text, ...(file ?? {}) },
       dedupeKey: `cr.reply:${req.id}`,
     });
   }
 
   async #deny(req, answer, why) {
     store.updateRequest(req.id, { status: 'denied', result: why }, this.#now());
+    crActivity.add({ companyId: req.companyId, source: 'request', title: `${req.code}: not sent`, detail: `${req.ledger ?? req.chatId} · ${KIND_NAME[req.kind] ?? req.kind} – ${why}`, status: 'idle' });
     if (answer) await this.#reply(req, answer);
     this.#publish();
     return `${req.code}: not sent (${why}).`;
@@ -329,9 +370,16 @@ export class CustomerRequestsService {
     const company = getCompany(p.companyId);
     if (!company) throw new PermanentError('The company was removed from the app.');
     if (!this.#pdfDir || !this.#renderPdf) throw new PermanentError('PDFs cannot be made (no folder / renderer).');
+    const started = Date.now();
+    const what = `${req.ledger} · ${KIND_NAME[kind] ?? kind}${request.by === 'ai' ? ' (read by AI)' : ''}`;
+    const ev = crActivity.add({ companyId: p.companyId, source: 'request', title: `${req.code}: making the report`, detail: what, status: 'running', request: JSON.stringify(request, null, 2) });
     try {
-      return kind === 'ledger' ? await this.#sendStatement(req, config, company, request) : await this.#sendInvoices(req, config, company, request);
+      const done = kind === 'ledger' ? await this.#sendStatement(req, config, company, request) : await this.#sendInvoices(req, config, company, request);
+      crActivity.finish(ev, { title: `${req.code}: report ready`, detail: `${what} – ${store.getRequest(req.id)?.result ?? done}`, status: 'ok', ms: Date.now() - started, response: String(done ?? '') });
+      return done;
     } catch (error) {
+      const waiting = isConnectionProblem(error);
+      crActivity.finish(ev, { title: `${req.code}: ${waiting ? 'waiting for Tally' : 'failed'}`, detail: `${what} – ${error?.message ?? error}`, status: waiting ? 'wait' : 'error', ms: Date.now() - started, response: error?.message ?? String(error) });
       if (isConnectionProblem(error)) throw error;
       store.updateRequest(req.id, { status: 'failed', result: error.message }, this.#now());
       await this.#reply(req, TRY_LATER);
@@ -404,7 +452,7 @@ export class CustomerRequestsService {
       companyId: p.companyId,
       feature: FEATURE,
       title: `Customer Requests with AI: ${what} to ${ledgers[0]}`,
-      payload: { accountId: p.accountId, chatId: p.chatId, text: name ? `👤 ${name}\n${text}` : text },
+      payload: { companyId: p.companyId, logTitle: `${what} to ${ledgers[0]}`, accountId: p.accountId, chatId: p.chatId, text: name ? `👤 ${name}\n${text}` : text },
       dedupeKey: p.messageId ? `cr.menu:${p.accountId}:${p.messageId}` : null,
     });
     return `Sent ${what} to ${ledgers[0]}.`;
@@ -427,12 +475,18 @@ export class CustomerRequestsService {
     if (!this.#ai || !settings.useAi || ledgers.length !== 1) return none;
     if (p.isGroup && this.#memberDenied(p, ledgers[0])) return none;
     if (!(await this.#aiReady(p.companyId))) return none;
+    const messages = aiMessages(p.text, this.#now());
+    const started = Date.now();
+    const ev = crActivity.add({ companyId: p.companyId, source: 'ai', title: 'AI reads the message', detail: `"${p.text}"`, status: 'running', request: JSON.stringify(messages, null, 2) });
     try {
-      const answer = await this.#ai.chatJson(p.companyId, aiMessages(p.text, this.#now()), { maxTokens: 1000, timeoutMs: 30_000 });
+      const answer = await this.#ai.chatJson(p.companyId, messages, { maxTokens: 1000, timeoutMs: 30_000 });
       const read = readAiAnswer(answer?.text, this.#now());
+      const found = read.request ? `→ ${KIND_NAME[read.request.kind] ?? read.request.kind}` : read.other ? `→ not offered: ${read.other}` : '→ not understood, menu sent';
+      crActivity.finish(ev, { title: 'AI read the message', detail: `"${p.text}" ${found}`, status: 'ok', ms: Date.now() - started, response: answer?.text ?? '' });
       if (!read.request) return { request: null, other: read.other ?? null };
       return { request: { ...read.request, by: 'ai', ...(read.reason ? { reason: read.reason } : {}) }, other: null };
     } catch (error) {
+      crActivity.finish(ev, { title: 'AI could not read the message', detail: `"${p.text}" – menu sent`, status: 'error', ms: Date.now() - started, response: error?.message ?? String(error) });
       console.warn('[customer-requests] AI could not read the message, menu sent:', error?.message ?? error);
       return none;
     }
@@ -468,6 +522,26 @@ export class CustomerRequestsService {
   }
 
   // Option 1: the ledger statement - a summary on WhatsApp and the full statement as PDF.
+  // Tally's own Ledger Vouchers page for the customer's ledger as the PDF. -> true when made.
+  async #originalStatement(req, config, company, from, to, file) {
+    const note = (title, detail, status) => crActivity.add({ companyId: req.companyId, source: 'request', title: `${req.code}: ${title}`, detail, status });
+    if ((this.#originalPausedUntil.get(req.companyId) ?? 0) > this.#now()) {
+      note("PDF – Tally's page skipped", "Tally was slow to send a report page a short while ago; the app's Tally-style layout is sent.", 'idle');
+      return false;
+    }
+    try {
+      const html = await withTimeout(tallyLedgerHtml(this.#tally.client, config, company.name, req.ledger, from, to));
+      await this.#renderPdf(html, file, { scale: HTML_SCALE });
+      note("PDF – Tally's original report", `Ledger Vouchers of ${req.ledger}, made from the page TallyPrime sent (HTML).`, 'ok');
+      return true;
+    } catch (error) {
+      if (error?.timedOut) this.#originalPausedUntil.set(req.companyId, this.#now() + ORIGINAL_PAUSE_MS);
+      note("PDF – Tally's page not used", `${error?.message ?? error}${error?.timedOut ? ' (not asked again for 30 minutes)' : ''}. The app's Tally-style layout is sent.`, 'idle');
+      console.warn("[customer-requests] Tally's ledger page not used, Tally-style PDF sent:", error?.message ?? error);
+      return false;
+    }
+  }
+
   async #sendStatement(req, config, company, request) {
     const src = this.#tally.source;
     const info = await src.ledger(config, company.name, req.ledger);
@@ -477,8 +551,11 @@ export class CustomerRequestsService {
     const statement = buildStatement({ opening: info?.opening ?? 0, vouchers, from, to, types });
     const file = path.join(this.#pdfDir, `${req.code}.pdf`);
     fs.mkdirSync(this.#pdfDir, { recursive: true });
-    // Laid out like Tally's Ledger Vouchers.
-    await this.#renderPdf(ledgerVouchersHtml({ companyName: company.name, ledger: req.ledger, statement, tallyClosing: info?.closing ?? null }), file, { scale: 1 });
+    // The PDF: Tally's ORIGINAL "Ledger Vouchers" page (only when it shows this customer's
+    // ledger); else the app's layout like Tally's Ledger Vouchers - the statement always goes.
+    if (!(await this.#originalStatement(req, config, company, from, to, file))) {
+      await this.#renderPdf(ledgerVouchersHtml({ companyName: company.name, ledger: req.ledger, statement, tallyClosing: info?.closing ?? null }), file, { scale: 1 });
+    }
     const text = [
       `📒 Ledger statement – ${req.ledger}`,
       `${startText(from)} to ${showDate(to)}`,
@@ -717,6 +794,47 @@ export class CustomerRequestsService {
   }
 
   // A company removed from the app: turned off (its rows stay).
+  // ---------------------------------------------------------------- activity log
+
+  // One list, newest first: customer messages and answers, AI requests, Tally requests, syncs
+  // and each request's result.
+  activityLog(companyId) {
+    const company = getCompany(companyId);
+    const rows = [
+      ...crActivity.list(companyId).map((e) => ({ key: `e${e.id}`, ref: { kind: 'event', id: e.id }, at: e.at, source: e.source, title: e.title, detail: e.detail, status: e.status, ms: e.ms, hasBody: e.hasBody })),
+      ...crTallyLog.list({ company: company?.name ?? null }).map((e) => ({
+        key: `t${e.id}`,
+        ref: { kind: 'tally', id: e.id },
+        at: e.at,
+        source: 'tally',
+        title: e.name,
+        detail: [e.kind, e.requestId, e.dates].filter(Boolean).join(' · '),
+        result: e.error || e.summary,
+        status: e.status,
+        ms: e.ms,
+        bytes: e.bytes,
+        hasBody: true,
+      })),
+    ];
+    return rows.sort((x, y) => y.at - x.at).slice(0, 600);
+  }
+
+  // A row's full texts: the AI request / answer, the Tally request / answer XML, the message.
+  activityEntry(ref) {
+    if (ref?.kind === 'tally') {
+      const e = crTallyLog.get(ref.id);
+      return e ? { request: e.request, response: e.response, url: e.url, company: e.company, filter: e.filter, error: e.error } : null;
+    }
+    const e = crActivity.get(ref?.id);
+    return e ? { request: e.request, response: e.response } : null;
+  }
+
+  // Clears the kept log; the requests (in the database) are not changed.
+  clearActivity(companyId) {
+    crActivity.clear(companyId);
+    crTallyLog.clear();
+  }
+
   pruneCompanies() {
     const ids = new Set(listCompanies().map((c) => c.id));
     for (const companyId of store.enabledCompanyIds()) {

@@ -307,6 +307,10 @@ contextBridge.exposeInMainWorld(
       unlinkGroup: (companyId, groupId) => invoke('cr:unlink-group', { companyId: asString(companyId), groupId: asString(groupId) }),
       listRequests: (companyId, o) =>
         invoke('cr:list-requests', { companyId: asString(companyId), page: Number(o?.page) || 1, pageSize: Number(o?.pageSize) || 20, status: asString(o?.status) }),
+      // Activity log: customer messages / answers, AI and Tally requests, syncs (newest first).
+      activityLog: (companyId) => invoke('cr:activity-log', asString(companyId)),
+      activityEntry: (ref) => invoke('cr:activity-entry', { kind: asString(ref?.kind), id: Number(ref?.id) }),
+      clearActivity: (companyId) => invoke('cr:activity-clear', asString(companyId)),
     }),
     rai: Object.freeze({
       getConfig: (companyId) => invoke('rai:get-config', asString(companyId)),
@@ -336,6 +340,10 @@ contextBridge.exposeInMainWorld(
       deleteUser: (companyId, userId) => invoke('rai:delete-user', { companyId: asString(companyId), userId: Number(userId) }),
       listRequests: (companyId, o) =>
         invoke('rai:list-requests', { companyId: asString(companyId), page: Number(o?.page) || 1, pageSize: Number(o?.pageSize) || 20, status: asString(o?.status) }),
+      // Activity log: WhatsApp messages / answers, AI and Tally requests (newest first).
+      activityLog: (companyId) => invoke('rai:activity-log', asString(companyId)),
+      activityEntry: (ref) => invoke('rai:activity-entry', { kind: asString(ref?.kind), id: Number(ref?.id) }),
+      clearActivity: (companyId) => invoke('rai:activity-clear', asString(companyId)),
     }),
     assistant: Object.freeze({
       getConfig: (companyId) => invoke('as:get-config', asString(companyId)),
