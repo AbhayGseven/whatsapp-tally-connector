@@ -301,9 +301,16 @@ export function toolsFor(person, settings) {
 
 // ---------------------------------------------------------------- shared look-ups (cached per turn)
 
+// ctx.lookups (optional): a short-lived cache kept between messages of the same company, so the
+// next message does not read the same Tally lists again (cleared when the assistant creates or
+// changes something in Tally). A read that fails is never kept.
 async function memo(ctx, key, fn) {
   ctx.cache ??= new Map();
-  if (!ctx.cache.has(key)) ctx.cache.set(key, await fn());
+  if (!ctx.cache.has(key)) {
+    const shared = ctx.lookups?.get(key);
+    ctx.cache.set(key, shared !== undefined ? shared : await fn());
+    if (shared === undefined) ctx.lookups?.set(key, ctx.cache.get(key));
+  }
   return ctx.cache.get(key);
 }
 const contacts = (ctx) => memo(ctx, 'contacts', () => ctx.src.requests.contacts(ctx.config, ctx.company.name));

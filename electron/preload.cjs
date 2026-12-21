@@ -347,6 +347,10 @@ contextBridge.exposeInMainWorld(
     }),
     assistant: Object.freeze({
       getConfig: (companyId) => invoke('as:get-config', asString(companyId)),
+      // Activity log: WhatsApp messages / answers, AI requests, tools and Tally requests (newest first).
+      activityLog: (companyId) => invoke('as:activity-log', asString(companyId)),
+      activityEntry: (ref) => invoke('as:activity-entry', { kind: asString(ref?.kind), id: Number(ref?.id) }),
+      clearActivity: (companyId) => invoke('as:activity-clear', asString(companyId)),
       saveSettings: (companyId, s) => {
         const settings = {};
         for (const key of ['enabled', 'allowEdit']) if (s && key in s) settings[key] = s[key] === true;

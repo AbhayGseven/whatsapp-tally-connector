@@ -40,7 +40,7 @@ const ICONS = {
 };
 
 // Pages hidden from the menu for now (still under testing). To show one again, remove it here.
-const HIDDEN = new Set(['/ai-assistant']);
+const HIDDEN = new Set([]);
 
 // The menu: groups (by what they do) that open and close like a dropdown.
 const allGroups = [
@@ -63,11 +63,11 @@ const allGroups = [
   {
     title: 'AI on WhatsApp',
     links: [
-      { to: '/ai-assistant', icon: 'assistant', label: 'AI Assistant' },
       { to: '/voucher-ai', icon: 'voucher', label: 'Voucher with AI' },
       { to: '/master-ai', icon: 'master', label: 'Master with AI' },
       { to: '/reports-ai', icon: 'reports', label: 'Reports with AI' },
       { to: '/customer-requests', icon: 'customer', label: 'Customer Requests' },
+      { to: '/ai-assistant', icon: 'assistant', label: 'AI Assistant' },
     ],
   },
   {

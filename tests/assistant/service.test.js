@@ -1037,3 +1037,113 @@ test('chat history: only photos of the newest messages are kept as photos', () =
   assert.equal(h[0].photo, undefined, 'an older photo stays text only');
   assert.equal(h.at(-1).photo, 'new.jpg');
 });
+
+// ---------------------------------------------------------------- activity log (screen, live)
+
+test('activity log: message received, each AI request (sent / answer / tokens), tools, the answer and WhatsApp send; clear empties it', async () => {
+  svc.clearActivity('c1');
+  ai.script = [{ calls: [{ name: 'get_ledger', input: { party: 'sharma traders' } }] }, { text: 'Sharma Traders: closing ₹15,000 Dr.' }];
+  await send('Sharma Traders ka ledger bhejo');
+  await drain();
+  const rows = svc.activityLog('c1');
+  const find = (re) => rows.find((r) => re.test(r.title));
+
+  const got = find(/^Message received from Naman/);
+  assert.ok(got, 'message received');
+  assert.equal(got.source, 'whatsapp');
+  assert.match(got.detail, /Sharma Traders ka ledger bhejo/);
+
+  const ai1 = find(/^AI request 1 · Claude/);
+  assert.ok(ai1, 'first AI request');
+  assert.equal(ai1.status, 'ok');
+  assert.match(ai1.detail, /asks for: get_ledger · 100 in \/ 20 out tokens/);
+  const body1 = svc.activityEntry(ai1.ref);
+  assert.match(body1.request, /Naman \(\+919000000001\): Sharma Traders ka ledger bhejo/);
+  assert.match(body1.response, /→ get_ledger \{"party":"sharma traders"\}/);
+
+  const ai2 = find(/^AI request 2 /);
+  assert.match(ai2.detail, /answered/);
+  const body2 = svc.activityEntry(ai2.ref);
+  assert.match(body2.request, /Result of get_ledger/, 'the tool result is what the 2nd request carried');
+  assert.match(body2.response, /closing ₹15,000 Dr/);
+
+  const tool = find(/^get_ledger/);
+  assert.equal(tool.source, 'tool');
+  assert.equal(find(/^Answer to Naman/).source, 'ai');
+  const sentRow = find(/^Sent: answer to \+919000000001/);
+  assert.ok(sentRow, 'WhatsApp send logged');
+  assert.equal(sentRow.status, 'ok');
+
+  // the saved log (database) is still written as before
+  assert.ok(svc.listLog('c1', { page: 1, pageSize: 50 }).rows.some((r) => r.kind === 'answer'));
+  // newest first
+  assert.ok(rows.every((r, i) => i === 0 || rows[i - 1].at >= r.at));
+  // another company sees nothing of it
+  addCompany('c2', 'Other Co');
+  assert.equal(svc.activityLog('c2').filter((r) => r.source !== 'tally').length, 0);
+
+  svc.clearActivity('c1');
+  assert.equal(svc.activityLog('c1').length, 0);
+});
+
+test('activity log: an AI error is logged as failed', async () => {
+  svc.clearActivity('c1');
+  ai.script = [new AiError('Claude: overloaded')];
+  await send('P&L bhejo');
+  await drain();
+  const row = svc.activityLog('c1').find((r) => /^AI request 1/.test(r.title));
+  assert.equal(row.status, 'error');
+  assert.match(row.detail, /overloaded/);
+});
+
+// ---------------------------------------------------------------- speed
+
+test('speed: Tally lists (parties, masters) are read once for the next messages; after 2 minutes they are read again', async () => {
+  const partyReads = () => tally.requests.filter((b) => b.includes('WATCCrParties')).length;
+  ai.script = [{ calls: [{ name: 'find_party', input: { name: 'sharma' } }] }, { text: 'Sharma Traders mila.' }];
+  await send('sharma ko dhundho');
+  await drain();
+  assert.equal(partyReads(), 1);
+
+  advance(30_000);
+  ai.script = [{ calls: [{ name: 'find_party', input: { name: 'gupta' } }] }, { text: 'Gupta Store mila.' }];
+  await send('gupta ko dhundho');
+  await drain();
+  assert.equal(partyReads(), 1, 'the next message uses the list it just read');
+
+  advance(3 * 60_000);
+  ai.script = [{ calls: [{ name: 'find_party', input: { name: 'sharma' } }] }, { text: 'ok' }];
+  await send('sharma phir se');
+  await drain();
+  assert.equal(partyReads(), 2, 'older than 2 minutes: read from Tally again');
+});
+
+test('speed: an OK that writes to Tally clears the kept lists (a new master is seen at once)', async () => {
+  const masterReads = () => tally.requests.filter((b) => b.includes('WATCMaiLedgers')).length;
+  ai.script = [{ calls: [{ name: 'create_master', input: { type: 'party', name: 'Verma Hardware', group: 'Sundry Debtors' } }] }, { text: 'Reply OK.' }];
+  await send('Verma Hardware customer banao');
+  await drain();
+  const before = masterReads();
+  assert.ok(before >= 1);
+  await send('OK');
+  await drain();
+  advance(10_000);
+  ai.script = [{ calls: [{ name: 'create_master', input: { type: 'party', name: 'Verma Hardware', group: 'Sundry Debtors' } }] }, { text: 'Already there.' }];
+  await send('Verma Hardware phir banao');
+  await drain();
+  assert.ok(masterReads() > before, 'read again after the OK wrote to Tally');
+});
+
+test('speed: the same tool failing with the same error twice -> the person is told at once, no more AI calls', async () => {
+  ai.script = [
+    { calls: [{ name: 'create_master', input: { type: 'item', name: 'Paint 1L', unit: 'Ltr' } }] },
+    { calls: [{ name: 'create_master', input: { type: 'item', name: 'Paint 1L', unit: 'Ltr' } }] },
+    { calls: [{ name: 'create_master', input: { type: 'item', name: 'Paint 1L', unit: 'Ltr' } }] },
+    { text: 'never reached' },
+  ];
+  await send('Paint 1L item banao unit Ltr');
+  await drain();
+  assert.equal(ai.script.length, 2, 'stopped after the 2nd identical failure');
+  assert.match(last(OWNER).text, /^Sorry, this could not be done: There is no unit "Ltr" in Tally/);
+  assert.equal(imports().length, 0);
+});

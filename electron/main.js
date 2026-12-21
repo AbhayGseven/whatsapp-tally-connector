@@ -45,6 +45,7 @@ import { reportsAiService } from './services/reportsAi/index.js';
 import { raiTallyLog } from './services/reportsAi/activity.js';
 import { crTallyLog } from './services/customerRequests/activity.js';
 import { assistantService } from './services/assistant/index.js';
+import { asTallyLog } from './services/assistant/activity.js';
 import { emailService } from './services/email/index.js';
 import { FEATURES } from './services/features.js';
 import { renderPdf as renderVoucherPdf } from './services/voucherApproval/pdf.js';
@@ -362,7 +363,7 @@ function startServices() {
   // Registered FIRST on the router: it takes only messages of its own listed people while it
   // is ON (approval replies are passed on); every other message goes on unchanged.
   assistantService.init({
-    tallyClient: createTallyClient({ timeoutMs: 60_000 }),
+    tallyClient: createTallyClient({ timeoutMs: 60_000, fetch: asTallyLog.wrapFetch() }),
     getTallyConfig: () => tallyService.getConfig(),
     whatsapp: whatsappService,
     router: messageRouter,

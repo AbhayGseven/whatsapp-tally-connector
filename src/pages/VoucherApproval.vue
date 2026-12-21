@@ -1387,18 +1387,20 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-bottom: 14px;
+  margin-bottom: 16px;
 }
 .company-pick label {
+  font-weight: 600;
   font-size: 13px;
-  font-weight: 600;
-  color: var(--muted);
 }
+/* Same look as Voucher with AI */
 .company-pick select {
-  min-width: 260px;
-  max-width: 100%;
-  font-weight: 600;
-  background: var(--surface);
+  font: inherit;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
 }
 /* ---- settings layout */
 .settings {

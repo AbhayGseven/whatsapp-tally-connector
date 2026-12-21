@@ -41,6 +41,7 @@ import { dayBefore, periodRange, ymd } from '../reportsAi/parse.js';
 import * as store from './store.js';
 import { AiError, createChat, looksLikeClaudeKey, looksLikeModelName, looksLikeOpenAIKey, testKey } from './providers.js';
 import { DEFAULT_MONTHS, TOOLS, runTool, toolsFor, voucherAmount } from './tools.js';
+import { asActivity, asTallyLog } from './activity.js';
 
 export class AsError extends Error {}
 
@@ -57,7 +58,13 @@ const HISTORY_GAP_MS = 2 * 3_600_000; // no message for this long: a new convers
 const APPROVAL_WORDS_MAX = 4;
 // Messages sent close together ("hi", "Sharma ka ledger", "PDF bhi") are read together: a message
 // waits this long; when a newer one of the same person came meanwhile, that one answers all.
-const BATCH_MS = 3_000;
+const BATCH_MS = 1_500;
+// Tally lists the tools read (ledgers, items, units, parties, voucher types) are kept this long
+// for the next messages of the same company; anything the assistant writes to Tally clears them.
+const LOOKUP_TTL_MS = 2 * 60_000;
+// The same tool failing with the same error this many times in one message: the AI is going round
+// in circles - the assistant stops and tells the person (different errors still go back to the AI).
+const SAME_FAIL_MAX = 2;
 // WhatsApp shows "typing…" for about 10 seconds: renewed this often while the AI works.
 const TYPING_RENEW_MS = 8_000;
 // The message the person replied to (quoted) goes to the AI cut to this length.
@@ -233,6 +240,26 @@ export class AssistantService {
   // Electron's image tool; tests keep it as it is).
   #processImage = (buffer) => buffer;
   #keyCache = new Map(); // `${companyId}:${provider}` -> { cipher, value: Promise<string | null> }
+  #lookups = new Map(); // companyId -> Map(key -> { at, value }): Tally lists for LOOKUP_TTL_MS
+
+  // The short-lived Tally lists of a company, as a small get / set object for the tools.
+  #lookupsFor(companyId) {
+    let map = this.#lookups.get(companyId);
+    if (!map) this.#lookups.set(companyId, (map = new Map()));
+    const now = () => this.#now();
+    return {
+      get: (key) => {
+        const hit = map.get(key);
+        if (!hit) return undefined;
+        if (now() - hit.at > LOOKUP_TTL_MS) {
+          map.delete(key);
+          return undefined;
+        }
+        return hit.value;
+      },
+      set: (key, value) => map.set(key, { at: now(), value }),
+    };
+  }
 
   // router: the shared messageRouter (register FIRST: only its own people's messages are
   // taken, all others are passed on). encrypt / decrypt: Windows DPAPI for the API keys.
@@ -265,6 +292,54 @@ export class AssistantService {
   }
 
   stop() {}
+
+  // ---------------------------------------------------------------- activity log
+
+  // The assistant's log line (database, as before) + the same line in the activity log.
+  #log(companyId, number, kind, title, detail, at) {
+    store.addLog(companyId, number, kind, title, detail, at);
+    const source = kind.startsWith('tool') ? 'tool' : kind === 'answer' ? 'ai' : 'action';
+    const status = kind === 'error' || kind === 'tool-error' ? 'error' : kind === 'limit' || kind === 'tool-write' ? 'wait' : 'ok';
+    asActivity.add({ companyId, source, title: number ? `${title} · +${number}` : title, detail: '', status, response: detail ?? '' });
+  }
+
+  // The activity log of a company: its events + its requests to Tally (newest first).
+  activityLog(companyId) {
+    const company = getCompany(companyId);
+    const rows = [
+      ...asActivity.list(companyId).map((e) => ({ key: `e${e.id}`, ref: { kind: 'event', id: e.id }, at: e.at, source: e.source, title: e.title, detail: e.detail, status: e.status, ms: e.ms, hasBody: e.hasBody })),
+      ...asTallyLog.list({ company: company?.name ?? null }).map((e) => ({
+        key: `t${e.id}`,
+        ref: { kind: 'tally', id: e.id },
+        at: e.at,
+        source: 'tally',
+        title: e.name,
+        detail: [e.kind, e.requestId, e.dates].filter(Boolean).join(' · '),
+        result: e.error || e.summary,
+        status: e.status,
+        ms: e.ms,
+        bytes: e.bytes,
+        hasBody: true,
+      })),
+    ];
+    return rows.sort((x, y) => y.at - x.at).slice(0, 600);
+  }
+
+  // A row's full texts: the AI request / answer, the Tally request / answer XML, the message.
+  activityEntry(ref) {
+    if (ref?.kind === 'tally') {
+      const e = asTallyLog.get(ref.id);
+      return e ? { request: e.request, response: e.response, url: e.url, company: e.company, filter: e.filter, error: e.error } : null;
+    }
+    const e = asActivity.get(ref?.id);
+    return e ? { request: e.request, response: e.response } : null;
+  }
+
+  // Clears the kept activity log; the assistant's saved log and chats are not changed.
+  clearActivity(companyId) {
+    asActivity.clear(companyId);
+    asTallyLog.clear();
+  }
 
   #publish() {
     this.#version += 1;
@@ -302,6 +377,14 @@ export class AssistantService {
       }
     }
     if (msg.messageId) this.#latestIn.set(`${msg.companyId}:${number}`, msg.messageId);
+    asActivity.add({
+      companyId: msg.companyId,
+      source: 'whatsapp',
+      title: `Message received from ${person.name} · +${number}${msg.offline ? ' (while offline)' : ''}`,
+      detail: `${photo ? (photoFailed ? '(photo – could not be saved) ' : '(photo) ') : ''}${text.slice(0, 160)}`,
+      status: 'ok',
+      request: text,
+    });
     const quoted = String(msg.quotedText ?? '').trim().slice(0, QUOTE_MAX);
     this.#queue
       .submit({
@@ -403,7 +486,7 @@ export class AssistantService {
           if (error instanceof WaitError || error instanceof PermanentError || isConnectionProblem(error)) throw error;
           const message = error?.message ?? String(error);
           try {
-            store.addLog(payload.companyId, payload.number, 'error', 'Could not finish this message', message, this.#now());
+            this.#log(payload.companyId, payload.number, 'error', 'Could not finish this message', message, this.#now());
             await this.#reply(payload, `fail-${job?.id ?? payload.messageId ?? this.#now()}`, 'Sorry, something went wrong with this message. Nothing was changed. Please send it again.');
           } catch {
             // the error below is what counts
@@ -432,8 +515,26 @@ export class AssistantService {
       await socket.sendMessage(chatId, { text });
       return 'Sent.';
     };
-    queue.register('as.reply', { priority: 1, /* instant: the person waits for the answer */ lane: 'whatsapp', resources: ({ accountId }) => ({ whatsapp: accountId }), run: send });
-    queue.register('as.send', { priority: 2, /* normal: a message to someone else after the OK */ lane: 'whatsapp', resources: ({ accountId }) => ({ whatsapp: accountId }), run: send });
+    // The same send, with a line in the activity log (sent / waiting for WhatsApp / not sent).
+    const sendLogged = async (payload) => {
+      const what = payload.logTitle || (payload.file ? 'PDF' : 'Message');
+      try {
+        const result = await send(payload);
+        if (payload.companyId) asActivity.add({ companyId: payload.companyId, source: 'whatsapp', title: `Sent: ${what}`, detail: payload.file ? payload.fileName || 'PDF' : '', status: 'ok', response: payload.text ?? '' });
+        return result;
+      } catch (error) {
+        if (payload.companyId) {
+          const waiting = error instanceof WaitError;
+          asActivity.add(
+            { companyId: payload.companyId, source: 'whatsapp', title: `${waiting ? 'Waiting to send' : 'Not sent'}: ${what}`, detail: error?.message ?? String(error), status: waiting ? 'wait' : 'error', response: payload.text ?? '' },
+            waiting ? { dedupeKey: `as-wait:${payload.companyId}:${what}`, dedupeMs: 5 * 60_000 } : {},
+          );
+        }
+        throw error;
+      }
+    };
+    queue.register('as.reply', { priority: 1, /* instant: the person waits for the answer */ lane: 'whatsapp', resources: ({ accountId }) => ({ whatsapp: accountId }), run: sendLogged });
+    queue.register('as.send', { priority: 2, /* normal: a message to someone else after the OK */ lane: 'whatsapp', resources: ({ accountId }) => ({ whatsapp: accountId }), run: sendLogged });
   }
 
   // The answer to the person (saved in the chat, sent by the WhatsApp lane).
@@ -445,7 +546,7 @@ export class AssistantService {
       companyId: p.companyId,
       feature: FEATURE,
       title: `AI Assistant: answer +${p.number}`,
-      payload: { accountId: p.accountId, chatId: p.chatId, text, ...(first ?? {}) },
+      payload: { accountId: p.accountId, chatId: p.chatId, text, ...(first ?? {}), companyId: p.companyId, logTitle: `answer to +${p.number}` },
       dedupeKey: `as.reply:${turnId}:0`,
     });
     for (const [i, f] of rest.entries()) {
@@ -454,7 +555,7 @@ export class AssistantService {
         companyId: p.companyId,
         feature: FEATURE,
         title: `AI Assistant: PDF to +${p.number}`,
-        payload: { accountId: p.accountId, chatId: p.chatId, text: '', ...f },
+        payload: { accountId: p.accountId, chatId: p.chatId, text: '', ...f, companyId: p.companyId, logTitle: `PDF to +${p.number}` },
         dedupeKey: `as.reply:${turnId}:${i + 1}`,
       });
     }
@@ -501,7 +602,7 @@ export class AssistantService {
     const day = dayKey(now);
     if (fresh) {
       if (store.usageOn(p.companyId, day).messages >= settings.dailyLimit) {
-        store.addLog(p.companyId, p.number, 'limit', `Daily limit of ${settings.dailyLimit} messages reached`, p.text, now);
+        this.#log(p.companyId, p.number, 'limit', `Daily limit of ${settings.dailyLimit} messages reached`, p.text, now);
         await this.#reply(p, turnId, `Sorry, today's limit of the AI Assistant is reached (${settings.dailyLimit} messages). Please try again tomorrow.`);
         return 'Daily limit reached.';
       }
@@ -509,7 +610,7 @@ export class AssistantService {
     }
     // A photo that could not be saved: the person is told; with no words there is nothing to read.
     if (hasPhoto && !mediaPath) {
-      store.addLog(p.companyId, p.number, 'error', 'Photo could not be read', p.text || null, now);
+      this.#log(p.companyId, p.number, 'error', 'Photo could not be read', p.text || null, now);
       if (!p.text) {
         await this.#reply(p, turnId, PHOTO_NOT_READ);
         return 'Photo could not be read: the person was asked to send it again or type it.';
@@ -522,7 +623,7 @@ export class AssistantService {
       if (isConfirm(p.text)) return this.#confirm(p, turnId, company, person, settings, pending);
       if (isCancel(p.text)) {
         store.clearPending(p.companyId, p.number);
-        store.addLog(p.companyId, p.number, 'action', `Cancelled by ${person.name}`, pending.summary, now);
+        this.#log(p.companyId, p.number, 'action', `Cancelled by ${person.name}`, pending.summary, now);
         await this.#reply(p, turnId, '❌ Cancelled. Nothing was done.');
         return 'Waiting action cancelled.';
       }
@@ -540,7 +641,7 @@ export class AssistantService {
     const provider = settings.provider;
     const apiKey = await this.#apiKey(p.companyId, provider);
     if (!apiKey) {
-      store.addLog(p.companyId, p.number, 'error', `No ${provider === 'openai' ? 'OpenAI' : 'Claude'} API key saved`, null, now);
+      this.#log(p.companyId, p.number, 'error', `No ${provider === 'openai' ? 'OpenAI' : 'Claude'} API key saved`, null, now);
       await this.#reply(p, turnId, NOT_READY);
       return 'No API key.';
     }
@@ -571,17 +672,31 @@ export class AssistantService {
       store,
       lastFile: this.#lastFile.get(fileKey) ?? null,
       allowed: new Set(tools.map((t) => t.name)),
+      lookups: this.#lookupsFor(company.id),
     };
     const files = [];
     let action = null;
     let answer = null;
+    const fails = new Map(); // `${tool}|${error}` -> times in this message
+    let stuck = '';
+    // What the next AI request carries (for the activity log): the message, then tool results.
+    let aiInput = `${person.name} (+${p.number}): ${saved}\n\n(${history.length} earlier message(s) of the chat and ${tools.length} tool(s) sent with it)`;
     for (let step = 0; step < MAX_STEPS && answer === null && !action; step += 1) {
       let r;
+      const started = this.#now();
+      const aiEvent = asActivity.add({ companyId: p.companyId, source: 'ai', title: `AI request ${step + 1} · ${provider === 'openai' ? 'ChatGPT' : 'Claude'} ${model}`, detail: `for ${person.name}`, status: 'running', request: aiInput });
       try {
         r = await chat.next(tools.map(({ name, description, parameters }) => ({ name, description, parameters })));
+        asActivity.finish(aiEvent, {
+          status: 'ok',
+          ms: this.#now() - started,
+          detail: `${r.calls.length ? `asks for: ${r.calls.map((c) => c.name).join(', ')}` : 'answered'} · ${r.usage.input} in / ${r.usage.output} out tokens`,
+          response: [r.text || '', ...r.calls.map((c) => `→ ${c.name} ${JSON.stringify(c.input)}`)].filter(Boolean).join('\n'),
+        });
       } catch (error) {
+        asActivity.finish(aiEvent, { status: 'error', ms: this.#now() - started, detail: error?.message ?? String(error), response: error?.message ?? String(error) });
         if (!(error instanceof AiError)) throw error;
-        store.addLog(p.companyId, p.number, 'error', `AI error (${provider})`, error.message, this.#now());
+        this.#log(p.companyId, p.number, 'error', `AI error (${provider})`, error.message, this.#now());
         // A model that cannot read pictures (or refused this one): the person types it instead.
         const photoProblem = sentPhotos && /image|vision|multimodal|content type|media/i.test(error.message);
         await this.#reply(p, turnId, photoProblem ? PHOTO_AI_FAIL : NOT_READY, files);
@@ -605,25 +720,37 @@ export class AssistantService {
           if (isConnectionProblem(error)) throw error; // Tally went away: the job waits and runs again
           out = { content: `The tool failed: ${error?.message ?? error}`, isError: true };
         }
-        store.addLog(p.companyId, p.number, out.isError ? 'tool-error' : out.pending ? 'tool-write' : 'tool', `${call.name}${out.isError ? ' (failed)' : ''}`, `${JSON.stringify(call.input).slice(0, 1500)}\n→ ${String(out.content).slice(0, 2000)}`, this.#now());
+        this.#log(p.companyId, p.number, out.isError ? 'tool-error' : out.pending ? 'tool-write' : 'tool', `${call.name}${out.isError ? ' (failed)' : ''}`, `${JSON.stringify(call.input).slice(0, 1500)}\n→ ${String(out.content).slice(0, 2000)}`, this.#now());
         if (out.file) {
           files.push(out.file);
           ctx.lastFile = out.file;
           this.#lastFile.set(fileKey, out.file);
         }
         if (out.pending) action = out.pending;
+        if (out.isError) {
+          const error = String(out.content ?? '').replace(/^The tool failed:\s*/i, '').slice(0, 300);
+          const key = `${call.name}|${error}`;
+          fails.set(key, (fails.get(key) ?? 0) + 1);
+          if (fails.get(key) >= SAME_FAIL_MAX) stuck = error;
+        }
         results.push({ id: call.id, content: out.content, isError: Boolean(out.isError) });
       }
+      // The same thing keeps failing: stop here and tell the person, instead of trying again and again.
+      if (!action && stuck) {
+        answer = `Sorry, this could not be done: ${stuck}\nPlease check the details and send it again.`;
+        break;
+      }
       if (!action) chat.addToolResults(results);
+      aiInput = results.map((x) => `Result of ${r.calls.find((c) => c.id === x.id)?.name ?? 'tool'}${x.isError ? ' (failed)' : ''}:\n${String(x.content).slice(0, 3000)}`).join('\n\n');
     }
     if (action) {
       store.setPending(p.companyId, p.number, action.kind, action.payload, action.summary, now + PENDING_MS, now);
-      store.addLog(p.companyId, p.number, 'action', `Waiting for OK: ${action.kind}`, action.summary, this.#now());
+      this.#log(p.companyId, p.number, 'action', `Waiting for OK: ${action.kind}`, action.summary, this.#now());
       await this.#reply(p, turnId, action.summary, files);
       return `Waiting for OK (${action.kind}).`;
     }
     if (answer === null) answer = 'Sorry, I could not finish this. Please ask in a simpler way.';
-    store.addLog(p.companyId, p.number, 'answer', `Answer to ${person.name}`, answer, this.#now());
+    this.#log(p.companyId, p.number, 'answer', `Answer to ${person.name}`, answer, this.#now());
     await this.#reply(p, turnId, answer, files);
     return `Answered${files.length ? ` with ${files.length} PDF(s)` : ''}.`;
   }
@@ -632,11 +759,12 @@ export class AssistantService {
 
   async #confirm(p, turnId, company, person, settings, pending) {
     const now = this.#now();
+    this.#lookups.delete(p.companyId); // something is written to Tally: its lists are read again
     const config = this.#tally.getConfig?.();
     // file: { file, fileName } - a PDF sent with the answer (the created voucher's Tally print).
     const done = async (text, logTitle, file = null) => {
       store.clearPending(p.companyId, p.number);
-      store.addLog(p.companyId, p.number, 'action', logTitle, text, this.#now());
+      this.#log(p.companyId, p.number, 'action', logTitle, text, this.#now());
       if (file) this.#lastFile.set(`${p.companyId}:${p.number}`, file); // "send it to Sharma" works next
       await this.#reply(p, turnId, text, file ? [file] : []);
       return logTitle;
@@ -648,7 +776,7 @@ export class AssistantService {
         companyId: p.companyId,
         feature: FEATURE,
         title: `AI Assistant: ${person.name} sends to ${label}`,
-        payload: { accountId: p.accountId, chatId, text, ...(file ? { file, fileName } : {}) },
+        payload: { accountId: p.accountId, chatId, text, ...(file ? { file, fileName } : {}), companyId: p.companyId, logTitle: `message to ${label}` },
         dedupeKey: `as.send:${pending.id}`,
       });
       return done(`📤 Sending to ${label} now.`, `Sent to ${label} (asked by ${person.name})`);
@@ -719,7 +847,7 @@ export class AssistantService {
       const file = await this.#tallyPdf.export(config, company.name, { masterId: found.masterId }, path.join(this.#pdfDir, `${code}.pdf`));
       return { file, fileName: `${name}.pdf` };
     } catch (error) {
-      store.addLog(company.id, person.number, 'error', `No PDF for ${code}`, `Tally could not print it (${error?.message ?? error}); the answer was sent without the PDF.`, this.#now());
+      this.#log(company.id, person.number, 'error', `No PDF for ${code}`, `Tally could not print it (${error?.message ?? error}); the answer was sent without the PDF.`, this.#now());
       return null;
     }
   }
@@ -990,7 +1118,7 @@ export class AssistantService {
     store.clearMessages(companyId, n);
     store.clearPending(companyId, n);
     this.#lastFile.delete(`${companyId}:${n}`);
-    store.addLog(companyId, n, 'reset', 'Chat reset from the screen', null, this.#now());
+    this.#log(companyId, n, 'reset', 'Chat reset from the screen', null, this.#now());
     this.#publish();
     return { ok: true };
   }

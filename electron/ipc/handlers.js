@@ -436,6 +436,15 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRu
     const { companyId, number } = requireObject(payload);
     return assistantService.resetChat(asCompany(companyId), typeof number === 'string' ? number : '');
   });
+  handle('as:activity-log', isTrustedSender, (companyId) => assistantService.activityLog(asCompany(companyId)));
+  handle('as:activity-entry', isTrustedSender, (payload) => {
+    const { kind, id } = requireObject(payload);
+    return assistantService.activityEntry({ kind: kind === 'tally' ? 'tally' : 'event', id: Number(id) });
+  });
+  handle('as:activity-clear', isTrustedSender, (companyId) => {
+    assistantService.clearActivity(asCompany(companyId));
+    return true;
+  });
   handle('as:list-log', isTrustedSender, (payload) => {
     const { companyId, page, pageSize, number } = requireObject(payload);
     return assistantService.listLog(asCompany(companyId), { page, pageSize, number: typeof number === 'string' ? number : '' });
