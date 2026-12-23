@@ -1,4 +1,5 @@
 <script setup>
+import { confirmBox } from '../utils/confirmBox.js';
 import { computed, onBeforeUnmount, ref, toRef, watch } from 'vue';
 import { useStatusStore } from '../stores/status.js';
 import { useSelectionStore } from '../stores/selection.js';
@@ -46,9 +47,9 @@ async function save(patch, okText) {
   }
 }
 
-function toggleCompany() {
+async function toggleCompany() {
   const on = !config.value.settings.enabled;
-  if (!on && !window.confirm(`Turn Reports with AI OFF for ${config.value.companyName}? Report requests will not be answered until it is on again.`)) return;
+  if (!on && !await confirmBox(`Turn Reports with AI OFF for ${config.value.companyName}? Report requests will not be answered until it is on again.`)) return;
   save({ enabled: on }, on ? 'Reports with AI is ON: the people in the list get the menu when they write.' : 'Reports with AI is OFF for this company.');
 }
 const toggleAi = () => save({ useAi: !config.value.settings.useAi });
@@ -168,7 +169,7 @@ async function toggleUser(u) {
 }
 
 async function removeUser(u) {
-  if (!window.confirm(`Remove ${u.name} (+${u.number})? This number will not get reports any more.`)) return;
+  if (!await confirmBox(`Remove ${u.name} (+${u.number})? This number will not get reports any more.`)) return;
   try {
     config.value = await api().deleteUser(companyId.value, u.id);
     userMsg.value = { tone: 'ok', text: `${u.name} removed.` };
@@ -409,7 +410,7 @@ function toggleLog() {
   }
 }
 async function clearLog() {
-  if (!window.confirm('Clear the activity log? It starts empty from now. Requests are not changed.')) return;
+  if (!await confirmBox('Clear the activity log? It starts empty from now. Requests are not changed.')) return;
   try {
     await api().clearActivity(companyId.value);
     logClearedAt.value = Date.now();

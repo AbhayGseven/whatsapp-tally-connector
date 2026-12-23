@@ -1,4 +1,5 @@
 <script setup>
+import { confirmBox } from '../utils/confirmBox.js';
 // Email: the one sender account of the app (sending by the features comes later).
 // The password is typed here, saved encrypted, and never shown or read back.
 import { computed, onMounted, reactive, ref } from 'vue';
@@ -93,8 +94,8 @@ const savePassword = () =>
 const testConnection = () => act('test', () => api().test(password.value), 'Logged in to the mail server. The account works.');
 const sendTest = () => act('send', () => api().sendTest(testTo.value, password.value), (r) => r.message);
 
-function removeAccount() {
-  if (!window.confirm('Remove the e-mail account (sender and password) from this computer?')) return;
+async function removeAccount() {
+  if (!await confirmBox('Remove the e-mail account (sender and password) from this computer?')) return;
   act('clear', () => api().clear(), 'E-mail account removed.');
 }
 

@@ -1,4 +1,5 @@
 <script setup>
+import { confirmBox } from '../utils/confirmBox.js';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRoute } from 'vue-router';
 import { useStatusStore } from '../stores/status.js';
@@ -70,8 +71,8 @@ onMounted(async () => {
   if (numbersFor(company.id).length === 0 && !qrOpen.value) addNumber(company);
 });
 
-const logout = (a, company) => {
-  const ok = window.confirm(
+const logout = async (a, company) => {
+  const ok = await confirmBox(
     `Log out ${a.phoneNumber || a.label} from ${company.name}?\n\nIt is also removed from Linked devices on that phone.`,
   );
   if (ok) run(a.id, () => window.connector.whatsapp.removeAccount(a.id));

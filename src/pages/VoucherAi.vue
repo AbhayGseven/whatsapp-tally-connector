@@ -1,4 +1,5 @@
 <script setup>
+import { confirmBox } from '../utils/confirmBox.js';
 import { computed, onBeforeUnmount, reactive, ref, toRef, watch } from 'vue';
 import { useStatusStore } from '../stores/status.js';
 import { useSelectionStore } from '../stores/selection.js';
@@ -41,7 +42,7 @@ function applyConfig(c) {
 
 async function toggleCompany() {
   const on = !config.value.settings.enabled;
-  if (!on && !window.confirm(`Turn Voucher with AI OFF for ${config.value.companyName}? Messages from its senders will not be read until it is on again.`)) return;
+  if (!on && !await confirmBox(`Turn Voucher with AI OFF for ${config.value.companyName}? Messages from its senders will not be read until it is on again.`)) return;
   settingsMsg.value = null;
   try {
     applyConfig(await api().saveSettings(companyId.value, { enabled: on }));
@@ -174,7 +175,7 @@ async function toggleSender(row) {
 }
 
 async function deleteSender(row) {
-  if (!window.confirm(`Remove ${row.name || row.target} from Voucher with AI? Its messages will no longer be read.`)) return;
+  if (!await confirmBox(`Remove ${row.name || row.target} from Voucher with AI? Its messages will no longer be read.`)) return;
   try {
     applyConfig(await api().deleteSender(companyId.value, row.id));
     if (editing.value?.id === row.id) editing.value = null;
@@ -232,7 +233,7 @@ async function toggleEntry(row) {
 }
 
 async function cancelEntry(e) {
-  if (!window.confirm(`Cancel ${e.code}? The sender is told that nothing was created.`)) return;
+  if (!await confirmBox(`Cancel ${e.code}? The sender is told that nothing was created.`)) return;
   try {
     openEntry.value = await api().cancelEntry(companyId.value, e.id);
     await loadEntries();
@@ -330,7 +331,7 @@ function toggleLog() {
   }
 }
 async function clearLog() {
-  if (!window.confirm('Clear the activity log? It starts empty from now. Vouchers are not changed.')) return;
+  if (!await confirmBox('Clear the activity log? It starts empty from now. Vouchers are not changed.')) return;
   try {
     await api().clearActivity(companyId.value);
     logClearedAt.value = Date.now();

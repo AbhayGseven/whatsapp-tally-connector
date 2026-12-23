@@ -71,9 +71,29 @@ export function ledgerVouchersRequest(company, ledger, from, to) {
 </ENVELOPE>`;
 }
 
+// The period a Tally page shows, e.g. "1-Dec-26 to 19-Dec-26" or "1-Apr-2026 to 31-Mar-2027"
+// -> { from, to } as YYYYMMDD, or null when the page shows none.
+const MONTHS = { jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06', jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12' };
+const tallyYmd = (d, mon, y) => {
+  const month = MONTHS[mon.toLowerCase()];
+  return month ? `${y.length === 2 ? `20${y}` : y}${month}${d.padStart(2, '0')}` : null;
+};
+export function shownPeriod(html) {
+  const plain = String(html ?? '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ');
+  const m = plain.match(/\b(\d{1,2})-([A-Za-z]{3})-(\d{4}|\d{2})\s+to\s+(\d{1,2})-([A-Za-z]{3})-(\d{4}|\d{2})\b/i);
+  if (!m) return null;
+  const from = tallyYmd(m[1], m[2], m[3]);
+  const to = tallyYmd(m[4], m[5], m[6]);
+  return from && to ? { from, to } : null;
+}
+const showYmd = (ymd) => `${Number(ymd.slice(6, 8))}-${Object.keys(MONTHS)[Number(ymd.slice(4, 6)) - 1].replace(/^./, (c) => c.toUpperCase())}-${ymd.slice(0, 4)}`;
+
 // Tally's HTML, ready to render (A4); throws when it is not the report. mustInclude: names the
 // page has to show (a ledger's statement must be THAT ledger's - never another party's).
-export function cleanReportHtml(html, kind, { mustInclude = [] } = {}) {
+// period: { from, to } (YYYYMMDD) the page must show - Tally may ignore the dates it is sent
+// and give its own current period, and such a page is never sent. A from of 19000101 ("from
+// the beginning") accepts any start Tally shows (its books' beginning).
+export function cleanReportHtml(html, kind, { mustInclude = [], period = null } = {}) {
   const text = String(html ?? '');
   if (!/<HTML/i.test(text)) {
     const error = text.match(/<LINEERROR>([\s\S]*?)<\/LINEERROR>/i)?.[1] ?? text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
@@ -84,6 +104,13 @@ export function cleanReportHtml(html, kind, { mustInclude = [] } = {}) {
   const shown = plainText(text);
   for (const name of mustInclude) {
     if (!shown.includes(String(name).replace(/\s+/g, ' ').trim().toLowerCase())) throw new TallyError(`Tally's page does not show "${name}".`);
+  }
+  if (period) {
+    const got = shownPeriod(text);
+    if (!got) throw new TallyError("Tally's page does not show its period.");
+    if ((period.from !== '19000101' && got.from !== period.from) || got.to !== period.to) {
+      throw new TallyError(`Tally's page shows ${showYmd(got.from)} to ${showYmd(got.to)}, not the period asked for (${period.from === '19000101' ? 'beginning' : showYmd(period.from)} to ${showYmd(period.to)}).`);
+    }
   }
   // The first table is Tally's blue screen title bar.
   let body = text.replace(/<TABLE[^>]*bgcolor="#2a67b1"[^>]*>[\s\S]*?<\/TABLE>/i, '');
@@ -98,7 +125,7 @@ export async function tallyReportHtml(client, config, company, kind, from, to) {
   return cleanReportHtml(await client.postXml(config, tallyHtmlRequest(company, kind, from, to)), kind);
 }
 
-// One ledger's statement as Tally shows it (must name that ledger).
+// One ledger's statement as Tally shows it (must name that ledger and show the period asked for).
 export async function tallyLedgerHtml(client, config, company, ledger, from, to) {
-  return cleanReportHtml(await client.postXml(config, ledgerVouchersRequest(company, ledger, from, to)), 'ledger', { mustInclude: [ledger] });
+  return cleanReportHtml(await client.postXml(config, ledgerVouchersRequest(company, ledger, from, to)), 'ledger', { mustInclude: [ledger], period: { from, to } });
 }

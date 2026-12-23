@@ -1,4 +1,5 @@
 <script setup>
+import { confirmBox } from '../utils/confirmBox.js';
 import { computed, onBeforeUnmount, ref, toRef, watch } from 'vue';
 import { useStatusStore } from '../stores/status.js';
 import { useSelectionStore } from '../stores/selection.js';
@@ -46,9 +47,9 @@ async function save(patch, okText) {
   }
 }
 
-function toggleCompany() {
+async function toggleCompany() {
   const on = !config.value.settings.enabled;
-  if (!on && !window.confirm(`Turn Customer Requests with AI OFF for ${config.value.companyName}? Customers' requests will not be answered until it is on again.`)) return;
+  if (!on && !await confirmBox(`Turn Customer Requests with AI OFF for ${config.value.companyName}? Customers' requests will not be answered until it is on again.`)) return;
   save({ enabled: on }, on ? 'Customer Requests with AI is ON. The customers\' numbers are being read from Tally now.' : 'Customer Requests with AI is OFF for this company.');
 }
 
@@ -98,7 +99,7 @@ const MEMBERS = [
 
 async function setMembers(l, select) {
   const members = select.value;
-  if (members === 'all' && !window.confirm(`Let ANY member of "${l.groupName || l.groupId}" get ${l.ledger}'s ledger statement and bills? (Numbers of other customers still get nothing.)`)) {
+  if (members === 'all' && !await confirmBox(`Let ANY member of "${l.groupName || l.groupId}" get ${l.ledger}'s ledger statement and bills? (Numbers of other customers still get nothing.)`)) {
     select.value = l.members; // puts the choice back
     return;
   }
@@ -173,7 +174,7 @@ function pickEnter(event) {
 const closePick = () => setTimeout(() => (pickOpen.value = false), 100);
 
 async function unlink(l) {
-  if (!window.confirm(`Unlink "${l.groupName || l.groupId}" from ${l.ledger}? The group will not be answered any more.`)) return;
+  if (!await confirmBox(`Unlink "${l.groupName || l.groupId}" from ${l.ledger}? The group will not be answered any more.`)) return;
   try {
     config.value = await api().unlinkGroup(companyId.value, l.groupId);
     if (groups.value.length) await loadGroups();
@@ -340,7 +341,7 @@ function toggleLog() {
   }
 }
 async function clearLog() {
-  if (!window.confirm('Clear the activity log? It starts empty from now. Requests are not changed.')) return;
+  if (!await confirmBox('Clear the activity log? It starts empty from now. Requests are not changed.')) return;
   try {
     await api().clearActivity(companyId.value);
     logClearedAt.value = Date.now();

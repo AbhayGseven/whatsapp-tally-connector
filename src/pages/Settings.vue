@@ -1,4 +1,5 @@
 <script setup>
+import { confirmBox } from '../utils/confirmBox.js';
 import { computed, reactive, watch } from 'vue';
 import { useStatusStore } from '../stores/status.js';
 
@@ -60,8 +61,8 @@ const defaultModel = (c) => row(c.id).info?.model.defaultName ?? 'gpt-6';
 
 const save = (c) => run(c, 'save', () => api().setApiKey(c.id, row(c.id).typed), 'API key saved (encrypted on this computer).');
 const test = (c) => run(c, 'test', () => api().testApiKey(c.id, row(c.id).typed), 'The key works with OpenAI.');
-const remove = (c) => {
-  if (!window.confirm(`Remove the OpenAI API key of ${c.name}? AI features of this company will stop working.`)) return;
+const remove = async (c) => {
+  if (!await confirmBox(`Remove the OpenAI API key of ${c.name}? AI features of this company will stop working.`)) return;
   run(c, 'remove', () => api().clearApiKey(c.id), 'API key removed.');
 };
 const saveModel = (c) =>

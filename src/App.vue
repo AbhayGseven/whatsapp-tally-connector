@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useStatusStore } from './stores/status.js';
 import StatusBadge from './components/StatusBadge.vue';
+import ConfirmBox from './components/ConfirmBox.vue';
 import { FEATURES } from './features.js';
 
 const status = useStatusStore();
@@ -198,6 +199,7 @@ watch(
       <RouterView />
     </main>
   </div>
+  <ConfirmBox />
 </template>
 
 <style scoped>

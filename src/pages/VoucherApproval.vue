@@ -1,4 +1,5 @@
 <script setup>
+import { confirmBox } from '../utils/confirmBox.js';
 import { computed, onBeforeUnmount, reactive, ref, toRef, watch } from 'vue';
 import { useStatusStore } from '../stores/status.js';
 import { useSelectionStore } from '../stores/selection.js';
@@ -41,7 +42,7 @@ const typeSync = ref([]);
 const postingPaused = ref(null);
 const resuming = ref(false);
 async function resumePosting() {
-  if (!window.confirm('Did you delete the extra voucher(s) in the Day Book? Approved vouchers will now be made Regular in Tally.')) return;
+  if (!await confirmBox('Did you delete the extra voucher(s) in the Day Book? Approved vouchers will now be made Regular in Tally.')) return;
   resuming.value = true;
   try {
     const s = await api().resumePosting(companyId.value);
@@ -86,7 +87,7 @@ async function saveScanEdit() {
     scanEditMsg.value = { tone: 'bad', text: 'AlterID must be a whole number of 1 or more.' };
     return;
   }
-  if (n > t.lastAlterId && !window.confirm(`${t.voucherType}: vouchers with AlterID ${t.lastAlterId + 1} to ${n} will never be read. Continue?`)) return;
+  if (n > t.lastAlterId && !await confirmBox(`${t.voucherType}: vouchers with AlterID ${t.lastAlterId + 1} to ${n} will never be read. Continue?`)) return;
   scanEdit.value.busy = true;
   try {
     const s = await api().setScanFrom(companyId.value, t.voucherType, n);
@@ -155,7 +156,7 @@ async function saveSettings() {
 const toggling = ref(false);
 async function toggleEnabled() {
   const on = !settings.enabled;
-  if (!on && !window.confirm(`Turn Voucher Approval OFF for ${company.value?.name ?? 'this company'}? Tally will not be scanned and no approval is sent until it is on again.`)) return;
+  if (!on && !await confirmBox(`Turn Voucher Approval OFF for ${company.value?.name ?? 'this company'}? Tally will not be scanned and no approval is sent until it is on again.`)) return;
   toggling.value = true;
   settingsMsg.value = null;
   try {
@@ -237,7 +238,7 @@ function readClearedAt() {
   }
 }
 async function clearLogs() {
-  if (!window.confirm('Clear the activity log? It starts empty from now. Approvals are not changed.')) return;
+  if (!await confirmBox('Clear the activity log? It starts empty from now. Approvals are not changed.')) return;
   try {
     await api().clearTallyLog();
     clearedAt.value = Date.now();
@@ -513,7 +514,7 @@ async function saveRule() {
 }
 
 async function deleteRule(r) {
-  if (!window.confirm(`Delete the rule "${r.voucherType} ${range(r)}"?`)) return;
+  if (!await confirmBox(`Delete the rule "${r.voucherType} ${range(r)}"?`)) return;
   try {
     rules.value = await api().deleteRule(companyId.value, r.id);
     rulesMsg.value = { tone: 'ok', text: 'Rule deleted.' };
@@ -664,7 +665,7 @@ function toggle(a) {
 }
 
 async function act(kind, a) {
-  if (kind === 'cancel' && !window.confirm(`Cancel ${a.code}? The voucher stays Optional in Tally.`)) return;
+  if (kind === 'cancel' && !await confirmBox(`Cancel ${a.code}? The voucher stays Optional in Tally.`)) return;
   busy.value = kind;
   logMsg.value = null;
   try {

@@ -1,4 +1,5 @@
 <script setup>
+import { confirmBox } from '../utils/confirmBox.js';
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { useStatusStore } from '../stores/status.js';
 import { formatTimestamp } from '../utils/format.js';
@@ -139,8 +140,8 @@ async function createKey() {
   }
 }
 
-function deleteKey(key) {
-  if (!window.confirm(`Delete the API key "${key.label}"? Software using it stops working at once.`)) return;
+async function deleteKey(key) {
+  if (!await confirmBox(`Delete the API key "${key.label}"? Software using it stops working at once.`)) return;
   act(`del:${key.id}`, () => window.connector.api.deleteKey(key.id), 'API key deleted.');
 }
 
@@ -158,8 +159,8 @@ const testWebhook = (h) =>
     r.delivered ? `Test delivered (HTTP ${r.statusCode}).` : `Test failed: ${r.error}`,
   );
 
-function removeWebhook(h) {
-  if (!window.confirm(`Remove the webhook ${h.url}?`)) return;
+async function removeWebhook(h) {
+  if (!await confirmBox(`Remove the webhook ${h.url}?`)) return;
   act(`rm:${h.webhook_id}`, () => window.connector.api.removeWebhook(h.webhook_id), 'Webhook removed.');
 }
 

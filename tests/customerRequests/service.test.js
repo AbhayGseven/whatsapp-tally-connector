@@ -53,7 +53,10 @@ const tallyClient = {
     if (!tally.up) throw new Error('connect ECONNREFUSED 127.0.0.1:9000');
     tally.requests.push(body);
     // Tally's own Ledger Vouchers page (HTML): only when a test gives one
-    if (body.includes('<ID>Ledger Vouchers</ID>')) return tally.ledgerHtml ?? '<RESPONSE><LINEERROR>No HTML in this test</LINEERROR></RESPONSE>';
+    if (body.includes('<ID>Ledger Vouchers</ID>')) {
+      const page = typeof tally.ledgerHtml === 'function' ? tally.ledgerHtml(body) : tally.ledgerHtml;
+      return page ?? '<RESPONSE><LINEERROR>No HTML in this test</LINEERROR></RESPONSE>';
+    }
     if (body.includes('WATCCrParties')) return tally.parties;
     if (body.includes('WATCCrVouchers')) return body.includes('Sharma Traders') ? SHARMA_VOUCHERS : '<ENVELOPE><DATA><COLLECTION></COLLECTION></DATA></ENVELOPE>';
     if (body.includes('WATCCrLedger')) return '<ENVELOPE><DATA><COLLECTION><LEDGER NAME="Sharma Traders"><OPENINGBALANCE>-100.00</OPENINGBALANCE><CLOSINGBALANCE>-2800.00</CLOSINGBALANCE></LEDGER></COLLECTION></DATA></ENVELOPE>';
@@ -720,9 +723,19 @@ test('activity log: sync, message, report, answer and the shared number are list
 
 // ---------------------------------------------------------------- Tally's original Ledger Vouchers page
 
+// Tally's date as its pages show it: 20261201 -> "1-Dec-26".
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const tallyDay = (ymd) => `${Number(ymd.slice(6, 8))}-${MON[Number(ymd.slice(4, 6)) - 1]}-${ymd.slice(2, 4)}`;
+const askedDates = (body) => ({ from: body.match(/<SVFROMDATE[^>]*>(\d{8})</)[1], to: body.match(/<SVTODATE[^>]*>(\d{8})</)[1] });
+// Sharma Traders' Ledger Vouchers page showing the given period (default: the one asked for).
+const sharmaPage = (period) => (body) => {
+  const { from, to } = period ? period(askedDates(body)) : askedDates(body);
+  return `<HTML><HEAD></HEAD><BODY><TABLE bgcolor="#2a67b1"><TR><TD>Ledger Vouchers</TD></TR></TABLE><TABLE><TR><TD>Ledger: Sharma Traders</TD><TD>${tallyDay(from)} to ${tallyDay(to)}</TD></TR><TR><TD>Opening Balance</TD><TD>100.00</TD></TR></TABLE></BODY></HTML>`;
+};
+
 test("ledger statement PDF: Tally's own Ledger Vouchers page - only when it shows THIS customer's ledger; else the app's layout", async () => {
   try {
-    tally.ledgerHtml = '<HTML><HEAD></HEAD><BODY><TABLE bgcolor="#2a67b1"><TR><TD>Ledger Vouchers</TD></TR></TABLE><TABLE><TR><TD>Ledger: Sharma Traders</TD></TR><TR><TD>Opening Balance</TD><TD>100.00</TD></TR></TABLE></BODY></HTML>';
+    tally.ledgerHtml = sharmaPage();
     await send('1');
     await drain();
     assert.ok(to(RAMESH).at(-1).document, 'sent');
@@ -740,6 +753,34 @@ test("ledger statement PDF: Tally's own Ledger Vouchers page - only when it show
     assert.doesNotMatch(statements.at(-1), /Gupta Hardware/);
     assert.match(statements.at(-1), /Sharma Traders/);
     assert.ok(svc.activityLog('c1').some((r) => /Tally's page not used/.test(r.title) && /does not show "Sharma Traders"/.test(r.detail)));
+  } finally {
+    tally.ledgerHtml = null;
+  }
+});
+
+test("ledger statement PDF: Tally's page of ANOTHER period (Tally ignored the dates) is never sent - the app's layout of the period asked for instead", async () => {
+  try {
+    // Tally gives its own current month instead of the dates it was sent
+    tally.ledgerHtml = sharmaPage(({ to }) => ({ from: `${to.slice(0, 6)}01`, to }));
+    await send('1');
+    await drain();
+    assert.ok(to(RAMESH).at(-1).document, 'the statement still goes');
+    assert.doesNotMatch(statements.at(-1), /Opening Balance<\/TD><TD>100\.00/, "not Tally's page");
+    assert.match(statements.at(-1), /Ledger: Sharma Traders[\s\S]*Ledger Account/, "the app's layout");
+    assert.ok(svc.activityLog('c1').some((r) => /Tally's page not used/.test(r.title) && /not the period asked for/.test(r.detail)));
+
+    // a page that shows no period at all: not used either
+    tally.ledgerHtml = '<HTML><BODY><TABLE><TR><TD>Ledger: Sharma Traders</TD></TR><TR><TD>Opening Balance</TD><TD>100.00</TD></TR></TABLE></BODY></HTML>';
+    await send('1');
+    await drain();
+    assert.ok(svc.activityLog('c1').some((r) => /Tally's page not used/.test(r.title) && /does not show its period/.test(r.detail)));
+
+    // the right period, Tally's long year form ("1-Apr-2026"): Tally's page is used
+    tally.ledgerHtml = (body) => sharmaPage()(body).replace(/(\d{1,2}-[A-Z][a-z]{2}-)(\d{2})\b/g, '$120$2');
+    const before = svc.activityLog('c1').filter((r) => /Tally's original report/.test(r.title)).length;
+    await send('1');
+    await drain();
+    assert.equal(svc.activityLog('c1').filter((r) => /Tally's original report/.test(r.title)).length, before + 1);
   } finally {
     tally.ledgerHtml = null;
   }

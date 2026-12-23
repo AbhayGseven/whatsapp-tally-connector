@@ -1,4 +1,5 @@
 <script setup>
+import { confirmBox } from '../utils/confirmBox.js';
 import { computed, nextTick, onBeforeUnmount, reactive, ref, toRef, watch } from 'vue';
 import { useStatusStore } from '../stores/status.js';
 import { useSelectionStore } from '../stores/selection.js';
@@ -222,7 +223,7 @@ async function saveForm() {
 const toggling = ref(false);
 async function toggleCompany() {
   const on = !settings.enabled;
-  if (!on && !window.confirm(`Turn Outstanding Reminders OFF for ${company.value?.name ?? 'this company'}? Nothing is synced or sent until it is on again.`)) return;
+  if (!on && !await confirmBox(`Turn Outstanding Reminders OFF for ${company.value?.name ?? 'this company'}? Nothing is synced or sent until it is on again.`)) return;
   toggling.value = true;
   clearTimeout(flashTimer);
   settingsMsg.value = null;
@@ -296,7 +297,7 @@ async function syncNow() {
 
 async function sendNow(row) {
   const to = settings.testMode ? `your test number ${settings.testNumber}` : `${row.ledger} (+${row.phone})`;
-  if (!window.confirm(`Send a reminder for ${row.ledger} now to ${to}?\n\nTally is read again first; nothing is sent if it was paid.`)) return;
+  if (!await confirmBox(`Send a reminder for ${row.ledger} now to ${to}?\n\nTally is read again first; nothing is sent if it was paid.`)) return;
   busyLedger.value = row.ledger;
   previewMsg.value = null;
   try {
@@ -564,7 +565,7 @@ function toggleLog() {
   }
 }
 async function clearLog() {
-  if (!window.confirm('Clear the activity log? It starts empty from now. The reminder log is not changed.')) return;
+  if (!await confirmBox('Clear the activity log? It starts empty from now. The reminder log is not changed.')) return;
   try {
     await api().clearActivity(companyId.value);
     logClearedAt.value = Date.now();
