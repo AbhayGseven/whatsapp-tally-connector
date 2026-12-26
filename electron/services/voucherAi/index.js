@@ -62,11 +62,12 @@ export const LIMITS = Object.freeze({
 export const DEFAULT_HISTORY = 4;
 export const QUIET_MS = 45_000; // the longest wait (kept for a fixed quietMs given to init)
 // How long the AI waits after the last message before reading the chat (details often come in
-// parts). Decided from the messages themselves - no setting:
-//   complete-looking voucher (party / item with a quantity, rate or amount ...)   5 s
-//   the answer to a question we asked, or a photo                               10 s
-//   short / unclear ("Sharma Traders", "new order")                             30 s
-export const QUIET = Object.freeze({ complete: 5_000, answer: 10_000, short: 30_000 });
+// parts). Kept short (0.5 s) so the voucher is made quickly; details sent later are still
+// read into the same open voucher (the draft is kept):
+//   complete-looking voucher (party / item with a quantity, rate or amount ...)   0.5 s
+//   the answer to a question we asked, or a photo                               0.5 s
+//   short / unclear ("Sharma Traders", "new order")                             0.5 s
+export const QUIET = Object.freeze({ complete: 500, answer: 500, short: 500 });
 const VOUCHER_SIGNS = [
   /\b\d+(?:\.\d+)?\s*(?:pcs|pc|nos|no|bags?|kgs?|kg|box(?:es)?|ltrs?|litres?|mtrs?|meters?|units?|qty|dozen|set|sets|ton|tons|gm|grams?)\b/i, // quantity
   /(?:@|₹|\brs\.?\s*\d|\brate\b|\bprice\b|\bper\b)/i, // rate
@@ -82,6 +83,8 @@ export function voucherQuietFor(texts, { asked = false, photo = false } = {}) {
   return QUIET.short;
 }
 const MASTERS_TTL_MS = 2 * 60_000;
+// "typing…" is sent again this often while the AI works (WhatsApp hides it after a while).
+const TYPING_RENEW_MS = 8_000;
 // A voucher still waiting for details is cancelled when the sender has not replied for
 // this long (checked every 5 minutes). Vouchers waiting for OK are not touched.
 const IDLE_CANCEL_MS = 2 * 60 * 60_000;
@@ -663,7 +666,7 @@ export class VoucherAiService {
     const quiet = this.#quietOf(fresh, store.openEntry(sender.id, chatId, member));
     if (this.#now() - last < quiet) {
       vaiActivity.add(
-        { companyId: sender.companyId, source: 'voucher', title: 'Waiting for more messages', detail: `${who}: the AI reads the chat ${Math.round(quiet / 1000)} s after the last message (details often come in parts).`, status: 'wait' },
+        { companyId: sender.companyId, source: 'voucher', title: 'Waiting for more messages', detail: `${who}: the AI reads the chat ${quiet / 1000} s after the last message (details often come in parts).`, status: 'wait' },
         { dedupeKey: `quiet:${sender.id}:${chatId}:${member}:${last}` },
       );
       throw new WaitError('Waiting for more messages from this chat (details often come in parts).', { retryAt: last + quiet });
@@ -677,6 +680,39 @@ export class VoucherAiService {
       throw new WaitError(`Waiting for an OpenAI API key: add it for ${company.name} in Settings.`);
     }
 
+    // "typing…" in the sender's WhatsApp while the AI reads and the voucher is checked, so the
+    // sender sees that the message is being worked on. Stopped when this step ends.
+    const stopTyping = this.#typing(accountOf(sender), chatId);
+    try {
+      return await this.#read({ sender, company, chatId, member, fresh, who, keyInfo });
+    } finally {
+      stopTyping();
+    }
+  }
+
+  // "typing…" in a WhatsApp chat -> a function that stops it. Never fails the voucher: no
+  // WhatsApp, or a socket without presence updates, simply shows nothing.
+  #typing(accountId, chatId) {
+    let socket = null;
+    try {
+      socket = accountId ? this.#whatsapp?.getSocket?.(accountId) : null;
+    } catch {
+      socket = null;
+    }
+    if (!socket?.sendPresenceUpdate || !chatId) return () => {};
+    const show = (state) => Promise.resolve().then(() => socket.sendPresenceUpdate(state, chatId)).catch(() => {});
+    show('composing');
+    // WhatsApp hides "typing…" after a few seconds: renewed while the AI is still working.
+    const timer = setInterval(() => show('composing'), TYPING_RENEW_MS);
+    timer.unref?.();
+    return () => {
+      clearInterval(timer);
+      show('paused');
+    };
+  }
+
+  // The chat's new messages read by the AI -> the voucher draft, a question or the summary.
+  async #read({ sender, company, chatId, member, fresh, who, keyInfo }) {
     let masters = await this.#mastersOf(company);
     const settings = store.getSettings(sender.companyId);
     let entry = store.openEntry(sender.id, chatId, member);
@@ -742,7 +778,9 @@ export class VoucherAiService {
         const photoIds = photoMsgs.map((m) => m.id);
         store.markMessages(photoIds, 'skipped');
         await this.#reply(sender, chatId, PHOTO_NOT_READ, entry?.id ?? null, null, member);
-        if (fresh.length > photoIds.length) throw new WaitError('The photo could not be read: reading the text messages again.');
+        if (fresh.length > photoIds.length) {
+          throw new WaitError('The photo could not be read: reading the text messages again.', { retryAt: this.#now() + QUIET.answer });
+        }
         return `Photo not read by the AI (${error.message}): the sender was asked to type it.`;
       }
       throw error;
@@ -816,7 +854,10 @@ export class VoucherAiService {
     }
     this.#publish();
     // Messages that arrived while the AI was reading: read again (with the new draft).
-    if (store.newMessages(sender.id, chatId, member).length) throw new WaitError('More messages arrived while reading: reading the chat again.');
+    // (Read again after the short wait, not the queue's 1-minute wait.)
+    if (store.newMessages(sender.id, chatId, member).length) {
+      throw new WaitError('More messages arrived while reading: reading the chat again.', { retryAt: this.#now() + QUIET.answer });
+    }
     const now = store.getEntry(entry.id);
     return `${entry.code}: ${now.status}${now.question ? ` - asked: ${now.question.split('\n')[0]}` : ''}.`;
   }

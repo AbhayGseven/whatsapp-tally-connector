@@ -64,12 +64,33 @@ const groupImplied = (g) => {
 function setGroupMode(mode) {
   groupMode.value = mode;
   if (mode === 'all') settings.ledgerGroups = [];
+  else loadGroups(); // the list from Tally, before any sync (company ON or OFF)
 }
 function toggleGroup(name, on) {
   settings.ledgerGroups = on ? [...new Set([...settings.ledgerGroups, name])] : settings.ledgerGroups.filter((g) => g !== name);
 }
 // Groups chosen earlier that are no longer in Tally (renamed / deleted).
 const missingGroups = computed(() => settings.ledgerGroups.filter((g) => groups.value.length && !groups.value.some((x) => x.name === g)));
+// Only the group names from Tally (no sync, no reminder). Works before the first sync and
+// while the company is OFF; Tally must be running with the company open.
+const groupsLoading = ref(false);
+const groupsError = ref('');
+async function loadGroups() {
+  if (!companyId.value || groupsLoading.value || typeof api().loadGroups !== 'function') return;
+  const id = companyId.value;
+  groupsLoading.value = true;
+  groupsError.value = '';
+  try {
+    const r = await api().loadGroups(id);
+    if (id !== companyId.value) return; // another company was chosen meanwhile
+    groups.value = r?.groups ?? groups.value;
+    groupsError.value = r?.error ?? '';
+  } catch (e) {
+    if (id === companyId.value) groupsError.value = e?.message ?? String(e);
+  } finally {
+    groupsLoading.value = false;
+  }
+}
 async function refreshGroups() {
   try {
     groups.value = (await api().getSettings(companyId.value)).groups ?? [];
@@ -152,6 +173,7 @@ const dirty = computed(() => editing.value && snapshot() !== savedKey.value);
 function startEdit() {
   settingsMsg.value = null;
   editing.value = true;
+  loadGroups(); // the groups list from Tally as soon as the settings open
 }
 // The saved values back in the form (hours / days boxes and the group choice too).
 function cancelEdit() {
@@ -612,6 +634,7 @@ const copyText = (text) => navigator.clipboard?.writeText(text ?? '');
 const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const took = (ms) => (ms === null || ms === undefined ? '—' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
 watch(companyId, () => {
+  groupsError.value = '';
   logDetail.value = null;
   readLogClearedAt();
   if (logOpen.value) loadLog();
@@ -803,8 +826,13 @@ onBeforeUnmount(stopLogTimer);
               </label>
             </div>
             <template v-if="groupMode === 'some'">
-              <p v-if="!groups.length" class="help">The groups appear after the first sync. Click <strong>Sync now</strong> below.</p>
-              <div v-else class="group-list">
+              <div class="groups-bar">
+                <span v-if="groupsLoading" class="help">Loading the groups from Tally…</span>
+                <span v-else-if="groupsError" class="help warn">Groups not read from Tally: {{ groupsError }}{{ groups.length ? ' Showing the groups read earlier.' : '' }}</span>
+                <button type="button" class="link" :disabled="groupsLoading" title="Read the groups from Tally again (no sync, no reminder)" @click="loadGroups">↻ Groups</button>
+              </div>
+              <p v-if="!groups.length && !groupsLoading" class="help">No groups yet. Open the company in Tally, then click <strong>↻ Groups</strong>.</p>
+              <div v-else-if="groups.length" class="group-list">
                 <label
                   v-for="g in groups"
                   :key="g.name"
@@ -1205,6 +1233,16 @@ onBeforeUnmount(stopLogTimer);
 /* ---- Tally groups */
 .groups-field {
   margin-top: 14px;
+}
+.groups-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+.groups-bar .link {
+  margin-left: auto;
 }
 .group-list {
   display: flex;

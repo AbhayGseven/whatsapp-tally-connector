@@ -174,6 +174,7 @@ contextBridge.exposeInMainWorld(
         }),
       preview: (companyId) => invoke('or:preview', asString(companyId)),
       syncNow: (companyId) => invoke('or:sync-now', asString(companyId)),
+      loadGroups: (companyId) => invoke('or:load-groups', asString(companyId)),
       sendNow: (companyId, ledger) => invoke('or:send-now', { companyId: asString(companyId), ledger: asString(ledger) }),
       activityLog: (companyId) => invoke('or:activity-log', asString(companyId)),
       activityEntry: (ref) => invoke('or:activity-entry', { kind: asString(ref?.kind), id: Number(ref?.id) }),

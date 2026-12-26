@@ -57,6 +57,7 @@ import { licenseService } from './services/license/licenseService.js';
 import { loadLicenseConfig } from './services/license/config.js';
 import { readMachineId } from './services/license/machineId.js';
 import { defaultTallyAddress } from './services/tallyDefaults.js';
+import { UNINSTALL_RESET_FLAG, resetForUninstall } from './services/uninstallReset.js';
 import { apiService } from './services/api/index.js';
 import { cloudflaredPath } from './services/api/cloudflare.js';
 import { DEFAULT_ACCOUNT_KEY } from './services/api/store.js';
@@ -492,9 +493,19 @@ function startServices() {
   tallyService.on('companies-changed', () => outstandingReminderService.pruneCompanies());
 }
 
+// Run by the Windows uninstaller (build/installer.nsh): clear the app's data - except the
+// Voucher Approval scan position and the license - and quit, without a window.
+if (process.argv.includes(UNINSTALL_RESET_FLAG)) {
+  try {
+    const done = resetForUninstall(app.getPath('userData'));
+    console.log(`[uninstall] cleared: ${done.companies} companies, ${done.tables} tables, ${done.files.length} files/folders`);
+  } catch (error) {
+    console.error('[uninstall] clearing the data failed:', error);
+  }
+  app.exit(0);
+} else if (!app.requestSingleInstanceLock()) {
 // Only one instance may run per Windows user: two processes would fight over
 // the same WhatsApp session files and SQLite queues.
-if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', focusMainWindow);

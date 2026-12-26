@@ -226,6 +226,13 @@ export class OutstandingReminderService {
         groupNames: settings.groupFilter ? settings.ledgerGroups : null,
         stats,
         range,
+        // During a long sync (one request per customer) the company may be closed or changed in
+        // Tally: checked again now and then; closed -> the sync stops at once (nothing is
+        // saved, the last good list stays) and no request names a closed company.
+        stillOpen: async () => {
+          const now = await this.#ctx.client.listOpenCompanies(config);
+          if (!now.some((o) => sameCompany(company, o))) throw new OrError(`${company.name} was closed in Tally during the sync: the sync stopped (nothing changed).`);
+        },
       });
       // Groups seen on customers but not in the list (the list was not available).
       store.saveDebtorGroups(company.id, groupTree(store.getDebtorGroups(company.id), customers.map((c) => c.group)).map(({ name, parent }) => ({ name, parent })));
@@ -237,7 +244,7 @@ export class OutstandingReminderService {
       orActivity.finish(event, {
         status: 'ok',
         ms: Date.now() - started,
-        detail: `${periodText(range)} · ${customers.length} customer(s) with outstanding · ${matching} match the settings${stats.otherGroups ? ` · ${stats.otherGroups} in other groups not read (only selected groups)` : ''}${stats.groupWise ? ` · read group-wise from Tally (${settings.ledgerGroups.length} group(s)${stats.groupBills ? ', bills in one request per group' : ''})` : ''}`,
+        detail: `${periodText(range)} · ${customers.length} customer(s) with outstanding · ${matching} match the settings${stats.otherGroups ? ` · ${stats.otherGroups} in other groups not read (only selected groups)` : ''}${stats.groupWise ? ` · read group-wise from Tally (${settings.ledgerGroups.length} group(s)${stats.groupBills ? ', bills in one request per group' : ''})` : ''}${stats.allBills ? ' · all groups: the bills in one request' : ''}${stats.allEntries ? ' · ledger-wise: the entries of all customers month by month' : ''}`,
       });
       return { customers, evaluations };
     } catch (error) {
@@ -412,6 +419,18 @@ export class OutstandingReminderService {
         const r = await this.runCycle(companyId, { send: send !== false });
         if (!r.ok) throw new Error(r.error);
         return `${r.customers} customers read from Tally, ${r.queued ?? 0} reminder(s) queued.`;
+      },
+    });
+
+    // Only the group names (the settings screen; no customers, no bills, no reminder).
+    queue.register('or.groups', {
+      priority: 1, // the user waits on the screen
+      lane: 'tally',
+      timeoutMs: 2 * 60_000,
+      resources: ({ companyId }) => ({ tally: companyId }),
+      run: async ({ companyId }) => {
+        const n = await this.#readGroups(companyId);
+        return `${n} customer group(s) read from Tally.`;
       },
     });
 
@@ -798,6 +817,50 @@ export class OutstandingReminderService {
         noMobile: rows.filter((r) => !r.phone).length,
       },
     };
+  }
+
+  // ---------------------------------------------------------------- groups only
+
+  // The groups under Sundry Debtors from Tally - ONLY the group names (no customers, no
+  // bills, no reminder), so they can be chosen before the first sync, also when the company
+  // is OFF and on a new system. Tally must be running with the company open.
+  async #readGroups(companyId) {
+    const company = requireCompany(companyId);
+    const config = this.#ctx.getTallyConfig();
+    if (!config) throw new OrError('Tally is not configured.');
+    const open = await this.#ctx.client.listOpenCompanies(config);
+    // Never ask Tally about a company that is not open: Tally can block on it.
+    if (!open.some((o) => sameCompany(company, o))) throw new OrError(`${company.name} is not open in Tally.`);
+    if (typeof this.#ctx.source.debtorGroups !== 'function') throw new OrError('This Tally cannot list the groups.');
+    const groups = await this.#ctx.source.debtorGroups(config, company.name);
+    store.saveDebtorGroups(company.id, groupTree(groups).map(({ name, parent }) => ({ name, parent })));
+    return groups.length;
+  }
+
+  // "Load the groups" (the settings screen): through the Action Queue like the sync (never at
+  // the same time as another Tally job of this company). -> { groups, error }: the groups
+  // (from Tally, else the ones known from earlier) and why Tally could not give them.
+  async loadGroups(companyId) {
+    requireCompany(companyId);
+    let error = null;
+    try {
+      if (!this.#queue.inline && this.#queue.started) {
+        const company = getCompany(companyId);
+        const outcome = await this.#queue.run(
+          { kind: 'or.groups', companyId, feature: 'outstanding', title: `Read customer groups from Tally - ${company?.name ?? companyId}`, payload: { companyId }, dedupeKey: `or.groups:${companyId}` },
+          { timeoutMs: 20_000 },
+        );
+        if (outcome.status !== 'done') {
+          error = outcome.status === 'pending' ? 'Tally is busy with another job (see Action Queue): the groups are loaded when it is done.' : outcome.error || `Reading the groups is ${outcome.status}.`;
+        }
+      } else {
+        await this.#readGroups(companyId);
+      }
+    } catch (e) {
+      error = errorText(e);
+    }
+    this.#publish();
+    return { groups: this.#groupsOf(companyId), error };
   }
 
   // "Sync now": reads Tally (no sending), also when the feature is off.

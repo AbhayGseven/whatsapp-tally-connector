@@ -48,6 +48,9 @@ import {
   TYPES,
   TYPE_KEYS,
   createMasterAiSource,
+  ALL_LISTS,
+  OWN_LIST,
+  listsFor,
   findExisting,
   findGstin,
   findOwn,
@@ -91,6 +94,8 @@ export function quietFor(texts, { asked = false } = {}) {
   return QUIET.short;
 }
 const MASTERS_TTL_MS = 2 * 60_000;
+// "typing…" is sent again this often while the AI works (WhatsApp hides it after a while).
+const TYPING_RENEW_MS = 8_000;
 const IDLE_CANCEL_MS = 2 * 60 * 60_000;
 const IDLE_CHECK_MS = 5 * 60_000;
 const FEATURE = 'master-ai';
@@ -577,15 +582,46 @@ export class MasterAiService {
     return quietFor(fresh.map((m) => m.text), { asked: open.some((e) => e.status === 'collecting' && e.question) });
   }
 
-  async #mastersOf(company, { fresh = false } = {}) {
-    const cached = this.#masters.get(company.id);
-    if (!fresh && cached && this.#now() - cached.at < MASTERS_TTL_MS) return cached;
+  // Tally's lists for this work, from memory where possible:
+  //   - only the lists these master types need are read (a ledger: ledgers + groups);
+  //   - every call reads the company once (features + ALTMSTID). ALTMSTID unchanged = nothing
+  //     was created / altered / deleted in Tally, so the remembered lists are used as they are;
+  //     changed = they are read again (only the needed ones);
+  //   - ours: { type, altMstId } after this app created / edited ONE master of that type: when
+  //     ALTMSTID moved by exactly one (only our change), only that type's own list is read again;
+  //   - a Tally that does not report ALTMSTID: lists are kept MASTERS_TTL_MS, fresh = read again.
+  // -> { at, altMstId, data: { ledgers, groups, ... (not needed: []), booksFrom, company, gstFormat } }
+  async #mastersOf(company, { types = null, fresh = false, ours = null } = {}) {
     const config = this.#tally.getConfig();
     if (!config) throw new WaitError('Waiting for Tally: Tally is not configured.');
-    const data = await this.#tally.source.masters(config, company.name);
-    const entry = { at: this.#now(), data };
-    this.#masters.set(company.id, entry);
-    return entry;
+    const source = this.#tally.source;
+    const state = await source.companyState(config, company.name);
+    const now = this.#now();
+    let memory = this.#masters.get(company.id);
+    if (!memory) {
+      memory = { lists: {}, at: {}, altMstId: null, gstFormat: 'dated' };
+      this.#masters.set(company.id, memory);
+    }
+    const id = state.altMstId;
+    if (id !== null && memory.altMstId !== id) {
+      const onlyOurs = ours && OWN_LIST[ours.type] && ours.altMstId !== null && ours.altMstId === memory.altMstId && id === memory.altMstId + 1;
+      if (onlyOurs) delete memory.lists[OWN_LIST[ours.type]];
+      else memory.lists = {};
+    }
+    if (id === null && memory.altMstId !== null) memory.lists = {}; // Tally stopped reporting it
+    memory.altMstId = id;
+    for (const name of types ? listsFor(types) : ALL_LISTS) {
+      const known = Object.hasOwn(memory.lists, name);
+      const stale = id === null && (fresh || ours || now - (memory.at[name] ?? 0) >= MASTERS_TTL_MS);
+      if (known && !stale) continue;
+      const got = await source.list(config, company.name, name);
+      memory.lists[name] = got.rows;
+      memory.at[name] = now;
+      if (got.gstFormat) memory.gstFormat = got.gstFormat;
+    }
+    const data = { booksFrom: state.booksFrom, company: state.company, gstFormat: memory.gstFormat };
+    for (const name of ALL_LISTS) data[name] = memory.lists[name] ?? [];
+    return { at: now, altMstId: id, data };
   }
 
   async #process({ senderId, chatId, member = '' }) {
@@ -618,7 +654,41 @@ export class MasterAiService {
       throw new WaitError(`Waiting for an OpenAI API key: add it for ${company.name} in Settings.`);
     }
 
-    const masters = await this.#mastersOf(company);
+    // "typing…" in the sender's WhatsApp while the AI reads and the master is checked, so the
+    // sender sees that the message is being worked on. Stopped when this step ends.
+    const stopTyping = this.#typing(accountOf(sender), chatId);
+    try {
+      return await this.#read({ sender, company, chatId, member, fresh, who, keyInfo });
+    } finally {
+      stopTyping();
+    }
+  }
+
+  // "typing…" in a WhatsApp chat -> a function that stops it. Never fails the master: no
+  // WhatsApp, or a socket without presence updates, simply shows nothing.
+  #typing(accountId, chatId) {
+    let socket = null;
+    try {
+      socket = accountId ? this.#whatsapp?.getSocket?.(accountId) : null;
+    } catch {
+      socket = null;
+    }
+    if (!socket?.sendPresenceUpdate || !chatId) return () => {};
+    const show = (state) => Promise.resolve().then(() => socket.sendPresenceUpdate(state, chatId)).catch(() => {});
+    show('composing');
+    // WhatsApp hides "typing…" after a few seconds: renewed while the AI is still working.
+    const timer = setInterval(() => show('composing'), TYPING_RENEW_MS);
+    timer.unref?.();
+    return () => {
+      clearInterval(timer);
+      show('paused');
+    };
+  }
+
+  // The chat's new messages read by the AI -> master drafts, questions or summaries.
+  async #read({ sender, company, chatId, member, fresh, who, keyInfo }) {
+    // Only the lists of the master types this sender may make / edit.
+    const masters = await this.#mastersOf(company, { types: sender.types });
     const open = store.openEntries(sender.id, chatId, member);
     const history = store.historyBefore(sender.id, chatId, fresh[0].id, sender.history, member);
     const d = new Date(this.#now());
@@ -736,7 +806,7 @@ export class MasterAiService {
     if (!sender) return 'Skipped: the sender was removed.';
     const company = getCompany(entry.companyId);
     if (!company) throw new PermanentError('The company was removed from the app.');
-    const masters = await this.#mastersOf(company, { fresh: true });
+    const masters = await this.#mastersOf(company, { types: [...sender.types, entry.data?.type].filter(Boolean), fresh: true });
     await this.#advance(entry, sender, entry.data ?? {}, masters.data, null);
     const now = store.getEntry(entry.id);
     return `${entry.code}: ${now.status}.`;
@@ -1317,7 +1387,9 @@ export class MasterAiService {
     if (d?.op === 'alter') return this.#postEdit(entry, sender, company, config, job);
     try {
       // Fresh lists from Tally: someone may have made it meanwhile (or an earlier try did).
-      const masters = (await this.#mastersOf(company, { fresh: true })).data;
+      // Checked against Tally's lists as they are NOW (memory only when Tally has not changed).
+      const read = await this.#mastersOf(company, { types: [d.type], fresh: true });
+      const masters = read.data;
       const existing = findExisting(masters, d.type, d.name);
       if (existing && entry.postStartedAt && existing.by === 'name') {
         return this.#created(entry, sender, existing.name, 'Found in Tally (created by the earlier try).');
@@ -1337,7 +1409,8 @@ export class MasterAiService {
         billWise: masters.company?.billWise !== false,
         format: masters.gstFormat ?? 'dated',
       });
-      const after = (await this.#mastersOf(company, { fresh: true })).data;
+      // Only this type's own list is read again (the rest stays in memory).
+      const after = (await this.#mastersOf(company, { types: [d.type], ours: { type: d.type, altMstId: read.altMstId } })).data;
       const made = findExisting(after, d.type, d.name);
       return this.#created(entry, sender, made?.name ?? d.name, made ? null : 'Tally answered "created" (not seen in the list yet).');
     } catch (error) {
@@ -1358,7 +1431,8 @@ export class MasterAiService {
     const d = entry.data;
     const c = d.changes ?? {};
     try {
-      const masters = (await this.#mastersOf(company, { fresh: true })).data;
+      const read = await this.#mastersOf(company, { types: [d.type], fresh: true });
+      const masters = read.data;
       let found = findOwn(masters, d.type, d.target);
       // An earlier try already renamed it.
       if (!found && c.name && entry.postStartedAt && findOwn(masters, d.type, c.name)) return this.#edited(entry, sender, c.name, 'Found renamed in Tally (by the earlier try).');
@@ -1383,7 +1457,7 @@ export class MasterAiService {
         { type: d.type, target: found.name, aliases: found.aliases ?? [], changes: c, full, unit: found.unit ?? '' },
         { booksFrom: masters.booksFrom, gst: masters.company?.gst !== false, billWise: masters.company?.billWise !== false, format: masters.gstFormat ?? 'dated', today },
       );
-      const after = (await this.#mastersOf(company, { fresh: true })).data;
+      const after = (await this.#mastersOf(company, { types: [d.type], ours: { type: d.type, altMstId: read.altMstId } })).data;
       const now = findOwn(after, d.type, c.name ?? found.name);
       return this.#edited(entry, sender, now?.name ?? c.name ?? found.name, now ? null : 'Tally answered "altered" (not seen in the list yet).');
     } catch (error) {

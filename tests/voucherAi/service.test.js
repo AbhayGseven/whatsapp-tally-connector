@@ -101,7 +101,9 @@ const tallyClient = {
 // ---------------------------------------------------------------- fake WhatsApp
 const sent = [];
 let seq = 0;
+const presence = [];
 const socket = {
+  sendPresenceUpdate: async (state, jid) => { presence.push({ state, jid }); },
   sendMessage: async (jid, content) => {
     sent.push({ jid, text: content.text ?? content.caption, document: content.document ?? null, fileName: content.fileName ?? null });
     return { key: { id: `OUT${++seq}` } };
@@ -193,6 +195,7 @@ beforeEach(async () => {
   getDb().exec("DELETE FROM vai_entries; DELETE FROM vai_messages; DELETE FROM vai_log; DELETE FROM vai_senders; DELETE FROM action_queue; DELETE FROM sqlite_sequence WHERE name = 'vai_entries'");
   Object.assign(tally, { up: true, imports: [], reject: null, created: [], alters: [], keepRegular: false, ledgersXml: null, godownsXml: null, prints: 0, printBroken: false });
   sent.length = 0;
+  presence.length = 0;
   passedOn.length = 0;
   ai.calls.length = 0;
   ai.keySaved = true;
@@ -209,9 +212,9 @@ const complete = { action: 'voucher', party: 'Sharma Traders', date: '', items: 
 test('details in parts -> read together after the quiet time -> summary -> OK -> Optional voucher in Tally', async () => {
   ai.answer = () => complete;
   await send('Sharma Traders');
-  advance(5_000);
+  advance(200);
   await send('cement 10 bag');
-  await drain({ wait: 10_000 }); // still within the quiet time: nothing read yet
+  await drain({ wait: 0, rounds: 2 }); // still within the 0.5 s quiet time: nothing read yet
   assert.equal(ai.calls.length, 0, 'waits for more messages');
   await drain();
   assert.equal(ai.calls.length, 1, 'both messages read in one go');
@@ -275,9 +278,10 @@ test('unknown item -> the sender is asked (with a suggestion); the answer contin
 test('missing party, quantity and rate are asked; chat history sends only the last N messages', async () => {
   await svc.saveSender('c1', { ...sender, history: 2 });
   ai.answer = () => ({ action: 'voucher', party: '', items: [{ name: 'TMT Bar 12mm', qty: null, rate: null }] });
+  advance(1_000 - (clock % 1_000)); // WhatsApp's time is in whole seconds
   for (const t of ['one', 'two', 'three']) {
     await send(t);
-    await drain({ wait: 1_000, rounds: 1 });
+    await drain({ wait: 100, rounds: 1 });
   }
   ai.answer = () => ({ action: 'ignore' });
   await drain(); // the three are read and ignored (no voucher)
@@ -991,8 +995,9 @@ test('All voucher types: a greeting is ignored; the type can also be answered by
 test('activity log: message received, waiting, AI request with read time and answer, voucher steps; Clear keeps the steps', async () => {
   svc.clearActivity('c1');
   ai.answer = () => complete;
+  advance(1_000 - (clock % 1_000)); // WhatsApp's time is in whole seconds
   await send('Sharma Traders cement 10 bag');
-  await drain({ wait: 10_000 });
+  await drain({ wait: 0, rounds: 2 });
   await drain();
   const rows = svc.activityLog('c1');
   const titles = rows.map((r) => r.title);
@@ -1017,35 +1022,74 @@ test('activity log: message received, waiting, AI request with read time and ans
   assert.ok(after.some((r) => r.source === 'voucher'), "vouchers' steps stay");
 });
 
-test('quiet time from the messages: complete voucher 5 s, answer / photo 10 s, short 30 s', () => {
-  assert.equal(voucherQuietFor(['Sales order Sharma Traders cement 10 bag @ 350']), 5_000);
-  assert.equal(voucherQuietFor(['Sharma Traders, cement 10 bag, rate 350']), 5_000);
-  assert.equal(voucherQuietFor(['sales order'], { asked: true }), 10_000);
-  assert.equal(voucherQuietFor(['2'], { asked: true }), 10_000);
-  assert.equal(voucherQuietFor([''], { photo: true }), 10_000);
-  assert.equal(voucherQuietFor(['Sharma Traders']), 30_000);
-  assert.equal(voucherQuietFor(['new order']), 30_000);
+test('quiet time from the messages: 0.5 s for every message', () => {
+  assert.equal(voucherQuietFor(['Sales order Sharma Traders cement 10 bag @ 350']), 500);
+  assert.equal(voucherQuietFor(['Sharma Traders, cement 10 bag, rate 350']), 500);
+  assert.equal(voucherQuietFor(['sales order'], { asked: true }), 500);
+  assert.equal(voucherQuietFor(['2'], { asked: true }), 500);
+  assert.equal(voucherQuietFor([''], { photo: true }), 500);
+  assert.equal(voucherQuietFor(['Sharma Traders']), 500);
+  assert.equal(voucherQuietFor(['new order']), 500);
 });
 
-test('a complete message goes to the AI ~5 s after it; a short one waits, and the details move it up', async () => {
+test('a message goes to the AI ~0.5 s after it; messages within 0.5 s are read together', async () => {
   ai.answer = () => complete;
   await send('Sales order Sharma Traders cement 10 bag @ 350');
   await drain({ wait: 0, rounds: 2 });
   assert.equal(ai.calls.length, 0, 'not at once');
-  await drain({ wait: 5_000, rounds: 3 });
-  assert.equal(ai.calls.length, 1, 'read after 5 s');
+  await drain({ wait: 500, rounds: 3 });
+  assert.equal(ai.calls.length, 1, 'read after 0.5 s');
   assert.equal(lastEntry().status, 'confirming');
 
   await send('CANCEL');
   await drain();
   ai.calls.length = 0;
+  advance(1_000 - (clock % 1_000)); // WhatsApp's time is in whole seconds
   await send('Sharma Traders');
-  await drain({ wait: 6_000, rounds: 3 });
-  assert.equal(ai.calls.length, 0, 'short message: still waiting at 6 s');
+  await drain({ wait: 300, rounds: 3 });
+  assert.equal(ai.calls.length, 0, 'still waiting at 0.3 s');
   await send('cement 10 bag @ 350');
-  await drain({ wait: 5_000, rounds: 3 });
-  assert.equal(ai.calls.length, 1, 'both messages read together, ~5 s after the details');
+  await drain({ wait: 0, rounds: 1 }); // the message is saved
+  await drain({ wait: 500, rounds: 3 });
+  assert.equal(ai.calls.length, 1, 'both messages read together, ~0.5 s after the last one');
   assert.match(ai.calls[0][1].content, /Sharma Traders[\s\S]*cement 10 bag/);
+});
+
+test('"typing..." shows in the WhatsApp chat of the sender while the AI reads, and stops after (not during the wait)', async () => {
+  let duringAi = null;
+  ai.answer = () => {
+    duringAi = presence.map((p) => p.state);
+    return complete;
+  };
+  advance(1_000 - (clock % 1_000)); // WhatsApp's time is in whole seconds
+  await send('Sharma Traders cement 10 bag');
+  await drain({ wait: 0, rounds: 2 });
+  assert.equal(presence.length, 0, 'no typing while only waiting for more messages');
+  await drain();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(duringAi, ['composing'], 'typing... while the AI reads');
+  assert.equal(presence.at(-1).state, 'paused', 'typing stops after');
+  assert.ok(presence.every((p) => p.jid === `${RAMESH}@s.whatsapp.net`), 'in the chat of the sender');
+  assert.equal(lastEntry().status, 'confirming', 'the voucher works as before');
+});
+
+test('a message that arrives while the AI is reading is read again after 0.5 s, not after 1 minute', async () => {
+  let extraSent = false;
+  ai.answer = () => {
+    if (!extraSent) {
+      extraSent = true;
+      // arrives while the AI is reading the first message
+      send('cement 10 bag').catch(() => {});
+      return { action: 'ask', party: 'Sharma Traders', items: [], question: 'Kaunsa item aur kitna?' };
+    }
+    return complete;
+  };
+  await send('Sharma Traders');
+  await drain({ wait: 500, rounds: 3 });
+  assert.equal(ai.calls.length, 1);
+  await drain({ wait: 1_000, rounds: 3 });
+  assert.equal(ai.calls.length, 2, 'read again within ~1 s');
+  assert.equal(lastEntry().status, 'confirming');
 });
 
 test('Tally refuses and the sender can fix it: the AI asks, the answer continues the SAME voucher, created on the next try', async () => {

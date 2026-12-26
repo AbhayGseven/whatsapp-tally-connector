@@ -35,7 +35,14 @@ const tallyClient = {
       from: body.match(/<SVFROMDATE[^>]*>(\d{8})</)?.[1] ?? null,
       to: body.match(/<SVTODATE[^>]*>(\d{8})</)?.[1] ?? null,
     });
-    if (!tally.open.includes(company)) throw new Error(`Tally would block: ${company} is not open`);
+    if (!tally.open.includes(company)) {
+      tally.closedHits = (tally.closedHits ?? 0) + 1;
+      throw new Error(`Tally would block: ${company} is not open`);
+    }
+    // closeAfterBills: the company is closed in Tally after this many one-customer bill requests.
+    if (body.includes('<ID>WATCLedgerBills</ID>') && tally.closeAfterBills && tally.requests.filter((r) => r.id === 'WATCLedgerBills').length >= tally.closeAfterBills) {
+      queueMicrotask(() => (tally.open = []));
+    }
     if (body.includes('<ID>WATCDebtorGroups</ID>')) {
       const xml = tally.groups.map((g) => `<GROUP NAME="${esc(g.name)}"><PARENT>${esc(g.parent)}</PARENT></GROUP>`).join('');
       return `<ENVELOPE><BODY><DATA><COLLECTION>${xml}</COLLECTION></DATA></BODY></ENVELOPE>`;
@@ -52,6 +59,17 @@ const tallyClient = {
         .filter((l) => inGroup(l.group, group) && l.closing < 0)
         .map((l) => `<LEDGER NAME="${esc(l.name)}"><PARENT>${esc(l.group)}</PARENT>${l.mobile ? `<LEDGERMOBILE>${l.mobile}</LEDGERMOBILE>` : ''}
           <ISBILLWISEON>${l.billWise ? 'Yes' : 'No'}</ISBILLWISEON><CLOSINGBALANCE>${l.closing.toFixed(2)}</CLOSINGBALANCE></LEDGER>`)
+        .join('');
+      return `<ENVELOPE><BODY><DATA><COLLECTION>${xml}</COLLECTION></DATA></BODY></ENVELOPE>`;
+    }
+    // "All groups": every customer's pending bills in one request (allBillsBroken: an old Tally).
+    if (body.includes('<ID>WATCAllBills</ID>')) {
+      if (tally.allBillsBroken) throw new TallyError('Tally: unknown function.');
+      if (tally.allBillsTimeout) throw new TallyError('Tally did not answer at http://localhost:9000 within 120 s.');
+      const xml = tally.ledgers
+        .filter((l) => l.billWise)
+        .flatMap((l) => (tally.bills.get(l.name) ?? []).map((b) => `<BILL NAME="${esc(b.ref)}"><PARENT>${esc(l.name)}</PARENT><BILLDATE>${b.date}</BILLDATE>
+          <CLOSINGBALANCE>${(-b.amount).toFixed(2)}</CLOSINGBALANCE>${b.credit ? `<BILLCREDITPERIOD>${b.credit}</BILLCREDITPERIOD>` : ''}</BILL>`))
         .join('');
       return `<ENVELOPE><BODY><DATA><COLLECTION>${xml}</COLLECTION></DATA></BODY></ENVELOPE>`;
     }
@@ -77,6 +95,20 @@ const tallyClient = {
       const xml = (tally.bills.get(ledger) ?? [])
         .map((b) => `<BILL NAME="${esc(b.ref)}"><PARENT>${esc(ledger)}</PARENT><BILLDATE>${b.date}</BILLDATE>
           <CLOSINGBALANCE>${(-b.amount).toFixed(2)}</CLOSINGBALANCE>${b.credit ? `<BILLCREDITPERIOD>${b.credit}</BILLCREDITPERIOD>` : ''}</BILL>`)
+        .join('');
+      return `<ENVELOPE><BODY><DATA><COLLECTION>${xml}</COLLECTION></DATA></BODY></ENVELOPE>`;
+    }
+    // Ledger-wise, many customers: the vouchers of every customer for one month (debtorEntriesBroken: an old Tally).
+    if (body.includes('<ID>WATCDebtorEntries</ID>')) {
+      if (tally.debtorEntriesBroken) throw new TallyError('Tally: unknown function.');
+      const from = body.match(/<SVFROMDATE[^>]*>(\d{8})</)[1];
+      const to = body.match(/<SVTODATE[^>]*>(\d{8})</)[1];
+      const xml = tally.ledgers
+        .flatMap((l) => (tally.bills.get(l.name) ?? []).filter((b) => b.date >= from && b.date <= to).map((b, i) => `<VOUCHER REMOTEID="${esc(l.name)}-${i}" VCHTYPE="Sales"><DATE>${b.date}</DATE><VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+          ${b.masterId ? `<MASTERID>${b.masterId}</MASTERID>` : ''}<PARTYLEDGERNAME>${esc(l.name)}</PARTYLEDGERNAME>
+          <VOUCHERNUMBER>${esc(b.ref)}</VOUCHERNUMBER><ISOPTIONAL>No</ISOPTIONAL>
+          <ALLLEDGERENTRIES.LIST><LEDGERNAME>${esc(l.name)}</LEDGERNAME><AMOUNT>-${b.amount.toFixed(2)}</AMOUNT></ALLLEDGERENTRIES.LIST>
+          <ALLLEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>${b.amount.toFixed(2)}</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER>`))
         .join('');
       return `<ENVELOPE><BODY><DATA><COLLECTION>${xml}</COLLECTION></DATA></BODY></ENVELOPE>`;
     }
@@ -131,6 +163,11 @@ beforeEach(() => {
   tally.requests = [];
   tally.groupBroken = false;
   tally.groupBillsBroken = false;
+  tally.allBillsBroken = false;
+  tally.allBillsTimeout = false;
+  tally.debtorEntriesBroken = false;
+  tally.closeAfterBills = 0;
+  tally.closedHits = 0;
   tally.groups = [];
   connected = true;
   setCustomer('ABC Traders', {
@@ -630,6 +667,119 @@ test('Tally groups list not available: the customers\' own groups are used, the 
   assert.ok(svc.getSettings('c1').groups.some((g) => g.name === 'Delhi Parties'));
 });
 
+test('groups only (settings screen): the list comes from Tally before any sync, also when the company is OFF; nothing else is read, no reminder', async () => {
+  save({ enabled: false });
+  tally.groups = [
+    { name: 'Sundry Debtors', parent: 'Current Assets' },
+    { name: 'Wholesale', parent: 'Sundry Debtors' },
+    { name: 'Mumbai Wholesale', parent: 'Wholesale' },
+  ];
+  tally.requests = [];
+  const before = sent.length;
+  const r = await svc.loadGroups('c1');
+  assert.equal(r.error, null);
+  assert.ok(['Sundry Debtors', 'Wholesale', 'Mumbai Wholesale'].every((n) => r.groups.some((g) => g.name === n)), 'the groups from Tally');
+  assert.equal(r.groups.find((g) => g.name === 'Mumbai Wholesale').depth, 2, 'as a tree');
+  assert.deepEqual(tally.requests.map((q) => q.id), ['WATCDebtorGroups'], 'only the groups: no customers, no bills');
+  assert.equal(sent.length, before, 'no reminder');
+  assert.equal(svc.getSettings('c1').enabled, false, 'the company stays OFF');
+  assert.ok(svc.getSettings('c1').groups.some((g) => g.name === 'Mumbai Wholesale'), 'kept for the screen');
+
+  // The company is not open in Tally: Tally is not asked; the groups read earlier + why.
+  tally.open = [];
+  tally.requests = [];
+  const closed = await svc.loadGroups('c1');
+  assert.match(closed.error, /Test is not open in Tally/);
+  assert.deepEqual(tally.requests, [], 'a closed company is never asked');
+  assert.ok(closed.groups.some((g) => g.name === 'Wholesale'), 'the groups read earlier');
+
+  // Tally not running.
+  tally.open = ['Test'];
+  tally.up = false;
+  const down = await svc.loadGroups('c1');
+  assert.match(down.error, /Cannot reach Tally/);
+  assert.ok(down.groups.length > 0);
+});
+
+test('All groups, bill-wise: the bills of every customer in ONE request (not one per customer); an old Tally -> one per customer as before', async () => {
+  save({ enabled: false, minAmount: 0, minOverdueDays: 0, mode: 'billwise', ledgerGroups: [] });
+  tally.requests = [];
+  const r = await svc.runCycle('c1', { send: false });
+  assert.equal(r.ok, true);
+  const ids = tally.requests.map((q) => q.id);
+  assert.equal(ids.filter((id) => id === 'WATCAllBills').length, 1, 'the bills in one request');
+  assert.equal(ids.filter((id) => id === 'WATCLedgerBills').length, 0, 'no request per customer');
+  const rows = svc.preview('c1').rows;
+  const abc = rows.find((p) => p.ledger === 'ABC Traders');
+  assert.equal(abc.total, 20500);
+  assert.deepEqual(abc.bills.map((b) => b.ref).sort(), ['Inv 101', 'Inv 115'], 'the same bills as before');
+  assert.match(svc.activityLog('c1').find((e) => e.source === 'sync').detail, /all groups: the bills in one request/);
+
+  // A Tally that cannot answer it: one request per customer, the same result.
+  tally.allBillsBroken = true;
+  tally.requests = [];
+  const again = await svc.runCycle('c1', { send: false });
+  assert.equal(again.ok, true);
+  assert.ok(tally.requests.filter((q) => q.id === 'WATCLedgerBills').length >= 2, 'per customer, as before');
+  assert.deepEqual(svc.preview('c1').rows.find((p) => p.ledger === 'ABC Traders').bills.map((b) => b.ref).sort(), ['Inv 101', 'Inv 115']);
+});
+
+test('the company is closed in Tally during a long sync: checked every few requests, the sync stops at once, the last list stays', async () => {
+  save({ enabled: false, minAmount: 0, minOverdueDays: 0, mode: 'billwise', ledgerGroups: [] });
+  for (let i = 1; i <= 12; i += 1) setCustomer(`Party ${String(i).padStart(2, '0')}`, { mobile: '9800000000', bills: [{ ref: `B${i}`, date: '20260401', amount: 100 * i }] });
+  tally.allBillsBroken = true; // an old Tally: one request per customer
+  assert.equal((await svc.runCycle('c1', { send: false })).ok, true);
+  const before = svc.preview('c1').rows.length;
+  assert.ok(before >= 12);
+
+  tally.requests = [];
+  tally.closeAfterBills = 4; // closed right after the 4th customer's request
+  const r = await svc.runCycle('c1', { send: false });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /Test was closed in Tally during the sync: the sync stopped/);
+  assert.equal(tally.closedHits, 0, 'no request named the closed company');
+  assert.equal(tally.requests.filter((q) => q.id === 'WATCLedgerBills').length, 4, 'stopped at once (not all customers)');
+  assert.equal(svc.preview('c1').rows.length, before, 'the last good list stays');
+  assert.match(svc.preview('c1').syncState.lastError, /was closed in Tally/);
+});
+
+test('a big request Tally does not answer (time-out): the sync stops - NOT one request per customer; the last list stays', async () => {
+  save({ enabled: false, minAmount: 0, minOverdueDays: 0, mode: 'billwise', ledgerGroups: [] });
+  assert.equal((await svc.runCycle('c1', { send: false })).ok, true);
+  const before = svc.preview('c1').rows.length;
+  tally.allBillsTimeout = true;
+  tally.requests = [];
+  const r = await svc.runCycle('c1', { send: false });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /did not answer/);
+  assert.equal(tally.requests.filter((q) => q.id === 'WATCLedgerBills').length, 0, 'no request per customer after the time-out');
+  assert.equal(svc.preview('c1').rows.length, before, 'the last good list stays');
+});
+
+test('ledger-wise, many customers: every customer\x27s entries month by month (12 requests for the year, not one per customer) - the same result', async () => {
+  save({ enabled: false, minAmount: 0, minOverdueDays: 0, mode: 'ledger', ledgerGroups: [] });
+  for (let i = 1; i <= 6; i += 1) setCustomer(`Ledger Party ${i}`, { mobile: '9800000000', bills: [{ ref: `L${i}a`, date: '20260410', amount: 100 * i }, { ref: `L${i}b`, date: '20260605', amount: 50 }] });
+  tally.requests = [];
+  assert.equal((await svc.runCycle('c1', { send: false })).ok, true);
+  const ids = tally.requests.map((q) => q.id);
+  assert.equal(ids.filter((id) => id === 'WATCDebtorEntries').length, 12, 'one request per month of the financial year');
+  assert.equal(ids.filter((id) => id === 'WATCLedgerEntries').length, 0, 'no request per customer');
+  const oneWay = svc.preview('c1').rows.map((r) => [r.ledger, r.total, r.bills.map((b) => `${b.billDate}:${b.amount}`).join('|')]).sort();
+  assert.match(svc.activityLog('c1').find((e) => e.source === 'sync').detail, /ledger-wise: the entries of all customers month by month/);
+
+  // An older Tally that cannot do it: one request per customer, and the SAME bills.
+  tally.debtorEntriesBroken = true;
+  tally.requests = [];
+  assert.equal((await svc.runCycle('c1', { send: false })).ok, true);
+  assert.ok(tally.requests.filter((q) => q.id === 'WATCLedgerEntries').length >= 6, 'per customer, as before');
+  const oldWay = svc.preview('c1').rows.map((r) => [r.ledger, r.total, r.bills.map((b) => `${b.billDate}:${b.amount}`).join('|')]).sort();
+  // (No Phone & Co: its only bill is from before the financial year - the fake one-customer request
+  // does not look at the dates, real Tally does; so only the bills inside the year are compared.)
+  const inYear = (rows) => rows.filter((r) => r[0] !== 'No Phone & Co');
+  assert.deepEqual(inYear(oneWay), inYear(oldWay), 'both ways give the same bills');
+  save({ mode: 'billwise' });
+});
+
 test('current financial year: every Tally request is for it (whatever period is open in Tally); 1 April moves it on by itself', async () => {
   save({ enabled: true, testMode: true, minAmount: 0, minOverdueDays: 0, mode: 'billwise', senderSessionId: 'acc1', testNumber: '+91 90000 00001' });
   setCustomer('Year Party', { mobile: '9866666666', bills: [{ ref: 'Inv 901', date: '20260401', amount: 1000 }] });
@@ -637,7 +787,7 @@ test('current financial year: every Tally request is for it (whatever period is 
   await svc.syncNow('c1');
   const read = (id) => tally.requests.filter((r) => r.id === id);
   // clock: 30-Jun-2026 -> 2026-27
-  for (const id of ['WATCDebtors', 'WATCLedgerBills']) {
+  for (const id of ['WATCDebtors', 'WATCAllBills']) {
     assert.ok(read(id).length > 0, id);
     assert.ok(read(id).every((r) => r.from === '20260401' && r.to === '20270331'), `${id} is for 1-Apr-2026 to 31-Mar-2027`);
   }

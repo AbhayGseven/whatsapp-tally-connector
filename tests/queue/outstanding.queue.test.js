@@ -34,6 +34,9 @@ const tallyClient = {
     const company = body.match(/<SVCURRENTCOMPANY>([^<]*)<\/SVCURRENTCOMPANY>/)[1];
     tally.requests.push({ company, id: body.match(/<ID>([^<]+)<\/ID>/)[1] });
     if (!tally.open.includes(company)) throw new Error(`Tally would block: ${company} is not open`);
+    if (body.includes('<ID>WATCDebtorGroups</ID>')) {
+      return '<ENVELOPE><BODY><DATA><COLLECTION><GROUP NAME="Sundry Debtors"><PARENT>Current Assets</PARENT></GROUP><GROUP NAME="Retail"><PARENT>Sundry Debtors</PARENT></GROUP></COLLECTION></DATA></BODY></ENVELOPE>';
+    }
     if (body.includes('<ID>WATCDebtors</ID>')) {
       const xml = tally.ledgers
         .map((l) => `<LEDGER NAME="${esc(l.name)}"><PARENT>Sundry Debtors</PARENT>${l.mobile ? `<LEDGERMOBILE>${l.mobile}</LEDGERMOBILE>` : ''}
@@ -221,4 +224,16 @@ test('"Sync now" job (send: false) only reads Tally through the queue - nothing 
   assert.equal(queue.list({ status: 'pending', companyId: 'c1', feature: 'outstanding' }).filter((j) => j.kind === 'or.send').length, 0, 'no reminder queued');
   assert.equal(sent.length, 0);
   assert.ok(svc.preview('c1').syncState.lastSyncAt, 'the list is updated');
+});
+
+test('groups only through the queue: one Tally job that reads only the groups (company OFF too) - no sync, nothing queued or sent', async () => {
+  svc.saveSettings('c1', { enabled: false });
+  tally.requests = [];
+  const job = queue.enqueue({ kind: 'or.groups', companyId: 'c1', feature: 'outstanding', title: 'Read customer groups', payload: { companyId: 'c1' }, dedupeKey: 'or.groups:c1' });
+  await drain();
+  assert.equal(queue.get(job.id).status, 'done');
+  assert.deepEqual(tally.requests.map((r) => r.id), ['WATCDebtorGroups'], 'only the groups');
+  assert.ok(svc.getSettings('c1').groups.some((g) => g.name === 'Retail'));
+  assert.equal(queue.list({ status: 'pending', companyId: 'c1', feature: 'outstanding' }).length, 0, 'nothing else queued');
+  assert.equal(sent.length, 0);
 });

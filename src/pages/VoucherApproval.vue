@@ -39,6 +39,10 @@ const showDate = (ymd) => (/^\d{8}$/.test(ymd ?? '') ? `${ymd.slice(6, 8)}-${ymd
 const syncState = ref(null);
 // Scan progress per voucher type of the current rules: [{ voucherType, lastAlterId, lastSyncAt, lastFound, lastError }]
 const typeSync = ref([]);
+// Shown next to "Scan now": how far the voucher types of the CURRENT rules were read (the
+// highest of them). Not the company-wide number, which also counts types of rules removed
+// since - that looked as if other voucher types were still scanned.
+const scannedUpTo = computed(() => (typeSync.value.length ? Math.max(...typeSync.value.map((t) => Number(t.lastAlterId) || 0)) : null));
 const postingPaused = ref(null);
 const resuming = ref(false);
 async function resumePosting() {
@@ -848,7 +852,9 @@ const time = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: '
             {{ scanning ? 'Scanning Tally…' : 'Scan now' }}
           </button>
           <span class="muted small">
-            Last scan: {{ time(syncState?.lastSyncAt) }} · Last AlterID: <span class="mono">{{ syncState?.lastAlterId ?? 0 }}</span>
+            Last scan: {{ time(syncState?.lastSyncAt) }} ·
+            <template v-if="scannedUpTo === null">no voucher type is scanned (no rules)</template>
+            <template v-else>Scanned up to AlterID: <span class="mono">{{ scannedUpTo }}</span> <span v-if="typeSync.length > 1">(highest of the rule types)</span></template>
           </span>
           <span v-if="saveState" class="save-state" :class="saveState">{{ saveState === 'saving' ? 'Saving…' : '✓ Saved' }}</span>
         </div>

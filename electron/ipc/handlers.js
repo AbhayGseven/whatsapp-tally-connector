@@ -536,6 +536,8 @@ export function registerIpcHandlers({ getMainWindow, isTrustedSender, servicesRu
   });
   handle('or:preview', isTrustedSender, (companyId) => outstandingReminderService.preview(vaCompany(companyId)));
   handle('or:sync-now', isTrustedSender, (companyId) => outstandingReminderService.syncNow(vaCompany(companyId)));
+  // Only the customer groups from Tally (no sync, no reminder; also when the company is OFF).
+  handle('or:load-groups', isTrustedSender, (companyId) => outstandingReminderService.loadGroups(vaCompany(companyId)));
   handle('or:send-now', isTrustedSender, (payload) => {
     const { companyId, ledger } = requireObject(payload);
     return outstandingReminderService.sendNow(vaCompany(companyId), orLedger(ledger));

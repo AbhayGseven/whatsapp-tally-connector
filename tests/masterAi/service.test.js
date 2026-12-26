@@ -21,7 +21,9 @@ const GSTIN = '07ABCDE1234F1Z2'; // valid check digit, Delhi
 const GSTIN_UP = '09PQRST5678K1Z0'; // valid, Uttar Pradesh
 
 // ---------------------------------------------------------------- fake Tally
-const tally = { up: true, imports: [], ledgers: [], items: [], others: [], features: '', reject: null };
+// altMstId: null = an older Tally that does not report ALTMSTID; a number = raised by every create / alter.
+// reads: the IDs of the lists read (to count Tally calls).
+const tally = { up: true, imports: [], ledgers: [], items: [], others: [], features: '', reject: null, altMstId: null, reads: [] };
 const BASE_LEDGERS = [
   { name: 'Sharma Traders', parent: 'Sundry Debtors', alias: 'ST', gstin: '', address: ['Old Road'], state: 'Delhi', pincode: '110001', mobile: '9811111111' },
   { name: 'Gupta Hardware', parent: 'Sundry Debtors', gstin: GSTIN_UP },
@@ -51,6 +53,8 @@ const itemXml = (i) => `<STOCKITEM NAME="${i.name}"><PARENT>&#4; Primary</PARENT
 const tallyClient = {
   postXml: async (_config, body) => {
     if (!tally.up) throw new TallyError('Cannot reach Tally at http://localhost:9000.');
+    const readId = body.match(/<TYPE>Collection<\/TYPE><ID>([^<]+)<\/ID>/)?.[1];
+    if (readId) tally.reads.push(readId);
     if (body.includes('WATCMaiLedgerDetail')) {
       const want = body.match(/\$Name = "([^"]+)"/)[1].replace(/&amp;/g, '&');
       const l = tally.ledgers.find((x) => x.name === want);
@@ -66,7 +70,7 @@ const tallyClient = {
     if (body.includes('WATCMaiGodowns')) return othersXml('GODOWN', '<GODOWN NAME="Main Location"></GODOWN>');
     if (body.includes('WATCMaiCostCategories')) return othersXml('COSTCATEGORY', '<COSTCATEGORY NAME="Primary Cost Category"></COSTCATEGORY>');
     if (body.includes('WATCMaiCostCentres')) return othersXml('COSTCENTRE');
-    if (body.includes('WATCMaiCompany')) return `<ENVELOPE><DATA><COLLECTION><COMPANY NAME="Test"><BOOKSFROM>20260401</BOOKSFROM>${tally.features}</COMPANY></COLLECTION></DATA></ENVELOPE>`;
+    if (body.includes('WATCMaiCompany')) return `<ENVELOPE><DATA><COLLECTION><COMPANY NAME="Test"><BOOKSFROM>20260401</BOOKSFROM>${tally.features}${tally.altMstId ? `<ALTMSTID>${tally.altMstId}</ALTMSTID>` : ''}</COMPANY></COLLECTION></DATA></ENVELOPE>`;
     if (body.includes('<ID>All Masters</ID>')) {
       tally.imports.push(body);
       const alter = body.match(/<([A-Z]+) NAME="([^"]+)" ACTION="Alter">/);
@@ -77,6 +81,7 @@ const tallyClient = {
         if (m && renamed) m.name = renamed.replace(/&amp;/g, '&');
         const parent = body.match(/<PARENT>([^<]+)<\/PARENT>/)?.[1];
         if (m && parent) m.parent = parent;
+        if (tally.altMstId) tally.altMstId += 1;
         return '<RESPONSE><CREATED>0</CREATED><ALTERED>1</ALTERED><ERRORS>0</ERRORS></RESPONSE>';
       }
       if (tally.reject) return `<RESPONSE><CREATED>0</CREATED><ERRORS>1</ERRORS><LINEERROR>${tally.reject}</LINEERROR></RESPONSE>`;
@@ -85,6 +90,7 @@ const tallyClient = {
       if (!['LEDGER', 'STOCKITEM'].includes(name[1])) tally.others.push({ tag: name[1], name: name[2], parent, category: body.match(/<CATEGORY>([^<]+)<\/CATEGORY>/)?.[1] ?? '' });
       else if (name[1] === 'LEDGER') tally.ledgers.push({ name: name[2].replace(/&amp;/g, '&'), parent, gstin: body.match(/<GSTIN>([^<]+)<\/GSTIN>/)?.[1] ?? '' });
       else tally.items.push({ name: name[2], unit: body.match(/<BASEUNITS>([^<]+)</)[1] });
+      if (tally.altMstId) tally.altMstId += 1;
       return '<RESPONSE><CREATED>1</CREATED><ALTERED>0</ALTERED><ERRORS>0</ERRORS></RESPONSE>';
     }
     throw new Error(`unexpected Tally request: ${body.slice(0, 200)}`);
@@ -94,7 +100,11 @@ const tallyClient = {
 // ---------------------------------------------------------------- fake WhatsApp / AI
 const sent = [];
 let seq = 0;
+const presence = [];
 const socket = {
+  sendPresenceUpdate: async (state, jid) => {
+    presence.push({ state, jid });
+  },
   sendMessage: async (jid, content) => {
     sent.push({ jid, text: content.text });
     return { key: { id: `OUT${++seq}` } };
@@ -149,8 +159,9 @@ before(() => {
 
 beforeEach(async () => {
   getDb().exec("DELETE FROM mai_entries; DELETE FROM mai_messages; DELETE FROM mai_log; DELETE FROM mai_senders; DELETE FROM vai_senders; DELETE FROM action_queue; DELETE FROM sqlite_sequence WHERE name = 'mai_entries'");
-  Object.assign(tally, { up: true, imports: [], ledgers: BASE_LEDGERS.map((l) => ({ ...l })), items: [{ name: 'Cement OPC 53', unit: 'bag' }], others: [], features: '', reject: null });
+  Object.assign(tally, { up: true, imports: [], ledgers: BASE_LEDGERS.map((l) => ({ ...l })), items: [{ name: 'Cement OPC 53', unit: 'bag' }], others: [], features: '', reject: null, altMstId: null, reads: [] });
   sent.length = 0;
+  presence.length = 0;
   passedOn.length = 0;
   ai.calls.length = 0;
   await svc.saveSettings('c1', { enabled: true });
@@ -194,6 +205,57 @@ test('party ledger: AI -> checked -> summary -> OK -> created in Tally (standard
   assert.equal(lastEntry().status, 'created');
   assert.match(toRamesh().at(-1), /✅ MAI-000001: Ledger "Verma Electricals" created in Tally \(Sundry Debtors\)\./);
   assert.equal(passedOn.length, 0);
+});
+
+test('Tally reads: only the lists the work needs; remembered while Tally has not changed (ALTMSTID)', async () => {
+  tally.altMstId = 500;
+  await svc.saveSender('c1', { ...store.listSenders('c1')[0], types: ['party', 'ledger'] });
+  ai.answer = () => party;
+  await send('New customer Verma Electricals GST 07ABCDE1234F1Z2, 12 Main Road Karol Bagh 110005, 9811122334, 30 days credit');
+  await drain();
+  assert.equal(lastEntry().status, 'confirming');
+  const lists = tally.reads.filter((r) => r !== 'WATCMaiCompany');
+  assert.deepEqual([...new Set(lists)].sort(), ['WATCMaiGroups', 'WATCMaiLedgers'], 'a ledger sender: ledgers + groups only (no items, units, godowns ...)');
+
+  tally.reads.length = 0;
+  await send('OK');
+  await drain();
+  assert.equal(lastEntry().status, 'created');
+  assert.deepEqual(tally.reads.filter((r) => r !== 'WATCMaiCompany'), ['WATCMaiLedgers'], 'OK -> create: nothing read again before; after it only the ledgers');
+  assert.ok(tally.reads.filter((r) => r === 'WATCMaiCompany').length <= 2, 'one small company read per step');
+
+  // The next ledger: Tally unchanged since -> everything from memory.
+  tally.reads.length = 0;
+  ai.answer = () => ({ ...party, name: 'Kapoor Stores', gstin: '', state: 'Delhi' });
+  await send('New customer Kapoor Stores Delhi');
+  await drain();
+  assert.equal(lastEntry().status, 'confirming');
+  assert.deepEqual(tally.reads.filter((r) => r !== 'WATCMaiCompany'), [], 'nothing read again');
+
+  // Someone makes a ledger in Tally by hand: ALTMSTID moves -> read again, and it is seen.
+  tally.ledgers.push({ name: 'Kapoor Stores', parent: 'Sundry Debtors' });
+  tally.altMstId += 1;
+  tally.reads.length = 0;
+  await send('OK');
+  await drain();
+  assert.ok(tally.reads.includes('WATCMaiLedgers'), 'read again after the change in Tally');
+  assert.equal(tally.imports.length, 1, 'not created twice');
+  assert.match(toRamesh().at(-1), /Kapoor Stores" already exists in Tally/);
+});
+
+test('"typing..." shows in the WhatsApp chat of the sender while the AI reads, and stops after', async () => {
+  let duringAi = null;
+  ai.answer = () => {
+    duringAi = presence.map((p) => p.state);
+    return party;
+  };
+  await send('New customer Verma Electricals GST 07ABCDE1234F1Z2, 12 Main Road Karol Bagh 110005, 9811122334, 30 days credit');
+  await drain();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(duringAi, ['composing'], 'typing... while the AI reads');
+  assert.equal(presence.at(-1).state, 'paused', 'typing stops after');
+  assert.ok(presence.every((p) => p.jid === `${RAMESH}@s.whatsapp.net`), 'in the chat of the sender');
+  assert.equal(lastEntry().status, 'confirming', 'the master works as before');
 });
 
 test('group with a note ("Sundry Debtors [customers]") is found; the AI gets the groups by heading', async () => {

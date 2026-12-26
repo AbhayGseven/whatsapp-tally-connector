@@ -4,6 +4,7 @@
 //
 // Only collections of the open company are requested (never the "Voucher" report).
 import { TallyError, childText, attr, decodeXml, tallyErrorIn } from '../tallyApi.js';
+import { isConnectionProblem } from '../queue/index.js';
 
 // The masters of Tally's "Create" menu that can be made from WhatsApp.
 //   space: masters of one space share their names in Tally (a ledger cannot have the name
@@ -224,6 +225,63 @@ export const companyRequest = (company) =>
     company,
     `<COLLECTION NAME="WATCMaiCompany" ISMODIFY="No"><TYPE>Company</TYPE><FETCH>NAME, BOOKSFROM, STARTINGFROM, STATENAME, ISGSTON, ISBILLWISEON, ISINVENTORYON, ISCOSTCENTRESON</FETCH></COLLECTION>`,
   );
+
+// The company's features + ALTMSTID: Tally raises ALTMSTID whenever any master is created,
+// altered or deleted, so one small read tells whether the remembered lists are still right.
+export const companyStateRequest = (company) =>
+  exportEnvelope(
+    'WATCMaiCompany',
+    company,
+    `<COLLECTION NAME="WATCMaiCompany" ISMODIFY="No"><TYPE>Company</TYPE><FETCH>NAME, BOOKSFROM, STARTINGFROM, STATENAME, ISGSTON, ISBILLWISEON, ISINVENTORYON, ISCOSTCENTRESON, ALTMSTID</FETCH></COLLECTION>`,
+  );
+
+// -> the company's ALTMSTID (a number), or null when this Tally does not report it.
+export function parseAltMstId(xml, company) {
+  const want = String(company ?? '').trim().toLowerCase();
+  let pick = null;
+  for (const m of blocks(xml, 'COMPANY')) {
+    const name = (attr(m[1], 'NAME') || childText(m[2], 'NAME')).trim().toLowerCase();
+    if (name === want) pick = m[2];
+    else pick ??= m[2];
+  }
+  const n = Number(String(pick ? childText(pick, 'ALTMSTID') : '').trim());
+  return pick && Number.isFinite(n) && n > 0 ? n : null;
+}
+
+// Which of Tally's lists each master type needs (its own list, the lists its name may not
+// clash with, and the lists its checks use). Only these are read for that work.
+export const LISTS_FOR = Object.freeze({
+  party: ['ledgers', 'groups'],
+  ledger: ['ledgers', 'groups'],
+  group: ['ledgers', 'groups'],
+  item: ['items', 'stockGroups', 'units', 'stockCategories'],
+  stockGroup: ['items', 'stockGroups'],
+  stockCategory: ['stockCategories'],
+  unit: ['units'],
+  godown: ['godowns'],
+  costCategory: ['costCategories'],
+  costCentre: ['costCentres', 'costCategories'],
+});
+// The one list a created / edited master of this type is in.
+export const OWN_LIST = Object.freeze({
+  party: 'ledgers',
+  ledger: 'ledgers',
+  group: 'groups',
+  item: 'items',
+  stockGroup: 'stockGroups',
+  stockCategory: 'stockCategories',
+  unit: 'units',
+  godown: 'godowns',
+  costCategory: 'costCategories',
+  costCentre: 'costCentres',
+});
+export const ALL_LISTS = Object.freeze(['ledgers', 'groups', 'items', 'stockGroups', 'units', 'stockCategories', 'godowns', 'costCategories', 'costCentres']);
+// The lists needed for these master types (unknown types -> every list).
+export function listsFor(types) {
+  const out = new Set();
+  for (const t of types ?? []) for (const l of LISTS_FOR[t] ?? ALL_LISTS) out.add(l);
+  return out.size ? [...out] : [...ALL_LISTS];
+}
 
 // The name and the aliases of one master (LANGUAGENAME.LIST / NAME.LIST).
 function namesOf(open, body) {
@@ -879,6 +937,54 @@ export function createMasterAiSource(client) {
         company: companyInfo,
         gstFormat: gstFormatOf(ledgersXml),
       };
+    },
+    // The company's features + ALTMSTID (one small read; see companyStateRequest).
+    // -> { booksFrom, company: { state, gst, billWise, inventory, costCentres }, altMstId }
+    async companyState(config, company) {
+      try {
+        const xml = await exportXml(config, companyStateRequest(company));
+        const { booksFrom, ...companyInfo } = parseCompany(xml, company);
+        return { booksFrom, company: companyInfo, altMstId: parseAltMstId(xml, company) };
+      } catch (error) {
+        if (isConnectionProblem(error)) throw error;
+        return { booksFrom: null, company: { state: '', gst: true, billWise: true, inventory: true, costCentres: true }, altMstId: null };
+      }
+    },
+    // ONE of Tally's lists (see ALL_LISTS) -> { rows, gstFormat? }. Lists an older Tally may not
+    // know are empty instead of failing.
+    async list(config, company, name) {
+      const optional = async (request, tag) => {
+        try {
+          return parseSimple(await exportXml(config, request(company)), tag);
+        } catch (error) {
+          if (isConnectionProblem(error)) throw error;
+          return [];
+        }
+      };
+      switch (name) {
+        case 'ledgers': {
+          const xml = await exportXml(config, ledgersRequest(company));
+          return { rows: parseLedgers(xml), gstFormat: gstFormatOf(xml) };
+        }
+        case 'groups':
+          return { rows: parseGroups(await exportXml(config, groupsRequest(company))) };
+        case 'items':
+          return { rows: parseStockItems(await exportXml(config, stockItemsRequest(company))) };
+        case 'stockGroups':
+          return { rows: parseStockGroups(await exportXml(config, stockGroupsRequest(company))) };
+        case 'units':
+          return { rows: parseUnits(await exportXml(config, unitsRequest(company))) };
+        case 'stockCategories':
+          return { rows: await optional(stockCategoriesRequest, 'STOCKCATEGORY') };
+        case 'godowns':
+          return { rows: await optional(godownsRequest, 'GODOWN') };
+        case 'costCategories':
+          return { rows: await optional(costCategoriesRequest, 'COSTCATEGORY') };
+        case 'costCentres':
+          return { rows: await optional(costCentresRequest, 'COSTCENTRE') };
+        default:
+          throw new Error(`Unknown Tally list: ${name}`);
+      }
     },
     // One ledger's details (null when not found).
     async ledgerDetail(config, company, name) {
